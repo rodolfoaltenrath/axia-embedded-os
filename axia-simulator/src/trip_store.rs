@@ -124,6 +124,7 @@ mod tests {
         let mut trip = Trip::restore(checkpoint.state, 60_000, ResumePolicy::Unknown).unwrap();
         assert_eq!(trip.snapshot().distance_mm, 1_000_000);
         assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+        assert_eq!(trip.metrics().elapsed_seconds.quality, Quality::Stale);
         trip.reset();
         storage::save(&mut store, trip.snapshot()).unwrap();
         drop(store);

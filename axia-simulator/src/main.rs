@@ -120,7 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             simulation.trip = Trip::restore(checkpoint.state, 3_000, ResumePolicy::Unknown)
                 .map_err(|error| format!("estado de viagem inválido: {error:?}"))?;
-            eprintln!("Viagem restaurada; distância e média estão desatualizadas porque o intervalo desligado é desconhecido.");
+            eprintln!("Viagem restaurada; distância, tempo e média estão desatualizados porque o intervalo desligado é desconhecido.");
         }
     }
     let mut window = Window::new(

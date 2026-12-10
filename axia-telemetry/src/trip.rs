@@ -23,6 +23,8 @@ pub struct TripState {
     pub started: bool,
     /// False if one or more intervals could not be measured.
     pub complete: bool,
+    /// False when elapsed time is unknown, for example across a reboot.
+    pub elapsed_complete: bool,
 }
 impl Default for TripState {
     fn default() -> Self {
@@ -32,6 +34,7 @@ impl Default for TripState {
             remainder: 0,
             started: false,
             complete: true,
+            elapsed_complete: true,
         }
     }
 }
@@ -76,7 +79,8 @@ impl Trip {
                 && (state.elapsed_ms != 0
                     || state.distance_mm != 0
                     || state.remainder != 0
-                    || !state.complete))
+                    || !state.complete
+                    || !state.elapsed_complete))
             || (state.elapsed_ms == 0 && (state.distance_mm != 0 || state.remainder != 0))
         {
             return Err(TripError::InvalidState);
@@ -88,6 +92,7 @@ impl Trip {
         };
         if state.started && policy == ResumePolicy::Unknown {
             trip.state.complete = false;
+            trip.state.elapsed_complete = false;
         }
         Ok(trip)
     }
@@ -173,7 +178,14 @@ impl Trip {
             },
         };
         let elapsed_seconds = match u32::try_from(self.state.elapsed_ms / 1000) {
-            Ok(value) => Reading::valid(value),
+            Ok(value) => Reading {
+                value,
+                quality: if self.state.elapsed_complete {
+                    Quality::Valid
+                } else {
+                    Quality::Stale
+                },
+            },
             Err(_) => Reading {
                 value: 0,
                 quality: Quality::Invalid,
@@ -187,7 +199,14 @@ impl Trip {
                 u128::from(self.state.distance_mm) * 18 + u128::from(self.state.remainder);
             let value = distance_18 * 2 / u128::from(self.state.elapsed_ms);
             match u16::try_from(value) {
-                Ok(value) => Reading { value, quality },
+                Ok(value) => Reading {
+                    value,
+                    quality: if self.state.elapsed_complete {
+                        quality
+                    } else {
+                        Quality::Stale
+                    },
+                },
                 Err(_) => Reading {
                     value: 0,
                     quality: Quality::Invalid,
@@ -284,6 +303,8 @@ mod tests {
         let state = trip.snapshot();
         let resumed = Trip::restore(state, 1000, ResumePolicy::Unknown).unwrap();
         assert_eq!(resumed.metrics().distance_tenths.quality, Quality::Stale);
+        assert_eq!(resumed.metrics().elapsed_seconds.quality, Quality::Stale);
+        assert_eq!(resumed.metrics().average_tenths.quality, Quality::Stale);
         let resumed = Trip::restore(state, 1000, ResumePolicy::Continuous).unwrap();
         assert_eq!(resumed.snapshot(), state);
         let mut bad = state;
@@ -292,5 +313,20 @@ mod tests {
             Trip::restore(bad, 1000, ResumePolicy::Unknown),
             Err(TripError::InvalidState)
         ));
+    }
+    #[test]
+    fn average_requires_both_distance_and_elapsed_time_to_be_complete() {
+        let state = TripState {
+            elapsed_ms: 1000,
+            distance_mm: 10_000,
+            started: true,
+            complete: true,
+            elapsed_complete: false,
+            ..TripState::default()
+        };
+        let trip = Trip::restore(state, 1000, ResumePolicy::Continuous).unwrap();
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Valid);
+        assert_eq!(trip.metrics().elapsed_seconds.quality, Quality::Stale);
+        assert_eq!(trip.metrics().average_tenths.quality, Quality::Stale);
     }
 }

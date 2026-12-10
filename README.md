@@ -8,7 +8,9 @@ Instale Rust e Cargo e execute `cargo run -p axia-simulator`. O simulador abre u
 
 Controles: arraste com o botão esquerdo do mouse dentro da área da interface e solte para trocar de tela (para a esquerda avança; para a direita volta). As setas esquerda/direita também navegam; 1, 2 e 3 selecionam telas; Home retorna à tela principal; N alterna dia/noite; R reinicia a viagem simulada; Esc fecha. Os números apresentados são simulados e não representam sensores reais. A viagem começa em zero e usa a velocidade simulada; uma interrupção de amostragem superior a três segundos deixa distância e média desatualizadas até o reinício. O relógio vem do computador hospedeiro.
 
-Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador salva a cada dez segundos, ao reiniciar a viagem e ao fechar normalmente. Ao restaurar, distância e média ficam desatualizadas porque o intervalo desligado é desconhecido; R inicia uma nova viagem. Use apenas uma instância por diretório. Sem essa opção, a viagem continua somente em memória.
+Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador salva a cada dez segundos, ao reiniciar a viagem e ao fechar normalmente. Ao restaurar, distância, tempo e média ficam desatualizados porque o intervalo desligado é desconhecido; R inicia uma nova viagem. Use apenas uma instância por diretório. Sem essa opção, a viagem continua somente em memória.
+
+O simulador atual lê checkpoints da versão anterior e grava no formato versão 2. Versões anteriores do simulador não leem o novo formato; preserve uma cópia do diretório se precisar voltar à versão antiga.
 
 Para verificar: `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` e `cargo test --workspace`.
 

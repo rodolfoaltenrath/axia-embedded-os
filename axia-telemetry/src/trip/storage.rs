@@ -7,7 +7,7 @@ use super::{ResumePolicy, Trip, TripState};
 
 pub const RECORD_SIZE: usize = 36;
 const MAGIC: [u8; 4] = *b"AXTR";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 pub trait Slots {
     type Error;
@@ -59,7 +59,9 @@ fn encode(state: TripState, generation: u64) -> [u8; RECORD_SIZE] {
     let mut out = [0; RECORD_SIZE];
     out[..4].copy_from_slice(&MAGIC);
     out[4] = VERSION;
-    out[5] = u8::from(state.started) | (u8::from(state.complete) << 1);
+    out[5] = u8::from(state.started)
+        | (u8::from(state.complete) << 1)
+        | (u8::from(state.elapsed_complete) << 2);
     out[6] = state.remainder;
     out[8..16].copy_from_slice(&generation.to_le_bytes());
     out[16..24].copy_from_slice(&state.elapsed_ms.to_le_bytes());
@@ -80,11 +82,12 @@ fn decode(bytes: &[u8; RECORD_SIZE]) -> Decoded {
     if bytes[4] == 0xff {
         return Decoded::Corrupt;
     }
-    if bytes[4] != VERSION {
+    if bytes[4] != 1 && bytes[4] != VERSION {
         return Decoded::Unsupported;
     }
     let checksum = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
-    if checksum != crc32(&bytes[..32]) || bytes[5] & !3 != 0 || bytes[7] != 0 {
+    let flags_mask = if bytes[4] == 1 { 3 } else { 7 };
+    if checksum != crc32(&bytes[..32]) || bytes[5] & !flags_mask != 0 || bytes[7] != 0 {
         return Decoded::Corrupt;
     }
     let generation = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
@@ -94,6 +97,13 @@ fn decode(bytes: &[u8; RECORD_SIZE]) -> Decoded {
         remainder: bytes[6],
         started: bytes[5] & 1 != 0,
         complete: bytes[5] & 2 != 0,
+        // Version 1 did not record elapsed-time certainty. If distance was
+        // incomplete, a previous reboot may have caused that, so fail closed.
+        elapsed_complete: if bytes[4] == 1 {
+            bytes[5] & 2 != 0
+        } else {
+            bytes[5] & 4 != 0
+        },
     };
     if generation == 0 || Trip::restore(state, 0, ResumePolicy::Continuous).is_err() {
         Decoded::Corrupt
@@ -244,6 +254,7 @@ mod tests {
             remainder: 3,
             started: true,
             complete: true,
+            elapsed_complete: true,
         }
     }
 
@@ -324,7 +335,7 @@ mod tests {
     fn unsupported_ambiguous_invalid_and_exhausted_states_are_rejected() {
         let mut store = Memory::default();
         store.slots[0] = encode(state(10), 1);
-        store.slots[0][4] = 2;
+        store.slots[0][4] = 3;
         assert_eq!(load(&mut store), Err(Error::UnsupportedVersion));
         assert_eq!(save(&mut store, state(20)), Err(Error::UnsupportedVersion));
         store.slots[0] = encode(state(10), 1);
@@ -341,5 +352,27 @@ mod tests {
     #[test]
     fn crc32_uses_standard_ieee_vector() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn migrates_version_one_conservatively_and_writes_version_two() {
+        for complete in [true, false] {
+            let mut store = Memory::default();
+            let mut original = state(42);
+            original.complete = complete;
+            let mut old = encode(original, 7);
+            old[4] = 1;
+            old[5] &= 3;
+            let checksum = crc32(&old[..32]);
+            old[32..].copy_from_slice(&checksum.to_le_bytes());
+            store.slots[0] = old;
+            let checkpoint = load(&mut store).unwrap().unwrap();
+            assert_eq!(checkpoint.generation, 7);
+            assert_eq!(checkpoint.state.complete, complete);
+            assert_eq!(checkpoint.state.elapsed_complete, complete);
+            save(&mut store, checkpoint.state).unwrap();
+            assert_eq!(store.slots[1][4], 2);
+            assert_eq!(load(&mut store).unwrap().unwrap().state, checkpoint.state);
+        }
     }
 }
