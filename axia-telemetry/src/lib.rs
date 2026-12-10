@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod aggregate;
 pub mod trip;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

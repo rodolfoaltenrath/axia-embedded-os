@@ -294,4 +294,59 @@ mod tests {
         assert!(final_expiry.rendered && final_expiry.presented);
         assert_eq!(final_expiry.next_telemetry_deadline_ms, None);
     }
+    #[test]
+    fn aggregated_source_updates_keep_independent_kernel_deadlines() {
+        use axia_telemetry::aggregate::{Aggregator, Timed, Update};
+        let mut sources = Aggregator::new();
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: None,
+            now: Some(100),
+        };
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 1000);
+        sources.merge(
+            Update {
+                speed: Some(Timed {
+                    value: Reading::valid(42),
+                    captured_at_ms: 100,
+                }),
+                ..Update::default()
+            },
+            platform.now,
+        );
+        platform.sample = Some(sources.snapshot());
+        assert_eq!(
+            kernel
+                .run_once(&mut platform)
+                .unwrap()
+                .next_telemetry_deadline_ms,
+            Some(1100)
+        );
+        platform.now = Some(800);
+        sources.merge(
+            Update {
+                engine_temp: Some(Timed {
+                    value: Reading::valid(90),
+                    captured_at_ms: 800,
+                }),
+                ..Update::default()
+            },
+            platform.now,
+        );
+        platform.sample = Some(sources.snapshot());
+        assert_eq!(
+            kernel
+                .run_once(&mut platform)
+                .unwrap()
+                .next_telemetry_deadline_ms,
+            Some(1100)
+        );
+        platform.now = Some(1100);
+        let expired = kernel.run_once(&mut platform).unwrap();
+        assert!(expired.rendered && expired.presented);
+        assert_eq!(expired.next_telemetry_deadline_ms, Some(1800));
+    }
 }

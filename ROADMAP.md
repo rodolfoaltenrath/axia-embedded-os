@@ -32,7 +32,8 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 ## 4. Telemetria e viagem
 
 - **Entregue:** leituras inicialmente indisponíveis; qualidade e expiração por campo; proteção contra horários ausentes, futuros e fora de ordem; simulação de dados.
-- **Planejado:** agregação testável de fontes independentes, tratamento de falhas, limites plausíveis baseados em especificações e testes de dados atrasados ou inconsistentes.
+- **Entregue:** agregação `no_std` de atualizações parciais, preservando horários por campo e rejeitando horários duplicados, antigos, futuros ou com relógio indisponível/regressivo; integração testada com expiração no núcleo.
+- **Planejado:** arbitragem entre fontes concorrentes, tratamento de falhas de dispositivos e limites plausíveis baseados em especificações verificadas.
 - **Entregue:** modelo de viagem `no_std` com cálculo de distância, tempo e média, reinício no simulador, detecção de lacunas e captura/restauração tipada do estado.
 - **Em andamento:** validar o modelo em cenários adicionais e definir a política de continuidade com fontes reais.
 - **Planejado:** persistência testável da viagem, proteção contra corrupção de dados e recuperação após interrupções de energia.
