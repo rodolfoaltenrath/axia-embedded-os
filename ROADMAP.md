@@ -1,8 +1,54 @@
-﻿# Roadmap
+# Roadmap do Axia Embedded OS
 
-1. Validar layout, legibilidade e viewport no dispositivo e na moldura reais; aperfeiçoar tipografia e testes de imagem.
-2. Identificar e documentar o hardware e a cadeia de inicialização com evidências primárias, preservando o firmware original.
-3. Definir boot, mapa de memória e HAL somente após confirmação do hardware; implementar drivers mínimos testáveis.
-4. Integrar fontes de telemetria confirmadas, qualidade e validade temporal; investigar diagnóstico sem presumir OBD-II.
-5. Definir armazenamento persistente e reinício de viagem, entrada física e controle de retroiluminação.
-6. Validar robustez, consumo, inicialização e comportamento em falhas no hardware real.
+Este documento descreve o estado verificável do projeto e as entregas previstas. O GP-430 ainda não foi identificado fisicamente; especificações de memória, processador e tela são provisórias. Nenhuma etapa de gravação de firmware ou comunicação com o veículo está autorizada por este roadmap.
+
+Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em andamento** — trabalho iniciado, ainda sem todos os critérios; **Planejado** — depende de implementação ou validação; **Dependente do hardware** — requer evidências do aparelho ou veículo.
+
+## 1. Fundação e ferramentas
+
+- **Entregue:** workspace Rust com núcleo, HAL, renderização, interface, telemetria, simulador e boot experimental separados; crates de execução do núcleo usam `no_std`.
+- **Entregue:** testes automatizados, `cargo fmt`, `check` e Clippy; teste de boot reproduzível no QEMU Cortex-M3.
+- **Em andamento:** ampliar a cobertura das plataformas bare metal e automatizar as verificações de todos os alvos suportados.
+- **Em andamento:** workflow de CI para Windows e bancadas ARM no QEMU; falta validar a primeira execução no GitHub.
+- **Planejado:** versões mínimas de ferramentas, builds reproduzíveis e relatórios de tamanho e consumo de memória.
+
+## 2. Núcleo e inicialização
+
+- **Entregue:** núcleo síncrono com processamento limitado de eventos, política de validade de telemetria e apresentação de framebuffer; FIFO limitada na HAL.
+- **Entregue:** imagem de teste QEMU MPS2/Cortex-M3 inicializa, renderiza em RAM e testa interrupção e expiração de dados; o framebuffer não é exibido pelo QEMU.
+- **Entregue:** bancada QEMU `virt` Cortex-A15/ARMv7-A inicializa o núcleo, verifica BSS, renderiza em RAM e testa navegação. É independente do aparelho real; a compatibilidade ARMv6 ainda não foi demonstrada.
+- **Planejado:** contratos de inicialização e interrupções por plataforma, mecanismo de espera e despertar com relógio monotônico, temporizadores e testes de condições de corrida.
+- **Planejado:** definir tratamento de falhas, limites de pilha/memória, diagnóstico, watchdog e política de recuperação conforme requisitos reais; avaliar necessidade de escalonador antes de implementá-lo.
+- **Dependente do hardware:** boot real, mapa de memória, MMU/cache e adaptação específica ao processador, somente após identificação documentada.
+
+## 3. Gráficos, interface e simulador
+
+- **Entregue:** framebuffer RGB565/XRGB8888, stride, clipping, composição alfa, fonte incorporada, viewport, redesenho por região e três telas com navegação por teclado e arrasto.
+- **Entregue:** modos diurno e noturno e simulador desktop com fonte de dados explicitamente simulada.
+- **Em andamento:** ampliar a correção de clipping, composição e atualizações parciais; comparar visualmente com as referências e validar a legibilidade.
+- **Planejado:** primitivas e componentes restantes, testes visuais reproduzíveis, medição de desempenho e recursos de acessibilidade pertinentes ao display.
+- **Dependente do hardware:** validar a área visível na moldura, o display, a retroiluminação e a entrada física/touch.
+
+## 4. Telemetria e viagem
+
+- **Entregue:** leituras inicialmente indisponíveis; qualidade e expiração por campo; proteção contra horários ausentes, futuros e fora de ordem; simulação de dados.
+- **Planejado:** agregação testável de fontes independentes, tratamento de falhas, limites plausíveis baseados em especificações e testes de dados atrasados ou inconsistentes.
+- **Planejado:** modelo de viagem com reinício explícito, cálculo de distância/tempo/média e persistência testável; política para interrupções e corrupção de dados.
+- **Dependente do hardware:** integração do GPS, sensores e diagnóstico conforme documentação e medições; não presumir OBD-II.
+
+## 5. Descoberta e suporte do dispositivo
+
+- **Dependente do hardware:** registrar identificação da placa, SoC, RAM, flash, tela, touch, interfaces, tensões e pontos de teste com evidências e fotos.
+- **Dependente do hardware:** documentar cadeia de boot e meios de recuperação, preservar cópia verificável do firmware e avaliar riscos antes de qualquer alteração física.
+- **Dependente do hardware:** projetar e testar drivers nativos para os controladores efetivamente identificados, começando por inicialização, display, entrada e armazenamento.
+- **Dependente do hardware:** integrar energia e alimentação automotiva, proteção e comportamento de desligamento após medições e projeto específicos.
+
+## 6. Integração e validação
+
+- **Planejado:** testes de longa duração, recuperação de falhas, dados ausentes, robustez de entrada, consumo de memória e tempo de inicialização.
+- **Dependente do hardware:** executar o sistema no dispositivo de forma recuperável, medir comportamento térmico e elétrico e validar o display na montagem.
+- **Dependente do veículo:** validar telemetria e interface em ambiente controlado, sem presumir compatibilidade; definir critérios de segurança e confiabilidade antes de qualquer uso em condução.
+
+## Critério de conclusão
+
+A construção do sistema para o GP-430 só poderá ser considerada concluída quando o hardware e seu boot forem identificados, os componentes necessários funcionarem diretamente no dispositivo e houver evidência de testes de integração, recuperação e confiabilidade. Os testes em QEMU e no simulador não demonstram compatibilidade com o aparelho.

@@ -1,0 +1,22 @@
+[package]
+name = "axia-boot-virt"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+qemu-virt = []
+smoke = ["qemu-virt"]
+
+[[bin]]
+name = "axia-qemu-virt"
+path = "src/main.rs"
+test = false
+bench = false
+required-features = ["qemu-virt"]
+
+[dependencies]
+axia-hal = { path = "../../axia-hal" }
+axia-kernel = { path = "../../axia-kernel" }
+axia-render = { path = "../../axia-render" }
+axia-telemetry = { path = "../../axia-telemetry" }
+axia-ui = { path = "../../axia-ui" }

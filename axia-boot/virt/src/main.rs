@@ -1,0 +1,173 @@
+#![no_std]
+#![no_main]
+
+#[cfg(not(axia_qemu_armv7a))]
+compile_error!("axia-qemu-virt requires --target armv7a-none-eabi");
+
+use axia_hal::{Input, Platform};
+use axia_kernel::Kernel;
+use axia_render::{Framebuffer, PixelFormat, Rect};
+use axia_telemetry::Sample;
+use core::{
+    arch::{asm, global_asm},
+    convert::Infallible,
+    panic::PanicInfo,
+};
+
+// QEMU loads this ELF into RAM and enters in A32 state. This initializes only
+// the test image's stack and BSS; it is not a boot sequence for the GP-430.
+global_asm!(
+    r#"
+    .syntax unified
+    .arm
+    .section .text.boot, "ax"
+    .global _start
+    .type _start, %function
+_start:
+    cpsid if
+    ldr sp, =__stack_top
+    ldr r0, =__bss_start
+    ldr r1, =__bss_end
+    .if {probe}
+    ldr r3, =BSS_PROBE
+    mov r2, #0xa5
+    str r2, [r3]
+    .endif
+    mov r2, #0
+1:
+    cmp r0, r1
+    strlo r2, [r0], #4
+    blo 1b
+    bl rust_main
+2:
+    wfi
+    b 2b
+"#,
+    probe = const cfg!(feature = "smoke") as u8,
+);
+
+const WIDTH: usize = 480;
+const HEIGHT: usize = 272;
+static mut PIXELS: [u8; WIDTH * HEIGHT * 2] = [0; WIDTH * HEIGHT * 2];
+#[no_mangle]
+static mut BSS_PROBE: u32 = 0;
+
+// Semihosting is exclusively for QEMU test output, not a hardware driver.
+fn write0(message: &'static [u8]) {
+    debug_assert_eq!(message.last(), Some(&0));
+    // SAFETY: QEMU semihosting uses SVC with r0=SYS_WRITE0 and r1 pointing to
+    // a static NUL-terminated string. This image is only run with semihosting enabled.
+    unsafe {
+        asm!("svc #0x123456", inout("r0") 4u32 => _, in("r1") message.as_ptr(), options(nostack));
+    }
+}
+#[cfg(feature = "smoke")]
+fn exit(success: bool) -> ! {
+    let reason = if success { 0x20026u32 } else { 0x20023u32 };
+    // SAFETY: QEMU implements Arm semihosting SYS_EXIT for this test image.
+    unsafe {
+        asm!("svc #0x123456", inout("r0") 0x18u32 => _, in("r1") reason, options(nostack));
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+struct MemoryPlatform<'a> {
+    pixels: &'a mut [u8],
+    input: Option<Input>,
+}
+impl Platform for MemoryPlatform<'_> {
+    type PresentError = Infallible;
+    fn poll_input(&mut self) -> Option<Input> {
+        self.input.take()
+    }
+    fn take_telemetry(&mut self) -> Option<Sample> {
+        None
+    }
+    fn monotonic_ms(&mut self) -> Option<u64> {
+        None
+    }
+    fn framebuffer(&mut self) -> Framebuffer<'_> {
+        Framebuffer::new(
+            self.pixels,
+            WIDTH as u32,
+            HEIGHT as u32,
+            WIDTH * 2,
+            PixelFormat::Rgb565,
+        )
+        .expect("framebuffer")
+    }
+    fn present(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+}
+
+#[no_mangle]
+extern "C" fn rust_main() -> ! {
+    // SAFETY: startup clears BSS and calls this entry once on the sole QEMU CPU,
+    // with interrupts disabled. No other references to these statics are created.
+    let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PIXELS) };
+    // SAFETY: this volatile read verifies startup initialized the dedicated BSS probe.
+    if unsafe { core::ptr::read_volatile(core::ptr::addr_of!(BSS_PROBE)) } != 0 {
+        panic!("BSS");
+    }
+    let mut platform = MemoryPlatform {
+        pixels,
+        input: None,
+    };
+    let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+    let first = kernel.run_once(&mut platform).unwrap();
+    if !first.rendered || !first.presented {
+        panic!("initial render");
+    }
+    let before = platform
+        .pixels
+        .iter()
+        .fold(0u32, |a, &p| a.wrapping_mul(31).wrapping_add(u32::from(p)));
+    if before == 0 {
+        panic!("empty framebuffer");
+    }
+    let idle = kernel.run_once(&mut platform).unwrap();
+    if idle.rendered || idle.presented {
+        panic!("idle");
+    }
+    platform.input = Some(Input::Next);
+    let navigation = kernel.run_once(&mut platform).unwrap();
+    if navigation.inputs != 1
+        || !navigation.rendered
+        || !navigation.presented
+        || kernel.screen() != axia_ui::Screen::Engine
+    {
+        panic!("navigation");
+    }
+    let after = platform
+        .pixels
+        .iter()
+        .fold(0u32, |a, &p| a.wrapping_mul(31).wrapping_add(u32::from(p)));
+    if before == after {
+        panic!("framebuffer unchanged");
+    }
+    write0(b"AXIA: ARMv7-A boot OK; BSS OK; render OK; navigation OK\n\0");
+    #[cfg(feature = "smoke")]
+    exit(true);
+    #[cfg(not(feature = "smoke"))]
+    loop {
+        // SAFETY: WFI has no memory operands. This isolated QEMU image has no
+        // configured interrupts and therefore intentionally remains asleep.
+        unsafe {
+            asm!("wfi", options(nomem, nostack));
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    write0(b"AXIA: ARMv7-A boot FAILED\n\0");
+    #[cfg(feature = "smoke")]
+    exit(false);
+    #[cfg(not(feature = "smoke"))]
+    loop {
+        core::hint::spin_loop();
+    }
+}
