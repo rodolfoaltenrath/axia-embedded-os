@@ -17,7 +17,8 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** núcleo síncrono com processamento limitado de eventos, política de validade de telemetria e apresentação de framebuffer; FIFO limitada na HAL.
 - **Entregue:** imagem de teste QEMU MPS2/Cortex-M3 inicializa, renderiza em RAM e testa interrupção e expiração de dados; o framebuffer não é exibido pelo QEMU.
 - **Entregue:** bancada QEMU `virt` Cortex-A15/ARMv7-A inicializa o núcleo, verifica BSS, renderiza em RAM e testa navegação. É independente do aparelho real; a compatibilidade ARMv6 ainda não foi demonstrada.
-- **Planejado:** contratos de inicialização e interrupções por plataforma, mecanismo de espera e despertar com relógio monotônico, temporizadores e testes de condições de corrida.
+- **Entregue:** contrato de espera por trabalho e prazo de telemetria, laço de execução por iteração e teste de despertar por SysTick na bancada Cortex-M3; a espera atômica é responsabilidade da plataforma.
+- **Planejado:** inicialização e interrupções por plataforma, relógio monotônico e temporizadores gerais, além de validação de condições de corrida em cada implementação real.
 - **Planejado:** definir tratamento de falhas, limites de pilha/memória, diagnóstico, watchdog e política de recuperação conforme requisitos reais; avaliar necessidade de escalonador antes de implementá-lo.
 - **Dependente do hardware:** boot real, mapa de memória, MMU/cache e adaptação específica ao processador, somente após identificação documentada.
 

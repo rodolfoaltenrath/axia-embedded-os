@@ -4,7 +4,7 @@
 //! supply input and telemetry, present the framebuffer and arrange idle/wakeup.
 #![no_std]
 
-use axia_hal::{Input, Platform};
+use axia_hal::{Input, Platform, WaitPlatform};
 use axia_render::{Framebuffer, Rect};
 use axia_telemetry::{Freshness, Telemetry, Timeouts};
 use axia_ui::{Dashboard, Event, Screen};
@@ -18,6 +18,22 @@ pub struct Iteration {
     pub presented: bool,
     pub more_input_possible: bool,
     pub next_telemetry_deadline_ms: Option<u64>,
+}
+
+/// Execution and wait errors are distinct; a failed presentation is retried
+/// by the next iteration, and a failed wait must not be treated as sleep.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DriveError<P, W> {
+    Present(P),
+    Wait(W),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DriveResult {
+    pub iteration: Iteration,
+    /// True means the platform wait method was invoked, not necessarily that
+    /// the CPU entered sleep (work may already have been pending).
+    pub waited: bool,
 }
 /// Coordinates one bounded iteration without owning hardware or allocating memory.
 pub struct Kernel {
@@ -93,6 +109,22 @@ impl Kernel {
             more_input_possible: count == LIMIT,
             next_telemetry_deadline_ms: self.freshness.deadline_ms(),
         })
+    }
+
+    /// Run one bounded iteration and delegate idle/wakeup to the platform.
+    /// The platform owns the atomic pending-work check, timer and sleep.
+    pub fn drive_once<P: WaitPlatform>(
+        &mut self,
+        platform: &mut P,
+    ) -> Result<DriveResult, DriveError<P::PresentError, P::WaitError>> {
+        let iteration = self.run_once(platform).map_err(DriveError::Present)?;
+        let waited = !iteration.more_input_possible;
+        if waited {
+            platform
+                .wait_for_work(iteration.next_telemetry_deadline_ms)
+                .map_err(DriveError::Wait)?;
+        }
+        Ok(DriveResult { iteration, waited })
     }
     pub fn screen(&self) -> Screen {
         self.dashboard.screen()
@@ -175,6 +207,114 @@ mod tests {
                 Ok(())
             }
         }
+    }
+    struct WaitTestPlatform {
+        inner: TestPlatform,
+        calls: usize,
+        deadline: Option<u64>,
+        fail_wait: bool,
+        inject_input: bool,
+    }
+    impl Platform for WaitTestPlatform {
+        type PresentError = ();
+        fn poll_input(&mut self) -> Option<Input> {
+            self.inner.poll_input()
+        }
+        fn take_telemetry(&mut self) -> Option<axia_telemetry::Sample> {
+            self.inner.take_telemetry()
+        }
+        fn monotonic_ms(&mut self) -> Option<u64> {
+            self.inner.monotonic_ms()
+        }
+        fn framebuffer(&mut self) -> Framebuffer<'_> {
+            self.inner.framebuffer()
+        }
+        fn present(&mut self) -> Result<(), ()> {
+            self.inner.present()
+        }
+    }
+    impl WaitPlatform for WaitTestPlatform {
+        type WaitError = &'static str;
+        fn wait_for_work(&mut self, deadline_ms: Option<u64>) -> Result<(), Self::WaitError> {
+            self.calls += 1;
+            self.deadline = deadline_ms;
+            if self.fail_wait {
+                return Err("timer unavailable");
+            }
+            // Model an event arriving after the iteration and before the final
+            // atomic check. The next iteration must consume it.
+            if self.inject_input {
+                self.inner.remaining += 1;
+                self.inject_input = false;
+            }
+            Ok(())
+        }
+    }
+    fn wait_platform() -> WaitTestPlatform {
+        WaitTestPlatform {
+            inner: TestPlatform {
+                pixels: [0; 480 * 272 * 2],
+                remaining: 0,
+                presentations: 0,
+                fail: false,
+                sample: None,
+                now: Some(0),
+            },
+            calls: 0,
+            deadline: None,
+            fail_wait: false,
+            inject_input: false,
+        }
+    }
+
+    #[test]
+    fn drive_skips_wait_for_backlog_and_delivers_events_at_wait_boundary() {
+        let mut platform = wait_platform();
+        platform.inner.remaining = 33;
+        platform.inject_input = true;
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let first = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(first.iteration.inputs, 32);
+        assert!(!first.waited);
+        assert_eq!(platform.calls, 0);
+        let second = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(second.iteration.inputs, 1);
+        assert!(second.waited);
+        let third = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(third.iteration.inputs, 1);
+    }
+
+    #[test]
+    fn drive_passes_deadline_and_preserves_present_retry_on_error() {
+        use axia_telemetry::Sample;
+        let mut platform = wait_platform();
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                speed: Reading::valid(42),
+                ..Telemetry::default()
+            },
+            Some(0),
+        ));
+        platform.inner.fail = true;
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 1000);
+        assert_eq!(
+            kernel.drive_once(&mut platform),
+            Err(DriveError::Present(()))
+        );
+        assert_eq!(platform.calls, 0);
+        platform.inner.fail = false;
+        let retry = kernel.drive_once(&mut platform).unwrap();
+        assert!(retry.iteration.presented && retry.waited);
+        assert_eq!(platform.deadline, Some(1000));
+        platform.inner.now = Some(1000);
+        let expiry = kernel.drive_once(&mut platform).unwrap();
+        assert!(expiry.iteration.rendered && expiry.iteration.presented);
+        assert_eq!(platform.deadline, None);
+        platform.fail_wait = true;
+        assert_eq!(
+            kernel.drive_once(&mut platform),
+            Err(DriveError::Wait("timer unavailable"))
+        );
     }
     #[test]
     fn platform_iteration_bounds_input_and_retries_failed_presentation() {

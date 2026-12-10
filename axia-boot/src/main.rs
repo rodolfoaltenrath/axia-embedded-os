@@ -108,6 +108,19 @@ impl Platform for MemoryPlatform<'_> {
         Ok(())
     }
 }
+#[cfg(feature = "smoke")]
+impl axia_hal::WaitPlatform for MemoryPlatform<'_> {
+    type WaitError = &'static str;
+    fn wait_for_work(&mut self, deadline_ms: Option<u64>) -> Result<(), Self::WaitError> {
+        // This particular probe only supports an externally armed input timer;
+        // it must refuse deadlines rather than silently sleep through them.
+        if deadline_ms.is_some() || self.sample.is_some() {
+            return Err("unsupported pending telemetry or deadline");
+        }
+        wait_for_test_input();
+        Ok(())
+    }
+}
 #[entry]
 fn main() -> ! {
     // cortex-m-rt gives this entry function exclusive access to the static buffer.
@@ -176,8 +189,9 @@ fn main() -> ! {
         peripherals.SYST.clear_current();
         peripherals.SYST.enable_interrupt();
         peripherals.SYST.enable_counter();
-        if !wait_for_test_input() {
-            panic!("SysTick did not wake the idle core");
+        let wait = kernel.drive_once(&mut platform).expect("test wait");
+        if !wait.waited || wait.iteration.inputs != 0 {
+            panic!("kernel did not wait for SysTick");
         }
         peripherals.SYST.disable_counter();
         peripherals.SYST.disable_interrupt();

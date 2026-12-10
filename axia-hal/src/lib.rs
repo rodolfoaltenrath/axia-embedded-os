@@ -85,6 +85,20 @@ pub trait Platform {
     fn present(&mut self) -> Result<(), Self::PresentError>;
 }
 
+/// A platform that can wait for input, telemetry or a monotonic deadline.
+///
+/// `wait_for_work` must atomically coordinate its final pending-work check with
+/// entering sleep, so events arriving during that transition cannot be lost.
+/// For `Some(deadline)`, it must return no later than that deadline in the
+/// `Platform::monotonic_ms` clock domain, or return an error if it cannot.
+/// `None` permits waiting indefinitely for input or telemetry. Spurious wakeups
+/// are permitted. A platform must not rely on this method for synchronization
+/// between producers and queues: that remains platform-specific.
+pub trait WaitPlatform: Platform {
+    type WaitError;
+    fn wait_for_work(&mut self, deadline_ms: Option<u64>) -> Result<(), Self::WaitError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
