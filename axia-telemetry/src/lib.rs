@@ -182,6 +182,7 @@ impl Freshness {
             previous: &mut Option<u64>,
             incoming: Option<u64>,
             was_unusable: bool,
+            changed: bool,
             now_ms: Option<u64>,
             regressed: bool,
         ) -> bool {
@@ -193,7 +194,7 @@ impl Freshness {
                 return true;
             }
             match *previous {
-                Some(old) if new < old || (was_unusable && new == old) => true,
+                Some(old) if new < old || (new == old && (was_unusable || changed)) => true,
                 _ => {
                     *previous = Some(new);
                     false
@@ -211,6 +212,7 @@ impl Freshness {
                     &mut self.high_water.$field,
                     sample.captured_at_ms.$field,
                     self.data.$field.quality != Quality::Valid,
+                    sample.data.$field != self.data.$field,
                     now_ms,
                     regressed,
                 ) {
@@ -230,6 +232,21 @@ impl Freshness {
             &mut self.high_water.clock,
             sample.captured_at_ms.clock,
             self.data.clock_quality != Quality::Valid,
+            (
+                sample.data.day,
+                sample.data.month,
+                sample.data.year,
+                sample.data.hour,
+                sample.data.minute,
+                sample.data.clock_quality,
+            ) != (
+                self.data.day,
+                self.data.month,
+                self.data.year,
+                self.data.hour,
+                self.data.minute,
+                self.data.clock_quality,
+            ),
             now_ms,
             regressed,
         ) {
@@ -239,6 +256,7 @@ impl Freshness {
             &mut self.high_water.status,
             sample.captured_at_ms.status,
             self.data.status == Status::Unavailable,
+            sample.data.status != self.data.status,
             now_ms,
             regressed,
         ) {
@@ -253,7 +271,13 @@ impl Freshness {
         if let Some(sample) = self.pending.take() {
             self.apply(sample, now_ms, regressed);
         }
-        self.last_now_ms = now_ms;
+        // Preserve the clock's high-water mark through missing and regressing
+        // readings; a later partial recovery must not make old time trustworthy.
+        if !regressed {
+            if let Some(now) = now_ms {
+                self.last_now_ms = Some(now);
+            }
+        }
         let expired = |captured: Option<u64>, timeout_ms: u64| -> bool {
             regressed
                 || match (captured, now_ms) {
@@ -523,5 +547,60 @@ mod tests {
         assert_eq!(monitor.update(Some(1001)).speed.quality, Quality::Stale);
         monitor.observe(Sample::uniform(data, Some(1002)));
         assert_eq!(monitor.update(Some(1002)).speed.quality, Quality::Valid);
+    }
+    #[test]
+    fn regression_or_missing_clock_does_not_lower_clock_high_water() {
+        let mut monitor = Freshness::new(5_000);
+        let data = Telemetry {
+            speed: Reading::valid(42),
+            ..Telemetry::default()
+        };
+        monitor.observe(Sample::uniform(data, Some(80)));
+        assert_eq!(monitor.update(Some(100)).speed.quality, Quality::Valid);
+        assert_eq!(monitor.update(Some(90)).speed.quality, Quality::Stale);
+        monitor.observe(Sample::uniform(data, Some(95)));
+        assert_eq!(monitor.update(Some(95)).speed.quality, Quality::Stale);
+        assert_eq!(monitor.update(None).speed.quality, Quality::Stale);
+        monitor.observe(Sample::uniform(data, Some(99)));
+        assert_eq!(monitor.update(Some(99)).speed.quality, Quality::Stale);
+        monitor.observe(Sample::uniform(data, Some(100)));
+        assert_eq!(monitor.update(Some(100)).speed.quality, Quality::Valid);
+    }
+
+    #[test]
+    fn changed_values_cannot_reuse_their_old_capture_timestamp() {
+        let mut monitor = Freshness::new(5_000);
+        let data = Telemetry {
+            speed: Reading::valid(42),
+            clock_quality: Quality::Valid,
+            status: Status::Normal,
+            ..Telemetry::default()
+        };
+        monitor.observe(Sample::uniform(data, Some(100)));
+        assert_eq!(monitor.update(Some(100)).speed, Reading::valid(42));
+        // Repeating the exact aggregate is legitimate when another source updates.
+        monitor.observe(Sample::uniform(data, Some(100)));
+        assert_eq!(monitor.update(Some(101)).speed, Reading::valid(42));
+        let changed = Telemetry {
+            speed: Reading::valid(99),
+            minute: 2,
+            status: Status::Warning,
+            ..data
+        };
+        monitor.observe(Sample::uniform(changed, Some(100)));
+        let result = monitor.update(Some(102));
+        assert_eq!(result.speed.quality, Quality::Stale);
+        assert_eq!(result.clock_quality, Quality::Stale);
+        assert_eq!(result.status, Status::Unavailable);
+        monitor.observe(Sample::uniform(data, Some(100)));
+        let duplicate = monitor.update(Some(103));
+        assert_eq!(duplicate.speed.quality, Quality::Stale);
+        assert_eq!(duplicate.clock_quality, Quality::Stale);
+        assert_eq!(duplicate.status, Status::Unavailable);
+        monitor.observe(Sample::uniform(changed, Some(104)));
+        let newer = monitor.update(Some(104));
+        assert_eq!(newer.speed, Reading::valid(99));
+        assert_eq!(newer.clock_quality, Quality::Valid);
+        assert_eq!(newer.status, Status::Warning);
     }
 }

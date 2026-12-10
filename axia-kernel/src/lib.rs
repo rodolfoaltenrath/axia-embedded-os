@@ -489,4 +489,41 @@ mod tests {
         assert!(expired.rendered && expired.presented);
         assert_eq!(expired.next_telemetry_deadline_ms, Some(1800));
     }
+    #[test]
+    fn regressing_clock_cannot_restore_stale_display_until_high_water() {
+        use axia_telemetry::Sample;
+        let data = Telemetry {
+            speed: Reading::valid(42),
+            ..Telemetry::default()
+        };
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: Some(Sample::uniform(data, Some(800))),
+            now: Some(1000),
+        };
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 5_000);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        let checksum = |pixels: &[u8]| {
+            pixels.iter().fold(0u64, |acc, &p| {
+                acc.wrapping_mul(31).wrapping_add(u64::from(p))
+            })
+        };
+        let fresh = checksum(&platform.pixels);
+        platform.now = Some(900);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        let stale = checksum(&platform.pixels);
+        assert_ne!(fresh, stale);
+        platform.now = Some(950);
+        platform.sample = Some(Sample::uniform(data, Some(950)));
+        let partial = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(partial.next_telemetry_deadline_ms, None);
+        assert_eq!(checksum(&platform.pixels), stale);
+        platform.now = Some(1000);
+        platform.sample = Some(Sample::uniform(data, Some(1000)));
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(checksum(&platform.pixels), fresh);
+    }
 }
