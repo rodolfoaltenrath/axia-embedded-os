@@ -14,7 +14,7 @@ use axia_telemetry::Sample;
 #[cfg(feature = "smoke")]
 use core::{
     cell::RefCell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use core::{convert::Infallible, panic::PanicInfo};
 use cortex_m_rt::entry;
@@ -35,11 +35,19 @@ static TEST_INPUT_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static TEST_TIMER_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "smoke")]
 static TEST_TIMER_FIRED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "smoke")]
+static TEST_CLOCK_MODE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "smoke")]
+static TEST_CLOCK_TICKS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(feature = "smoke")]
 #[exception]
 fn SysTick() {
-    if TEST_TIMER_MODE.load(Ordering::Acquire) {
+    if TEST_CLOCK_MODE.load(Ordering::Acquire) {
+        // Saturate instead of wrapping and falsely moving the clock backwards.
+        let _ = TEST_CLOCK_TICKS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+    } else if TEST_TIMER_MODE.load(Ordering::Acquire) {
         TEST_TIMER_FIRED.store(true, Ordering::Release);
     } else {
         cortex_m::interrupt::free(|cs| {
@@ -92,6 +100,11 @@ impl Platform for MemoryPlatform<'_> {
         self.sample.take()
     }
     fn monotonic_ms(&mut self) -> Option<u64> {
+        #[cfg(feature = "smoke")]
+        if TEST_CLOCK_MODE.load(Ordering::Acquire) {
+            let ticks = TEST_CLOCK_TICKS.load(Ordering::Acquire);
+            return (ticks != u32::MAX).then_some(u64::from(ticks));
+        }
         self.now_ms
     }
     fn framebuffer(&mut self) -> Framebuffer<'_> {
@@ -112,10 +125,30 @@ impl Platform for MemoryPlatform<'_> {
 impl axia_hal::WaitPlatform for MemoryPlatform<'_> {
     type WaitError = &'static str;
     fn wait_for_work(&mut self, deadline_ms: Option<u64>) -> Result<(), Self::WaitError> {
-        // This particular probe only supports an externally armed input timer;
-        // it must refuse deadlines rather than silently sleep through them.
-        if deadline_ms.is_some() || self.sample.is_some() {
-            return Err("unsupported pending telemetry or deadline");
+        if self.sample.is_some() {
+            return Ok(());
+        }
+        if TEST_CLOCK_MODE.load(Ordering::Acquire) {
+            return cortex_m::interrupt::free(|cs| {
+                let ticks = TEST_CLOCK_TICKS.load(Ordering::Acquire);
+                if ticks == u32::MAX {
+                    return Err("test clock exhausted");
+                }
+                if !TEST_INPUTS.borrow(cs).borrow().is_empty()
+                    || deadline_ms.is_some_and(|deadline| u64::from(ticks) >= deadline)
+                {
+                    return Ok(());
+                }
+                // A pending SysTick wakes WFI even while its handler is masked;
+                // the handler runs after this critical section exits.
+                cortex_m::asm::dsb();
+                cortex_m::asm::wfi();
+                Ok(())
+            });
+        }
+        // The input-only probe cannot promise a deadline.
+        if deadline_ms.is_some() {
+            return Err("deadline clock unavailable");
         }
         wait_for_test_input();
         Ok(())
@@ -279,6 +312,53 @@ fn main() -> ! {
         if TEST_INPUT_OVERFLOW.load(Ordering::Acquire) {
             panic!("test input queue overflow");
         }
+        // Exercise the actual drive/wait/deadline path with a periodic
+        // interrupt-count clock. It is a QEMU test clock, not a production
+        // elapsed-time source: masked interrupts can coalesce.
+        TEST_CLOCK_TICKS.store(200, Ordering::Release);
+        TEST_CLOCK_MODE.store(true, Ordering::Release);
+        peripherals.SYST.set_reload(25_000 - 1);
+        peripherals.SYST.clear_current();
+        peripherals.SYST.enable_interrupt();
+        peripherals.SYST.enable_counter();
+        let captured = platform.monotonic_ms().expect("periodic clock");
+        platform.sample = Some(Sample::uniform(sample, Some(captured)));
+        let first = kernel
+            .drive_once(&mut platform)
+            .expect("periodic first wait");
+        if first.iteration.next_telemetry_deadline_ms != Some(captured + 100) || !first.waited {
+            panic!("periodic deadline not armed");
+        }
+        let mut expired = false;
+        for _ in 0..1000 {
+            let result = kernel.drive_once(&mut platform).expect("periodic wait");
+            if result.iteration.next_telemetry_deadline_ms.is_none() {
+                if !result.iteration.rendered || !result.iteration.presented {
+                    panic!("periodic deadline did not redraw");
+                }
+                expired = true;
+                break;
+            }
+        }
+        peripherals.SYST.disable_counter();
+        peripherals.SYST.disable_interrupt();
+        TEST_CLOCK_MODE.store(false, Ordering::Release);
+        if !expired {
+            panic!("periodic deadline never expired");
+        }
+        TEST_CLOCK_MODE.store(true, Ordering::Release);
+        let now = platform.monotonic_ms().expect("periodic clock");
+        if axia_hal::WaitPlatform::wait_for_work(&mut platform, Some(now)).is_err() {
+            panic!("elapsed deadline should not wait");
+        }
+        TEST_CLOCK_TICKS.store(u32::MAX, Ordering::Release);
+        if platform.monotonic_ms().is_some()
+            || axia_hal::WaitPlatform::wait_for_work(&mut platform, None).is_ok()
+        {
+            panic!("exhausted clock must fail closed");
+        }
+        TEST_CLOCK_MODE.store(false, Ordering::Release);
+        hprintln!("AXIA: periodic clock and kernel deadline wake OK");
         let mut trip = axia_telemetry::trip::Trip::new(60_000);
         trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();
         trip.observe(60_000, axia_telemetry::Reading::valid(0))
