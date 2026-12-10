@@ -1,17 +1,20 @@
 mod platform;
+mod trip_store;
 
 use axia_hal::Input;
 use axia_kernel::Kernel;
 use axia_render::Rect;
 use axia_telemetry::{
-    trip::{Trip, TripMetrics},
+    trip::{storage, ResumePolicy, Trip, TripMetrics},
     Quality, Reading, Status, Telemetry, TelemetrySource,
 };
 use axia_ui::Swipe;
 use chrono::{Datelike, Local, Timelike};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 use platform::{gesture_input, DesktopPlatform};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use trip_store::FileSlots;
 
 struct Simulation {
     start: Instant,
@@ -75,7 +78,16 @@ impl TelemetrySource for Simulation {
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let store_path = if let Some(index) = args.iter().position(|arg| arg == "--trip-store") {
+        if index + 1 >= args.len() {
+            return Err("--trip-store exige um diretório".into());
+        }
+        args.remove(index);
+        Some(PathBuf::from(args.remove(index)))
+    } else {
+        None
+    };
     let viewport = if args.len() == 4 {
         Rect::new(
             args[0].parse()?,
@@ -86,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if args.is_empty() {
         Rect::new(0, 0, 480, 272)
     } else {
-        return Err("uso: axia-simulator [x y largura altura]".into());
+        return Err("uso: axia-simulator [--trip-store diretório] [x y largura altura]".into());
     };
     if viewport.x < 0
         || viewport.y < 0
@@ -96,6 +108,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || viewport.y as u64 + viewport.h as u64 > 272
     {
         return Err("viewport deve estar dentro de 480 × 272".into());
+    }
+    let mut simulation = Simulation::new();
+    let mut store = store_path.as_deref().map(FileSlots::open).transpose()?;
+    if let Some(store) = &mut store {
+        if let Some(checkpoint) =
+            storage::load(store).map_err(|error| format!("falha ao carregar viagem: {error:?}"))?
+        {
+            if checkpoint.recovered {
+                eprintln!("Viagem recuperada de um checkpoint anterior; um dos registros está corrompido.");
+            }
+            simulation.trip = Trip::restore(checkpoint.state, 3_000, ResumePolicy::Unknown)
+                .map_err(|error| format!("estado de viagem inválido: {error:?}"))?;
+            eprintln!("Viagem restaurada; distância e média estão desatualizadas porque o intervalo desligado é desconhecido.");
+        }
     }
     let mut window = Window::new(
         "Axia — simulador de telemetria",
@@ -110,8 +136,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_target_fps(30);
     let mut platform = DesktopPlatform::new(window);
     let mut kernel = Kernel::new(viewport);
-    let mut simulation = Simulation::new();
     let mut next_sample = Instant::now();
+    let mut next_checkpoint = Instant::now() + Duration::from_secs(10);
     let mut swipe = Swipe::default();
     let mut mouse_was_down = false;
     while platform.presenter.is_open() && !platform.presenter.is_key_down(Key::Escape) {
@@ -126,6 +152,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Key::N => platform.push(Input::ToggleTheme)?,
                 Key::R => {
                     simulation.reset_trip();
+                    if let Some(store) = &mut store {
+                        storage::save(store, simulation.trip.snapshot()).map_err(|error| {
+                            format!("falha ao salvar reinício da viagem: {error:?}")
+                        })?;
+                        next_checkpoint = Instant::now() + Duration::from_secs(10);
+                    }
                     next_sample = Instant::now();
                 }
                 _ => {}
@@ -154,6 +186,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             next_sample = Instant::now() + Duration::from_secs(1);
             platform.set_telemetry(simulation.sample());
         }
+        if Instant::now() >= next_checkpoint {
+            if let Some(store) = &mut store {
+                storage::save(store, simulation.trip.snapshot())
+                    .map_err(|error| format!("falha ao salvar viagem: {error:?}"))?;
+            }
+            next_checkpoint = Instant::now() + Duration::from_secs(10);
+        }
         loop {
             let iteration = kernel.run_once(&mut platform)?;
             if !iteration.presented {
@@ -164,6 +203,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
         }
+    }
+    if let Some(store) = &mut store {
+        storage::save(store, simulation.trip.snapshot())
+            .map_err(|error| format!("falha ao salvar viagem ao fechar: {error:?}"))?;
     }
     Ok(())
 }
