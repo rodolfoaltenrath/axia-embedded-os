@@ -1,0 +1,21 @@
+[package]
+name = "axia-boot-armv6"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+qemu-armv6 = []
+
+[[bin]]
+name = "axia-qemu-armv6"
+path = "src/main.rs"
+test = false
+bench = false
+required-features = ["qemu-armv6"]
+
+[dependencies]
+axia-hal = { path = "../../axia-hal" }
+axia-kernel = { path = "../../axia-kernel" }
+axia-render = { path = "../../axia-render" }
+axia-telemetry = { path = "../../axia-telemetry" }
+axia-ui = { path = "../../axia-ui" }

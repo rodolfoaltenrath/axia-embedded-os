@@ -38,6 +38,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "axia-boot-armv6"
+version = "0.1.0"
+dependencies = [
+ "axia-hal",
+ "axia-kernel",
+ "axia-render",
+ "axia-telemetry",
+ "axia-ui",
+]
+
+[[package]]
 name = "axia-boot-virt"
 version = "0.1.0"
 dependencies = [

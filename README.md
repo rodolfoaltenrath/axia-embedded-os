@@ -13,3 +13,5 @@ Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulato
 Para verificar: `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` e `cargo test --workspace`.
 
 A arquitetura e limitações estão em [docs/architecture.md](docs/architecture.md); as referências originais estão em `assets/references`. As bibliotecas `axia-render`, `axia-telemetry`, `axia-ui` e `axia-kernel` são `no_std`; a janela é somente uma ferramenta de desenvolvimento. O núcleo também inicializa nas bancadas QEMU [Cortex-M3](axia-boot/README.md) e [ARMv7-A](axia-boot/virt/README.md), com renderização em memória. Ele ainda não inicializa no hardware real; gerenciamento de memória, interrupções e drivers permanecem para etapas futuras.
+
+Há também uma [bancada experimental ARMv6](axia-boot/armv6/README.md), compilada com nightly e executada no QEMU ARM11. Ela não identifica nem valida o processador do GP-430.

@@ -1,0 +1,153 @@
+#![no_std]
+#![no_main]
+
+#[cfg(not(axia_qemu_armv6))]
+compile_error!("axia-qemu-armv6 requires --target armv6-none-eabi");
+
+use axia_hal::{Input, Platform};
+use axia_kernel::Kernel;
+use axia_render::{Framebuffer, PixelFormat, Rect};
+use axia_telemetry::Sample;
+use core::{
+    arch::{asm, global_asm},
+    convert::Infallible,
+    panic::PanicInfo,
+};
+
+// QEMU Raspberry Pi Zero RAM test, unrelated to the GP-430 boot chain.
+global_asm!(
+    r#"
+    .syntax unified
+    .arm
+    .section .text.boot, "ax"
+    .global _start
+    .type _start, %function
+_start:
+    cpsid if
+    ldr sp, =__stack_top
+    ldr r0, =__bss_start
+    ldr r1, =__bss_end
+    ldr r3, =BSS_PROBE
+    mov r2, #0xa5
+    str r2, [r3]
+    mov r2, #0
+1:
+    cmp r0, r1
+    strlo r2, [r0], #4
+    blo 1b
+    bl rust_main
+2:  b 2b
+"#
+);
+
+const WIDTH: usize = 480;
+const HEIGHT: usize = 272;
+static mut PIXELS: [u8; WIDTH * HEIGHT * 2] = [0; WIDTH * HEIGHT * 2];
+#[no_mangle]
+static mut BSS_PROBE: u32 = 0;
+
+fn write0(message: &'static [u8]) {
+    // SAFETY: QEMU semihosting accepts SYS_WRITE0 and a static NUL-terminated string.
+    unsafe {
+        asm!("svc #0x123456", inout("r0") 4u32 => _, in("r1") message.as_ptr(), options(nostack));
+    }
+}
+fn exit(success: bool) -> ! {
+    let reason = if success { 0x20026u32 } else { 0x20023u32 };
+    // SAFETY: SYS_EXIT is provided by QEMU semihosting in this test only.
+    unsafe {
+        asm!("svc #0x123456", inout("r0") 0x18u32 => _, in("r1") reason, options(nostack));
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+struct MemoryPlatform<'a> {
+    pixels: &'a mut [u8],
+    input: Option<Input>,
+}
+impl Platform for MemoryPlatform<'_> {
+    type PresentError = Infallible;
+    fn poll_input(&mut self) -> Option<Input> {
+        self.input.take()
+    }
+    fn take_telemetry(&mut self) -> Option<Sample> {
+        None
+    }
+    fn monotonic_ms(&mut self) -> Option<u64> {
+        None
+    }
+    fn framebuffer(&mut self) -> Framebuffer<'_> {
+        Framebuffer::new(
+            self.pixels,
+            WIDTH as u32,
+            HEIGHT as u32,
+            WIDTH * 2,
+            PixelFormat::Rgb565,
+        )
+        .unwrap()
+    }
+    fn present(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+}
+
+#[no_mangle]
+extern "C" fn rust_main() -> ! {
+    // SAFETY: startup cleared BSS and this single-core test enters once.
+    if unsafe { core::ptr::read_volatile(core::ptr::addr_of!(BSS_PROBE)) } != 0 {
+        panic!("BSS");
+    }
+    // SAFETY: no other reference to this framebuffer exists on this test CPU.
+    let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PIXELS) };
+    let mut platform = MemoryPlatform {
+        pixels,
+        input: None,
+    };
+    let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+    let first = kernel.run_once(&mut platform).unwrap();
+    if !first.rendered || !first.presented {
+        panic!("render");
+    }
+    let checksum = |pixels: &[u8]| {
+        pixels
+            .iter()
+            .fold(0u32, |a, &p| a.wrapping_mul(31).wrapping_add(u32::from(p)))
+    };
+    let before = checksum(platform.pixels);
+    if before == 0 {
+        panic!("empty framebuffer");
+    }
+    let idle = kernel.run_once(&mut platform).unwrap();
+    if idle.rendered || idle.presented {
+        panic!("idle");
+    }
+    platform.input = Some(Input::Next);
+    let navigation = kernel.run_once(&mut platform).unwrap();
+    if navigation.inputs != 1
+        || !navigation.rendered
+        || !navigation.presented
+        || kernel.screen() != axia_ui::Screen::Engine
+        || before == checksum(platform.pixels)
+    {
+        panic!("navigation");
+    }
+    let mut trip = axia_telemetry::trip::Trip::new(60_000);
+    trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();
+    trip.observe(60_000, axia_telemetry::Reading::valid(0))
+        .unwrap();
+    if trip.snapshot().distance_mm != 1_000_000
+        || trip.metrics().average_tenths != axia_telemetry::Reading::valid(600)
+    {
+        panic!("trip");
+    }
+    write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
+    exit(true)
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    write0(b"AXIA: ARMv6 boot FAILED\n\0");
+    exit(false)
+}
