@@ -19,12 +19,18 @@ use trip_store::FileSlots;
 struct Simulation {
     start: Instant,
     trip: Trip,
+    speed_offline: bool,
+    engine_offline: bool,
+    clock_offline: bool,
 }
 impl Simulation {
     fn new() -> Self {
         Self {
             start: Instant::now(),
             trip: Trip::new(3_000),
+            speed_offline: false,
+            engine_offline: false,
+            clock_offline: false,
         }
     }
     fn reset_trip(&mut self) {
@@ -34,7 +40,12 @@ impl Simulation {
         let seconds = elapsed_ms / 1000;
         let wave = seconds % 80;
         let speed = (60 + if wave < 40 { wave } else { 80 - wave }) as u16;
-        let trip = if self.trip.observe(elapsed_ms, Reading::valid(speed)).is_ok() {
+        let speed_reading = if self.speed_offline {
+            Reading::unavailable(speed)
+        } else {
+            Reading::valid(speed)
+        };
+        let trip = if self.trip.observe(elapsed_ms, speed_reading).is_ok() {
             self.trip.metrics()
         } else {
             TripMetrics {
@@ -53,10 +64,10 @@ impl Simulation {
             }
         };
         Telemetry {
-            speed: Reading::valid(speed),
-            rpm: Reading::valid(1600 + speed * 12),
-            engine_temp: Reading::valid((85 + seconds % 8) as i16),
-            voltage_tenths: Reading::valid((139 + seconds % 5) as u16),
+            speed: speed_reading,
+            rpm: simulated_reading(1600 + speed * 12, self.engine_offline),
+            engine_temp: simulated_reading((85 + seconds % 8) as i16, self.engine_offline),
+            voltage_tenths: simulated_reading((139 + seconds % 5) as u16, self.engine_offline),
             outside_temp: Reading::valid(24),
             distance_tenths: trip.distance_tenths,
             elapsed_seconds: trip.elapsed_seconds,
@@ -66,9 +77,26 @@ impl Simulation {
             year: now.year() as u16,
             hour: now.hour() as u8,
             minute: now.minute() as u8,
-            clock_quality: Quality::Valid,
-            status: Status::Normal,
+            clock_quality: if self.clock_offline {
+                Quality::Unavailable
+            } else {
+                Quality::Valid
+            },
+            status: if self.engine_offline {
+                Status::Unavailable
+            } else if self.speed_offline || self.clock_offline {
+                Status::Warning
+            } else {
+                Status::Normal
+            },
         }
+    }
+}
+fn simulated_reading<T: Copy>(value: T, offline: bool) -> Reading<T> {
+    if offline {
+        Reading::unavailable(value)
+    } else {
+        Reading::valid(value)
     }
 }
 impl TelemetrySource for Simulation {
@@ -150,6 +178,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Key::Key3 => platform.push(Input::Trip)?,
                 Key::Home => platform.push(Input::Home)?,
                 Key::N => platform.push(Input::ToggleTheme)?,
+                Key::V => {
+                    simulation.speed_offline = !simulation.speed_offline;
+                    next_sample = Instant::now();
+                }
+                Key::M => {
+                    simulation.engine_offline = !simulation.engine_offline;
+                    next_sample = Instant::now();
+                }
+                Key::C => {
+                    simulation.clock_offline = !simulation.clock_offline;
+                    next_sample = Instant::now();
+                }
                 Key::R => {
                     simulation.reset_trip();
                     if let Some(store) = &mut store {
@@ -234,5 +274,58 @@ mod tests {
         assert_eq!(reset.distance_tenths, Reading::valid(0));
         assert_eq!(reset.elapsed_seconds, Reading::valid(0));
         assert_eq!(reset.average_tenths.quality, Quality::Unavailable);
+    }
+    #[test]
+    fn speed_outage_does_not_invent_distance_and_restoration_requires_reset() {
+        let mut simulation = Simulation::new();
+        let now = Local::now();
+        simulation.sample_at(0, now);
+        simulation.sample_at(1000, now);
+        let before = simulation.trip.snapshot().distance_mm;
+        simulation.speed_offline = true;
+        let offline = simulation.sample_at(2000, now);
+        assert_eq!(offline.speed.quality, Quality::Unavailable);
+        assert_eq!(offline.rpm.quality, Quality::Valid);
+        assert_eq!(offline.status, Status::Warning);
+        assert_eq!(offline.distance_tenths.quality, Quality::Stale);
+        assert_eq!(offline.elapsed_seconds, Reading::valid(2));
+        simulation.sample_at(3000, now);
+        simulation.speed_offline = false;
+        let resumed = simulation.sample_at(4000, now);
+        assert_eq!(resumed.speed.quality, Quality::Valid);
+        assert_eq!(simulation.trip.snapshot().distance_mm, before);
+        assert_eq!(resumed.average_tenths.quality, Quality::Stale);
+        simulation.reset_trip();
+        assert_eq!(
+            simulation.sample_at(5000, now).distance_tenths,
+            Reading::valid(0)
+        );
+    }
+
+    #[test]
+    fn simulated_engine_and_clock_failures_are_independent_and_recoverable() {
+        let mut simulation = Simulation::new();
+        let now = Local::now();
+        simulation.sample_at(0, now);
+        simulation.engine_offline = true;
+        let engine = simulation.sample_at(1000, now);
+        assert_eq!(engine.speed.quality, Quality::Valid);
+        assert_eq!(engine.rpm.quality, Quality::Unavailable);
+        assert_eq!(engine.engine_temp.quality, Quality::Unavailable);
+        assert_eq!(engine.voltage_tenths.quality, Quality::Unavailable);
+        assert_eq!(engine.status, Status::Unavailable);
+        assert_eq!(engine.clock_quality, Quality::Valid);
+        simulation.clock_offline = true;
+        simulation.engine_offline = false;
+        let clock = simulation.sample_at(2000, now);
+        assert_eq!(clock.rpm.quality, Quality::Valid);
+        assert_eq!(clock.status, Status::Warning);
+        assert_eq!(clock.clock_quality, Quality::Unavailable);
+        assert_eq!(clock.distance_tenths.quality, Quality::Valid);
+        simulation.clock_offline = false;
+        assert_eq!(
+            simulation.sample_at(3000, now).clock_quality,
+            Quality::Valid
+        );
     }
 }
