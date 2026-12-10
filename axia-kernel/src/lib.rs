@@ -35,11 +35,28 @@ pub struct DriveResult {
     /// the CPU entered sleep (work may already have been pending).
     pub waited: bool,
 }
+
+/// Bounded counters since boot or the last explicit reset. Each saturates at
+/// u32::MAX. A wait call may return immediately or wake spuriously, so it does
+/// not measure time spent asleep. These counters are not persistent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Diagnostics {
+    pub iterations: u32,
+    pub inputs: u32,
+    pub input_limit_hits: u32,
+    pub telemetry_samples: u32,
+    pub renders: u32,
+    pub presentations: u32,
+    pub presentation_errors: u32,
+    pub wait_calls: u32,
+    pub wait_errors: u32,
+}
 /// Coordinates one bounded iteration without owning hardware or allocating memory.
 pub struct Kernel {
     dashboard: Dashboard,
     present_pending: bool,
     freshness: Freshness,
+    diagnostics: Diagnostics,
 }
 
 impl Kernel {
@@ -58,6 +75,7 @@ impl Kernel {
             dashboard: Dashboard::new(viewport),
             present_pending: false,
             freshness: Freshness::with_timeouts(timeouts),
+            diagnostics: Diagnostics::default(),
         }
     }
     /// Poll at most 32 commands, render once, and present any pending changes.
@@ -68,6 +86,7 @@ impl Kernel {
         platform: &mut P,
     ) -> Result<Iteration, P::PresentError> {
         const LIMIT: usize = 32;
+        self.diagnostics.iterations = self.diagnostics.iterations.saturating_add(1);
         let mut events = [None; LIMIT];
         let mut count = 0;
         for slot in &mut events {
@@ -84,9 +103,15 @@ impl Kernel {
             });
             count += 1;
         }
+        self.diagnostics.inputs = self.diagnostics.inputs.saturating_add(count as u32);
+        if count == LIMIT {
+            self.diagnostics.input_limit_hits = self.diagnostics.input_limit_hits.saturating_add(1);
+        }
         let telemetry = platform.take_telemetry();
         let received_telemetry = telemetry.is_some();
         if let Some(sample) = telemetry {
+            self.diagnostics.telemetry_samples =
+                self.diagnostics.telemetry_samples.saturating_add(1);
             self.freshness.observe(sample);
         }
         let snapshot = self.freshness.update(platform.monotonic_ms());
@@ -96,9 +121,17 @@ impl Kernel {
             Some(snapshot),
         );
         self.present_pending |= rendered;
+        if rendered {
+            self.diagnostics.renders = self.diagnostics.renders.saturating_add(1);
+        }
         let presented = self.present_pending;
         if self.present_pending {
-            platform.present()?;
+            if let Err(error) = platform.present() {
+                self.diagnostics.presentation_errors =
+                    self.diagnostics.presentation_errors.saturating_add(1);
+                return Err(error);
+            }
+            self.diagnostics.presentations = self.diagnostics.presentations.saturating_add(1);
             self.present_pending = false;
         }
         Ok(Iteration {
@@ -120,14 +153,22 @@ impl Kernel {
         let iteration = self.run_once(platform).map_err(DriveError::Present)?;
         let waited = !iteration.more_input_possible;
         if waited {
-            platform
-                .wait_for_work(iteration.next_telemetry_deadline_ms)
-                .map_err(DriveError::Wait)?;
+            self.diagnostics.wait_calls = self.diagnostics.wait_calls.saturating_add(1);
+            if let Err(error) = platform.wait_for_work(iteration.next_telemetry_deadline_ms) {
+                self.diagnostics.wait_errors = self.diagnostics.wait_errors.saturating_add(1);
+                return Err(DriveError::Wait(error));
+            }
         }
         Ok(DriveResult { iteration, waited })
     }
     pub fn screen(&self) -> Screen {
         self.dashboard.screen()
+    }
+    pub fn diagnostics(&self) -> Diagnostics {
+        self.diagnostics
+    }
+    pub fn reset_diagnostics(&mut self) {
+        self.diagnostics = Diagnostics::default();
     }
 
     // Internal rendering path; callers go through run_once so age is always checked.
@@ -315,6 +356,69 @@ mod tests {
             kernel.drive_once(&mut platform),
             Err(DriveError::Wait("timer unavailable"))
         );
+    }
+
+    #[test]
+    fn diagnostics_record_backlog_failures_retries_and_waits() {
+        use axia_telemetry::Sample;
+        let mut platform = wait_platform();
+        platform.inner.remaining = 33;
+        platform.inner.sample = Some(Sample::uniform(Telemetry::default(), Some(0)));
+        platform.inner.fail = true;
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        assert_eq!(
+            kernel.drive_once(&mut platform),
+            Err(DriveError::Present(()))
+        );
+        assert_eq!(kernel.diagnostics().input_limit_hits, 1);
+        assert_eq!(kernel.diagnostics().presentation_errors, 1);
+        assert_eq!(kernel.diagnostics().wait_calls, 0);
+        platform.inner.fail = false;
+        kernel.drive_once(&mut platform).unwrap();
+        platform.fail_wait = true;
+        assert_eq!(
+            kernel.drive_once(&mut platform),
+            Err(DriveError::Wait("timer unavailable"))
+        );
+        assert_eq!(
+            kernel.diagnostics(),
+            Diagnostics {
+                iterations: 3,
+                inputs: 33,
+                input_limit_hits: 1,
+                telemetry_samples: 1,
+                renders: 2,
+                presentations: 1,
+                presentation_errors: 1,
+                wait_calls: 2,
+                wait_errors: 1,
+            }
+        );
+        kernel.reset_diagnostics();
+        assert_eq!(kernel.diagnostics(), Diagnostics::default());
+        platform.fail_wait = false;
+        let idle = kernel.drive_once(&mut platform).unwrap();
+        assert!(!idle.iteration.rendered && !idle.iteration.presented);
+        assert_eq!(kernel.diagnostics().iterations, 1);
+        assert_eq!(kernel.diagnostics().wait_calls, 1);
+    }
+
+    #[test]
+    fn diagnostics_saturate_instead_of_wrapping() {
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        kernel.diagnostics.iterations = u32::MAX;
+        kernel.diagnostics.inputs = u32::MAX;
+        kernel.diagnostics.renders = u32::MAX;
+        kernel.diagnostics.presentations = u32::MAX;
+        kernel.diagnostics.wait_calls = u32::MAX;
+        platform.inner.remaining = 1;
+        kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(kernel.diagnostics().iterations, u32::MAX);
+        assert_eq!(kernel.diagnostics().inputs, u32::MAX);
+        assert_eq!(kernel.diagnostics().renders, u32::MAX);
+        assert_eq!(kernel.diagnostics().presentations, u32::MAX);
+        assert_eq!(kernel.diagnostics().wait_calls, u32::MAX);
     }
     #[test]
     fn platform_iteration_bounds_input_and_retries_failed_presentation() {

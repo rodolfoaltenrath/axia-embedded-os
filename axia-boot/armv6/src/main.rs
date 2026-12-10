@@ -133,6 +133,15 @@ extern "C" fn rust_main() -> ! {
     {
         panic!("navigation");
     }
+    let diagnostics = kernel.diagnostics();
+    if diagnostics.iterations != 3
+        || diagnostics.inputs != 1
+        || diagnostics.renders != 2
+        || diagnostics.presentations != 2
+        || diagnostics.presentation_errors != 0
+    {
+        panic!("diagnostics");
+    }
     let mut trip = axia_telemetry::trip::Trip::new(60_000);
     trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();
     trip.observe(60_000, axia_telemetry::Reading::valid(0))

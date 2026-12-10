@@ -33,6 +33,8 @@ Uma plataforma futura precisará inicializar o processador e a memória, fornece
 
 O contrato `WaitPlatform` recebe o próximo prazo de telemetria e exige que a plataforma verifique trabalho pendente atomicamente com a entrada em espera. `Kernel::drive_once` evita a espera quando pode haver comandos ainda na fila e distingue falha de apresentação de falha de espera; despertares espúrios são permitidos. A bancada Cortex-M3 exercita esse caminho com SysTick periódico e um contador de interrupções; quando o contador satura, o relógio se torna indisponível. Interrupções mascaradas podem ser agrupadas, de modo que esse contador não é um relógio de tempo transcorrido confiável. O contrato não implementa, por si só, um mecanismo de sono ou um driver para o aparelho.
 
+O núcleo mantém contadores `no_std` em memória para iterações, entradas consumidas, limite de lote atingido, amostras, renderizações, apresentações e esperas, incluindo erros de apresentação e espera. Cada contador satura em `u32::MAX`; a consulta ou reinício explícito não altera o estado operacional. O simulador imprime esses dados no terminal com D. Uma chamada de espera não prova que a CPU dormiu; os contadores não são persistentes nem medem duração, energia ou perda de eventos antes da fila.
+
 
 
 

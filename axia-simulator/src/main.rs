@@ -188,6 +188,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Key::Key3 => platform.push(Input::Trip)?,
                 Key::Home => platform.push(Input::Home)?,
                 Key::N => platform.push(Input::ToggleTheme)?,
+                Key::D => {
+                    let d = kernel.diagnostics();
+                    eprintln!("Axia: iterações={}, entradas={}, limite de entradas={}, amostras={}, renderizações={}, apresentações={}, falhas de apresentação={}, esperas={}, falhas de espera={}",
+                        d.iterations, d.inputs, d.input_limit_hits, d.telemetry_samples, d.renders,
+                        d.presentations, d.presentation_errors, d.wait_calls, d.wait_errors);
+                }
                 Key::V => {
                     simulation.speed_offline = !simulation.speed_offline;
                     next_sample = Instant::now();

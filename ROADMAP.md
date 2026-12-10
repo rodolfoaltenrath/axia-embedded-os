@@ -19,8 +19,9 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** bancada QEMU `virt` Cortex-A15/ARMv7-A inicializa o núcleo, verifica BSS, renderiza em RAM e testa navegação. É independente do aparelho real.
 - **Entregue:** bancada experimental QEMU `raspi0` ARM1176/ARMv6 compila com nightly e executa inicialização, renderização em RAM, navegação e cálculo de viagem. Não demonstra compatibilidade com o GP-430.
 - **Entregue:** contrato de espera por trabalho e prazo de telemetria, laço de execução por iteração e testes de despertar e expiração com SysTick periódico na bancada Cortex-M3; a espera atômica é responsabilidade da plataforma e o contador de interrupções é apenas experimental.
+- **Entregue:** contadores limitados de iterações, entradas, telemetria, renderização, apresentação e espera, incluindo falhas; consulta no simulador e teste na bancada ARMv6.
 - **Planejado:** inicialização e interrupções por plataforma, relógio monotônico e temporizadores gerais, além de validação de condições de corrida em cada implementação real.
-- **Planejado:** definir tratamento de falhas, limites de pilha/memória, diagnóstico, watchdog e política de recuperação conforme requisitos reais; avaliar necessidade de escalonador antes de implementá-lo.
+- **Planejado:** definir tratamento de falhas, limites de pilha/memória, diagnósticos persistentes, watchdog e política de recuperação conforme requisitos reais; avaliar necessidade de escalonador antes de implementá-lo.
 - **Dependente do hardware:** boot real, mapa de memória, MMU/cache e adaptação específica ao processador, somente após identificação documentada.
 
 ## 3. Gráficos, interface e simulador

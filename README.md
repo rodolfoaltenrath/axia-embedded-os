@@ -10,6 +10,8 @@ Controles: arraste com o botão esquerdo do mouse dentro da área da interface e
 
 Para testar falhas, V interrompe ou recupera a fonte simulada de velocidade, M alterna os dados simulados de motor e C alterna o relógio. A interface esconde leituras indisponíveis; a regra de alerta exibida nesses cenários é apenas simulada. Após uma lacuna de velocidade, distância e média permanecem desatualizadas até R iniciar uma nova viagem.
 
+A tecla D imprime no terminal os contadores de diagnóstico do núcleo, incluindo iterações, entradas, renderizações e falhas de apresentação. Esses contadores são temporários e não medem tempo de execução nem consumo de energia.
+
 Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador salva a cada dez segundos, ao reiniciar a viagem e ao fechar normalmente. Ao restaurar, distância, tempo e média ficam desatualizados porque o intervalo desligado é desconhecido; R inicia uma nova viagem. Use apenas uma instância por diretório. Sem essa opção, a viagem continua somente em memória.
 
 O simulador atual lê checkpoints da versão anterior e grava no formato versão 2. Versões anteriores do simulador não leem o novo formato; preserve uma cópia do diretório se precisar voltar à versão antiga.
