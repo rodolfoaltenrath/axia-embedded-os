@@ -33,7 +33,9 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 
 - **Entregue:** leituras inicialmente indisponíveis; qualidade e expiração por campo; proteção contra horários ausentes, futuros e fora de ordem; simulação de dados.
 - **Planejado:** agregação testável de fontes independentes, tratamento de falhas, limites plausíveis baseados em especificações e testes de dados atrasados ou inconsistentes.
-- **Planejado:** modelo de viagem com reinício explícito, cálculo de distância/tempo/média e persistência testável; política para interrupções e corrupção de dados.
+- **Entregue:** modelo de viagem `no_std` com cálculo de distância, tempo e média, reinício no simulador, detecção de lacunas e captura/restauração tipada do estado.
+- **Em andamento:** validar o modelo em cenários adicionais e definir a política de continuidade com fontes reais.
+- **Planejado:** persistência testável da viagem, proteção contra corrupção de dados e recuperação após interrupções de energia.
 - **Dependente do hardware:** integração do GPS, sensores e diagnóstico conforme documentação e medições; não presumir OBD-II.
 
 ## 5. Descoberta e suporte do dispositivo

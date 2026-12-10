@@ -265,6 +265,16 @@ fn main() -> ! {
         if TEST_INPUT_OVERFLOW.load(Ordering::Acquire) {
             panic!("test input queue overflow");
         }
+        let mut trip = axia_telemetry::trip::Trip::new(60_000);
+        trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();
+        trip.observe(60_000, axia_telemetry::Reading::valid(0))
+            .unwrap();
+        if trip.snapshot().distance_mm != 1_000_000
+            || trip.metrics().average_tenths != axia_telemetry::Reading::valid(600)
+        {
+            panic!("trip integration");
+        }
+        hprintln!("AXIA: trip integration OK");
         hprintln!("AXIA: timer deadline OK; telemetry expired OK; idle OK");
         cortex_m_semihosting::debug::exit(cortex_m_semihosting::debug::EXIT_SUCCESS);
     }

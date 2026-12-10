@@ -3,7 +3,10 @@ mod platform;
 use axia_hal::Input;
 use axia_kernel::Kernel;
 use axia_render::Rect;
-use axia_telemetry::{Quality, Reading, Status, Telemetry, TelemetrySource};
+use axia_telemetry::{
+    trip::{Trip, TripMetrics},
+    Quality, Reading, Status, Telemetry, TelemetrySource,
+};
 use axia_ui::Swipe;
 use chrono::{Datelike, Local, Timelike};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
@@ -12,22 +15,49 @@ use std::time::{Duration, Instant};
 
 struct Simulation {
     start: Instant,
+    trip: Trip,
 }
-impl TelemetrySource for Simulation {
-    fn sample(&mut self) -> Telemetry {
-        let seconds = self.start.elapsed().as_secs() as u32;
+impl Simulation {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            trip: Trip::new(3_000),
+        }
+    }
+    fn reset_trip(&mut self) {
+        self.trip.reset();
+    }
+    fn sample_at(&mut self, elapsed_ms: u64, now: chrono::DateTime<Local>) -> Telemetry {
+        let seconds = elapsed_ms / 1000;
         let wave = seconds % 80;
-        let speed = 60 + if wave < 40 { wave } else { 80 - wave };
-        let now = Local::now();
+        let speed = (60 + if wave < 40 { wave } else { 80 - wave }) as u16;
+        let trip = if self.trip.observe(elapsed_ms, Reading::valid(speed)).is_ok() {
+            self.trip.metrics()
+        } else {
+            TripMetrics {
+                distance_tenths: Reading {
+                    value: 0,
+                    quality: Quality::Invalid,
+                },
+                elapsed_seconds: Reading {
+                    value: 0,
+                    quality: Quality::Invalid,
+                },
+                average_tenths: Reading {
+                    value: 0,
+                    quality: Quality::Invalid,
+                },
+            }
+        };
         Telemetry {
-            speed: Reading::valid(speed as u16),
-            rpm: Reading::valid((1600 + speed * 12) as u16),
+            speed: Reading::valid(speed),
+            rpm: Reading::valid(1600 + speed * 12),
             engine_temp: Reading::valid((85 + seconds % 8) as i16),
             voltage_tenths: Reading::valid((139 + seconds % 5) as u16),
             outside_temp: Reading::valid(24),
-            distance_tenths: Reading::valid(428 + seconds / 45),
-            elapsed_seconds: Reading::valid(38 * 60 + seconds),
-            average_tenths: Reading::valid(676),
+            distance_tenths: trip.distance_tenths,
+            elapsed_seconds: trip.elapsed_seconds,
+            average_tenths: trip.average_tenths,
             day: now.day() as u8,
             month: now.month() as u8,
             year: now.year() as u16,
@@ -36,6 +66,12 @@ impl TelemetrySource for Simulation {
             clock_quality: Quality::Valid,
             status: Status::Normal,
         }
+    }
+}
+impl TelemetrySource for Simulation {
+    fn sample(&mut self) -> Telemetry {
+        let elapsed_ms = self.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.sample_at(elapsed_ms, Local::now())
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -74,9 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_target_fps(30);
     let mut platform = DesktopPlatform::new(window);
     let mut kernel = Kernel::new(viewport);
-    let mut simulation = Simulation {
-        start: Instant::now(),
-    };
+    let mut simulation = Simulation::new();
     let mut next_sample = Instant::now();
     let mut swipe = Swipe::default();
     let mut mouse_was_down = false;
@@ -90,6 +124,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Key::Key3 => platform.push(Input::Trip)?,
                 Key::Home => platform.push(Input::Home)?,
                 Key::N => platform.push(Input::ToggleTheme)?,
+                Key::R => {
+                    simulation.reset_trip();
+                    next_sample = Instant::now();
+                }
                 _ => {}
             }
         }
@@ -128,4 +166,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn simulated_trip_accumulates_and_resets() {
+        let mut simulation = Simulation::new();
+        let now = Local::now();
+        let first = simulation.sample_at(0, now);
+        assert_eq!(first.distance_tenths, Reading::valid(0));
+        assert_eq!(first.average_tenths.quality, Quality::Unavailable);
+        for second in 1..=60 {
+            simulation.sample_at(second * 1000, now);
+        }
+        let trip = simulation.sample_at(60_000, now);
+        assert_eq!(trip.elapsed_seconds, Reading::valid(60));
+        assert!(trip.distance_tenths.value > 0);
+        assert_eq!(trip.distance_tenths.quality, Quality::Valid);
+        assert!(trip.average_tenths.value > 0);
+        simulation.reset_trip();
+        let reset = simulation.sample_at(61_000, now);
+        assert_eq!(reset.distance_tenths, Reading::valid(0));
+        assert_eq!(reset.elapsed_seconds, Reading::valid(0));
+        assert_eq!(reset.average_tenths.quality, Quality::Unavailable);
+    }
 }

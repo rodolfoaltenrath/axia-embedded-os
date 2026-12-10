@@ -1,0 +1,295 @@
+//! Hardware-independent trip accumulation using monotonic timestamps.
+//!
+//! Distance is the integral of the preceding valid speed sample, not a GPS
+//! position-derived odometer. Unknown or overly long intervals are never guessed.
+use crate::{Quality, Reading};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TripError {
+    ClockWentBackwards,
+    ArithmeticOverflow,
+    InvalidState,
+}
+
+/// Persistent data only; a storage format, integrity protection and durability
+/// guarantees must be provided by a future storage implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TripState {
+    pub elapsed_ms: u64,
+    pub distance_mm: u64,
+    /// Fractional millimetres in units of 1/18 mm, always 0..18.
+    pub remainder: u8,
+    pub started: bool,
+    /// False if one or more intervals could not be measured.
+    pub complete: bool,
+}
+impl Default for TripState {
+    fn default() -> Self {
+        Self {
+            elapsed_ms: 0,
+            distance_mm: 0,
+            remainder: 0,
+            started: false,
+            complete: true,
+        }
+    }
+}
+
+/// The caller must justify `Continuous` using evidence from its time and storage
+/// sources. Unknown downtime or sensor coverage must use `Unknown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumePolicy {
+    Continuous,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TripMetrics {
+    pub distance_tenths: Reading<u32>,
+    pub elapsed_seconds: Reading<u32>,
+    pub average_tenths: Reading<u16>,
+}
+
+pub struct Trip {
+    state: TripState,
+    previous: Option<(u64, Option<u16>)>,
+    max_gap_ms: u64,
+}
+impl Trip {
+    pub fn new(max_gap_ms: u64) -> Self {
+        Self {
+            state: TripState::default(),
+            previous: None,
+            max_gap_ms,
+        }
+    }
+    /// Restore validated state without assuming the timestamp epoch survived.
+    /// No interval is integrated across restoration until a new anchor arrives.
+    pub fn restore(
+        state: TripState,
+        max_gap_ms: u64,
+        policy: ResumePolicy,
+    ) -> Result<Self, TripError> {
+        if state.remainder >= 18
+            || (!state.started
+                && (state.elapsed_ms != 0
+                    || state.distance_mm != 0
+                    || state.remainder != 0
+                    || !state.complete))
+            || (state.elapsed_ms == 0 && (state.distance_mm != 0 || state.remainder != 0))
+        {
+            return Err(TripError::InvalidState);
+        }
+        let mut trip = Self {
+            state,
+            previous: None,
+            max_gap_ms,
+        };
+        if state.started && policy == ResumePolicy::Unknown {
+            trip.state.complete = false;
+        }
+        Ok(trip)
+    }
+    pub fn snapshot(&self) -> TripState {
+        self.state
+    }
+    pub fn reset(&mut self) {
+        self.state = TripState::default();
+        self.previous = None;
+    }
+
+    /// Integrate the previous speed over an interval only when both endpoints
+    /// are valid and the interval does not exceed max_gap_ms. A zero speed is
+    /// valid and elapsed time continues while stopped. Errors leave state intact.
+    pub fn observe(&mut self, now_ms: u64, speed_kmh: Reading<u16>) -> Result<(), TripError> {
+        let current_speed = (speed_kmh.quality == Quality::Valid).then_some(speed_kmh.value);
+        let Some((previous_ms, previous_speed)) = self.previous else {
+            self.previous = Some((now_ms, current_speed));
+            if current_speed.is_some() {
+                self.state.started = true;
+            }
+            return Ok(());
+        };
+        let delta = now_ms
+            .checked_sub(previous_ms)
+            .ok_or(TripError::ClockWentBackwards)?;
+        let mut next = self.state;
+        // Before the first valid speed, establish time anchors but do not invent
+        // a journey start time or count an unknown interval.
+        if !next.started {
+            if current_speed.is_some() {
+                next.started = true;
+            }
+        } else {
+            next.elapsed_ms = next
+                .elapsed_ms
+                .checked_add(delta)
+                .ok_or(TripError::ArithmeticOverflow)?;
+            if delta > 0 {
+                if let (true, Some(previous_speed), Some(_)) =
+                    (delta <= self.max_gap_ms, previous_speed, current_speed)
+                {
+                    // km/h * ms * 5/18 gives millimetres. Carry the fractional
+                    // remainder across samples to avoid cumulative truncation.
+                    let numerator = u64::from(previous_speed)
+                        .checked_mul(delta)
+                        .and_then(|v| v.checked_mul(5))
+                        .and_then(|v| v.checked_add(u64::from(next.remainder)))
+                        .ok_or(TripError::ArithmeticOverflow)?;
+                    next.distance_mm = next
+                        .distance_mm
+                        .checked_add(numerator / 18)
+                        .ok_or(TripError::ArithmeticOverflow)?;
+                    next.remainder = (numerator % 18) as u8;
+                } else {
+                    next.complete = false;
+                }
+            }
+        }
+        self.state = next;
+        self.previous = Some((now_ms, current_speed));
+        Ok(())
+    }
+
+    pub fn metrics(&self) -> TripMetrics {
+        if !self.state.started {
+            return TripMetrics {
+                distance_tenths: Reading::unavailable(0),
+                elapsed_seconds: Reading::unavailable(0),
+                average_tenths: Reading::unavailable(0),
+            };
+        }
+        let quality = if self.state.complete {
+            Quality::Valid
+        } else {
+            Quality::Stale
+        };
+        let distance_tenths = match u32::try_from(self.state.distance_mm / 100_000) {
+            Ok(value) => Reading { value, quality },
+            Err(_) => Reading {
+                value: 0,
+                quality: Quality::Invalid,
+            },
+        };
+        let elapsed_seconds = match u32::try_from(self.state.elapsed_ms / 1000) {
+            Ok(value) => Reading::valid(value),
+            Err(_) => Reading {
+                value: 0,
+                quality: Quality::Invalid,
+            },
+        };
+        let average_tenths = if self.state.elapsed_ms == 0 {
+            Reading::unavailable(0)
+        } else {
+            // mm / ms * 36 = tenths of km/h. Include the stored fractional mm.
+            let distance_18 =
+                u128::from(self.state.distance_mm) * 18 + u128::from(self.state.remainder);
+            let value = distance_18 * 2 / u128::from(self.state.elapsed_ms);
+            match u16::try_from(value) {
+                Ok(value) => Reading { value, quality },
+                Err(_) => Reading {
+                    value: 0,
+                    quality: Quality::Invalid,
+                },
+            }
+        };
+        TripMetrics {
+            distance_tenths,
+            elapsed_seconds,
+            average_tenths,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn valid(speed: u16) -> Reading<u16> {
+        Reading::valid(speed)
+    }
+    #[test]
+    fn integrates_speed_and_stopped_time() {
+        let mut trip = Trip::new(60_000);
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Unavailable);
+        trip.observe(0, valid(60)).unwrap();
+        assert_eq!(trip.metrics().average_tenths.quality, Quality::Unavailable);
+        trip.observe(60_000, valid(0)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 1_000_000);
+        assert_eq!(trip.metrics().distance_tenths, Reading::valid(10));
+        assert_eq!(trip.metrics().elapsed_seconds, Reading::valid(60));
+        assert_eq!(trip.metrics().average_tenths, Reading::valid(600));
+        trip.observe(120_000, valid(0)).unwrap();
+        assert_eq!(trip.metrics().distance_tenths, Reading::valid(10));
+        assert_eq!(trip.metrics().average_tenths, Reading::valid(300));
+    }
+    #[test]
+    fn fractional_distance_does_not_drift_across_many_samples() {
+        let mut trip = Trip::new(1);
+        trip.observe(0, valid(1)).unwrap();
+        for time in 1..=18_000 {
+            trip.observe(time, valid(1)).unwrap();
+        }
+        assert_eq!(trip.snapshot().distance_mm, 5000);
+        assert_eq!(trip.snapshot().remainder, 0);
+        assert_eq!(trip.metrics().average_tenths, Reading::valid(10));
+    }
+    #[test]
+    fn missing_speed_and_gaps_are_not_invented() {
+        let mut trip = Trip::new(1000);
+        trip.observe(0, valid(36)).unwrap();
+        trip.observe(1000, valid(36)).unwrap();
+        trip.observe(2000, Reading::unavailable(0)).unwrap();
+        trip.observe(3000, valid(36)).unwrap();
+        trip.observe(5001, valid(36)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 10_000);
+        assert_eq!(trip.metrics().elapsed_seconds, Reading::valid(5));
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+        assert_eq!(trip.metrics().average_tenths.quality, Quality::Stale);
+        trip.reset();
+        assert_eq!(trip.snapshot(), TripState::default());
+        trip.observe(6000, valid(0)).unwrap();
+        assert_eq!(trip.metrics().distance_tenths, Reading::valid(0));
+    }
+    #[test]
+    fn initial_unavailable_sample_does_not_start_a_journey() {
+        let mut trip = Trip::new(1000);
+        trip.observe(0, Reading::unavailable(0)).unwrap();
+        trip.observe(1000, valid(0)).unwrap();
+        assert_eq!(trip.snapshot().elapsed_ms, 0);
+        assert_eq!(trip.metrics().distance_tenths, Reading::valid(0));
+    }
+    #[test]
+    fn clock_regression_and_overflow_do_not_mutate_state() {
+        let mut trip = Trip::new(u64::MAX);
+        trip.observe(100, valid(u16::MAX)).unwrap();
+        let before = trip.snapshot();
+        assert_eq!(
+            trip.observe(99, valid(1)),
+            Err(TripError::ClockWentBackwards)
+        );
+        assert_eq!(
+            trip.observe(u64::MAX, valid(1)),
+            Err(TripError::ArithmeticOverflow)
+        );
+        assert_eq!(trip.snapshot(), before);
+        trip.observe(101, valid(1)).unwrap();
+        assert_eq!(trip.snapshot().elapsed_ms, 1);
+    }
+    #[test]
+    fn restoration_requires_valid_state_and_explicit_continuity() {
+        let mut trip = Trip::new(1000);
+        trip.observe(0, valid(36)).unwrap();
+        trip.observe(1000, valid(36)).unwrap();
+        let state = trip.snapshot();
+        let resumed = Trip::restore(state, 1000, ResumePolicy::Unknown).unwrap();
+        assert_eq!(resumed.metrics().distance_tenths.quality, Quality::Stale);
+        let resumed = Trip::restore(state, 1000, ResumePolicy::Continuous).unwrap();
+        assert_eq!(resumed.snapshot(), state);
+        let mut bad = state;
+        bad.remainder = 18;
+        assert!(matches!(
+            Trip::restore(bad, 1000, ResumePolicy::Unknown),
+            Err(TripError::InvalidState)
+        ));
+    }
+}

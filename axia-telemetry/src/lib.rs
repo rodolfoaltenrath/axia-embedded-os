@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod trip;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quality {
     Valid,
