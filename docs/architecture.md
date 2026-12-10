@@ -13,7 +13,9 @@ A fonte proporcional IBM Plex Sans é incorporada sob a licença SIL Open Font L
 
 O módulo `trip` de `axia-telemetry` acumula a distância a partir da velocidade anterior e do tempo monotônico entre amostras válidas, mantendo a fração para evitar perda cumulativa de precisão. O tempo inclui paradas e a velocidade média usa a distância acumulada e o tempo decorrido. Intervalos sem leituras válidas ou acima do limite configurado não geram distância estimada e tornam distância e média desatualizadas até o reinício. O simulador usa um limite provisório de três segundos, sem implicar adequação a sensores reais.
 
-O estado tipado pode ser capturado e restaurado; a continuidade só pode ser declarada quando garantida pelo chamador, e o estado restaurado sem essa garantia fica desatualizado. Ainda não há armazenamento persistente, verificação de integridade ou validação da medição no veículo.
+O estado tipado pode ser capturado e restaurado; a continuidade só pode ser declarada quando garantida pelo chamador, e o estado restaurado sem essa garantia fica desatualizado. O protocolo de checkpoints oferece dois slots, geração, formato versionado e CRC-32 para detectar corrupção acidental. A gravação substitui o slot inativo e exige sincronização; depois de um erro, o chamador deve reler, pois a gravação pode ter ocorrido. Leituras falhas, duas gerações iguais e versões desconhecidas não são descartadas silenciosamente. Se apenas um slot válido restar, a carga sinaliza perda de redundância. CRC não protege contra alteração maliciosa.
+
+O protocolo pressupõe que uma falha de escrita ou sincronização não danifique o outro slot e que uma sincronização bem-sucedida garanta durabilidade. Essas propriedades precisam ser implementadas e comprovadas para o dispositivo real, incluindo separação entre blocos de apagamento quando necessária. Ainda não há backend persistente, política de frequência/desgaste ou teste de perda real de energia; a medição da viagem também não foi validada no veículo.
 
 
 

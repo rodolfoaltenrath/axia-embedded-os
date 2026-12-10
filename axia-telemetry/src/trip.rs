@@ -4,6 +4,8 @@
 //! position-derived odometer. Unknown or overly long intervals are never guessed.
 use crate::{Quality, Reading};
 
+pub mod storage;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TripError {
     ClockWentBackwards,
@@ -11,8 +13,7 @@ pub enum TripError {
     InvalidState,
 }
 
-/// Persistent data only; a storage format, integrity protection and durability
-/// guarantees must be provided by a future storage implementation.
+/// Persistent data only; durability depends on the storage implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TripState {
     pub elapsed_ms: u64,

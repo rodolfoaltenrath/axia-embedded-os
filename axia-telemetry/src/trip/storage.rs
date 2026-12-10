@@ -1,0 +1,345 @@
+//! Versioned, checksummed trip checkpoints over two independently writable slots.
+//!
+//! This protocol requires the backend to isolate the slots: an interrupted
+//! write or sync must not damage the other slot. `sync` must make all preceding
+//! writes durable before it returns success. No physical backend is provided.
+use super::{ResumePolicy, Trip, TripState};
+
+pub const RECORD_SIZE: usize = 36;
+const MAGIC: [u8; 4] = *b"AXTR";
+const VERSION: u8 = 1;
+
+pub trait Slots {
+    type Error;
+    /// An unused slot must read as all 0xff. Read errors must not be hidden.
+    fn read(&mut self, slot: usize, data: &mut [u8; RECORD_SIZE]) -> Result<(), Self::Error>;
+    /// Replace only this slot; it may be partially written on error or power loss.
+    fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> Result<(), Self::Error>;
+    fn sync(&mut self) -> Result<(), Self::Error>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error<E> {
+    Io(E),
+    Corrupt,
+    UnsupportedVersion,
+    AmbiguousGeneration,
+    GenerationExhausted,
+    InvalidState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub state: TripState,
+    pub generation: u64,
+    /// The other slot contained a corrupt record, so redundancy was lost.
+    pub recovered: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Decoded {
+    Empty,
+    Valid { generation: u64, state: TripState },
+    Corrupt,
+    Unsupported,
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
+fn encode(state: TripState, generation: u64) -> [u8; RECORD_SIZE] {
+    let mut out = [0; RECORD_SIZE];
+    out[..4].copy_from_slice(&MAGIC);
+    out[4] = VERSION;
+    out[5] = u8::from(state.started) | (u8::from(state.complete) << 1);
+    out[6] = state.remainder;
+    out[8..16].copy_from_slice(&generation.to_le_bytes());
+    out[16..24].copy_from_slice(&state.elapsed_ms.to_le_bytes());
+    out[24..32].copy_from_slice(&state.distance_mm.to_le_bytes());
+    let crc = crc32(&out[..32]);
+    out[32..].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn decode(bytes: &[u8; RECORD_SIZE]) -> Decoded {
+    if bytes.iter().all(|&b| b == 0xff) {
+        return Decoded::Empty;
+    }
+    if bytes[..4] != MAGIC {
+        return Decoded::Corrupt;
+    }
+    // An erased version byte can result from an interrupted initial write.
+    if bytes[4] == 0xff {
+        return Decoded::Corrupt;
+    }
+    if bytes[4] != VERSION {
+        return Decoded::Unsupported;
+    }
+    let checksum = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+    if checksum != crc32(&bytes[..32]) || bytes[5] & !3 != 0 || bytes[7] != 0 {
+        return Decoded::Corrupt;
+    }
+    let generation = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let state = TripState {
+        elapsed_ms: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+        distance_mm: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+        remainder: bytes[6],
+        started: bytes[5] & 1 != 0,
+        complete: bytes[5] & 2 != 0,
+    };
+    if generation == 0 || Trip::restore(state, 0, ResumePolicy::Continuous).is_err() {
+        Decoded::Corrupt
+    } else {
+        Decoded::Valid { generation, state }
+    }
+}
+
+fn inspect<S: Slots>(slots: &mut S) -> Result<[Decoded; 2], Error<S::Error>> {
+    let mut records = [Decoded::Empty; 2];
+    for (index, record) in records.iter_mut().enumerate() {
+        let mut bytes = [0; RECORD_SIZE];
+        slots.read(index, &mut bytes).map_err(Error::Io)?;
+        *record = decode(&bytes);
+        if matches!(record, Decoded::Unsupported) {
+            return Err(Error::UnsupportedVersion);
+        }
+    }
+    Ok(records)
+}
+
+fn select<E>(records: [Decoded; 2]) -> Result<Option<(usize, Checkpoint)>, Error<E>> {
+    match records {
+        [Decoded::Empty, Decoded::Empty] => Ok(None),
+        [Decoded::Valid {
+            generation: a,
+            state: x,
+        }, Decoded::Valid {
+            generation: b,
+            state: y,
+        }] => {
+            if a == b {
+                return Err(Error::AmbiguousGeneration);
+            }
+            let (slot, generation, state) = if a > b { (0, a, x) } else { (1, b, y) };
+            Ok(Some((
+                slot,
+                Checkpoint {
+                    state,
+                    generation,
+                    recovered: false,
+                },
+            )))
+        }
+        [Decoded::Valid { generation, state }, other]
+        | [other, Decoded::Valid { generation, state }] => {
+            let slot = if matches!(records[0], Decoded::Valid { .. }) {
+                0
+            } else {
+                1
+            };
+            Ok(Some((
+                slot,
+                Checkpoint {
+                    state,
+                    generation,
+                    recovered: matches!(other, Decoded::Corrupt),
+                },
+            )))
+        }
+        _ => Err(Error::Corrupt),
+    }
+}
+
+/// Load the newest valid checkpoint, or report an empty store explicitly.
+pub fn load<S: Slots>(slots: &mut S) -> Result<Option<Checkpoint>, Error<S::Error>> {
+    Ok(select(inspect(slots)?)?.map(|(_, checkpoint)| checkpoint))
+}
+
+/// Write the inactive slot then synchronize. After any error, re-read before
+/// retrying: the write may have reached storage despite an error response.
+pub fn save<S: Slots>(slots: &mut S, state: TripState) -> Result<Checkpoint, Error<S::Error>> {
+    if Trip::restore(state, 0, ResumePolicy::Continuous).is_err() {
+        return Err(Error::InvalidState);
+    }
+    let selected = select(inspect(slots)?)?;
+    let (target, generation) = match selected {
+        Some((slot, checkpoint)) => (
+            1 - slot,
+            checkpoint
+                .generation
+                .checked_add(1)
+                .ok_or(Error::GenerationExhausted)?,
+        ),
+        None => (0, 1),
+    };
+    slots
+        .write(target, &encode(state, generation))
+        .map_err(Error::Io)?;
+    slots.sync().map_err(Error::Io)?;
+    Ok(Checkpoint {
+        state,
+        generation,
+        recovered: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Memory {
+        slots: [[u8; RECORD_SIZE]; 2],
+        fail_after: Option<usize>,
+        fail_sync: bool,
+        fail_read: bool,
+    }
+    impl Default for Memory {
+        fn default() -> Self {
+            Self {
+                slots: [[0xff; RECORD_SIZE]; 2],
+                fail_after: None,
+                fail_sync: false,
+                fail_read: false,
+            }
+        }
+    }
+    impl Slots for Memory {
+        type Error = ();
+        fn read(&mut self, slot: usize, data: &mut [u8; RECORD_SIZE]) -> Result<(), ()> {
+            if self.fail_read {
+                return Err(());
+            }
+            *data = self.slots[slot];
+            Ok(())
+        }
+        fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> Result<(), ()> {
+            let count = self.fail_after.unwrap_or(RECORD_SIZE);
+            self.slots[slot][..count].copy_from_slice(&data[..count]);
+            if self.fail_after.is_some() {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+        fn sync(&mut self) -> Result<(), ()> {
+            if self.fail_sync {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    fn state(distance_mm: u64) -> TripState {
+        TripState {
+            elapsed_ms: 1_000,
+            distance_mm,
+            remainder: 3,
+            started: true,
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn writes_alternating_slots_and_restores_conservatively() {
+        let mut store = Memory::default();
+        assert_eq!(load(&mut store), Ok(None));
+        assert_eq!(save(&mut store, state(10)).unwrap().generation, 1);
+        assert_eq!(save(&mut store, state(20)).unwrap().generation, 2);
+        assert_eq!(save(&mut store, state(30)).unwrap().generation, 3);
+        let checkpoint = load(&mut store).unwrap().unwrap();
+        assert_eq!(checkpoint.state, state(30));
+        assert!(!checkpoint.recovered);
+        let trip = Trip::restore(checkpoint.state, 1_000, ResumePolicy::Unknown).unwrap();
+        assert!(!trip.snapshot().complete);
+    }
+
+    #[test]
+    fn interrupted_writes_never_lose_the_prior_valid_slot() {
+        for count in 0..RECORD_SIZE {
+            let mut store = Memory::default();
+            save(&mut store, state(10)).unwrap();
+            store.fail_after = Some(count);
+            assert_eq!(save(&mut store, state(20)), Err(Error::Io(())));
+            store.fail_after = None;
+            let checkpoint = load(&mut store).unwrap().unwrap();
+            assert_eq!(checkpoint.state, state(10));
+            assert_eq!(checkpoint.recovered, count > 0);
+            assert_eq!(save(&mut store, state(30)).unwrap().generation, 2);
+        }
+    }
+
+    #[test]
+    fn interruption_while_reusing_a_slot_keeps_the_newest_previous_checkpoint() {
+        for count in 0..RECORD_SIZE {
+            let mut store = Memory::default();
+            save(&mut store, state(10)).unwrap();
+            save(&mut store, state(20)).unwrap();
+            store.fail_after = Some(count);
+            assert_eq!(save(&mut store, state(30)), Err(Error::Io(())));
+            store.fail_after = None;
+            let checkpoint = load(&mut store).unwrap().unwrap();
+            assert_eq!(checkpoint.state, state(20));
+            assert_eq!(checkpoint.generation, 2);
+        }
+    }
+
+    #[test]
+    fn sync_failure_is_uncertain_and_must_be_reloaded() {
+        let mut store = Memory::default();
+        save(&mut store, state(10)).unwrap();
+        store.fail_sync = true;
+        assert_eq!(save(&mut store, state(20)), Err(Error::Io(())));
+        store.fail_sync = false;
+        assert_eq!(load(&mut store).unwrap().unwrap().state, state(20));
+        assert_eq!(save(&mut store, state(30)).unwrap().generation, 3);
+    }
+
+    #[test]
+    fn corruption_and_io_fail_closed_without_erasing_evidence() {
+        let mut store = Memory::default();
+        save(&mut store, state(10)).unwrap();
+        save(&mut store, state(20)).unwrap();
+        store.slots[1][20] ^= 1;
+        let recovered = load(&mut store).unwrap().unwrap();
+        assert_eq!(recovered.state, state(10));
+        assert!(recovered.recovered);
+        store.fail_read = true;
+        assert_eq!(load(&mut store), Err(Error::Io(())));
+        assert_eq!(save(&mut store, state(30)), Err(Error::Io(())));
+        store.fail_read = false;
+        store.slots[0][20] ^= 1;
+        assert_eq!(load(&mut store), Err(Error::Corrupt));
+        assert_eq!(save(&mut store, state(30)), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn unsupported_ambiguous_invalid_and_exhausted_states_are_rejected() {
+        let mut store = Memory::default();
+        store.slots[0] = encode(state(10), 1);
+        store.slots[0][4] = 2;
+        assert_eq!(load(&mut store), Err(Error::UnsupportedVersion));
+        assert_eq!(save(&mut store, state(20)), Err(Error::UnsupportedVersion));
+        store.slots[0] = encode(state(10), 1);
+        store.slots[1] = encode(state(20), 1);
+        assert_eq!(load(&mut store), Err(Error::AmbiguousGeneration));
+        store.slots[1] = [0xff; RECORD_SIZE];
+        store.slots[0] = encode(state(10), u64::MAX);
+        assert_eq!(save(&mut store, state(20)), Err(Error::GenerationExhausted));
+        let mut invalid = state(1);
+        invalid.remainder = 18;
+        assert_eq!(save(&mut store, invalid), Err(Error::InvalidState));
+    }
+
+    #[test]
+    fn crc32_uses_standard_ieee_vector() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+}

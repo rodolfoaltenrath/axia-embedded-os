@@ -36,7 +36,8 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Planejado:** arbitragem entre fontes concorrentes, tratamento de falhas de dispositivos e limites plausíveis baseados em especificações verificadas.
 - **Entregue:** modelo de viagem `no_std` com cálculo de distância, tempo e média, reinício no simulador, detecção de lacunas e captura/restauração tipada do estado.
 - **Em andamento:** validar o modelo em cenários adicionais e definir a política de continuidade com fontes reais.
-- **Planejado:** persistência testável da viagem, proteção contra corrupção de dados e recuperação após interrupções de energia.
+- **Entregue:** protocolo `no_std` de checkpoints da viagem com duas áreas, versionamento, CRC e testes de interrupção simulada; contrato de armazenamento separado do hardware.
+- **Em andamento:** integrar um backend de armazenamento e validar durabilidade, recuperação após perda de energia e política de gravação no dispositivo identificado.
 - **Dependente do hardware:** integração do GPS, sensores e diagnóstico conforme documentação e medições; não presumir OBD-II.
 
 ## 5. Descoberta e suporte do dispositivo
