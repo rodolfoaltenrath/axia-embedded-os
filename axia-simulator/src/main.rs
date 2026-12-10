@@ -1,7 +1,10 @@
 mod platform;
 mod trip_store;
 
-use axia_hal::Input;
+use axia_hal::{
+    touch::{Axis, TouchMapper},
+    Input,
+};
 use axia_kernel::Kernel;
 use axia_render::Rect;
 use axia_telemetry::{
@@ -167,6 +170,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut next_sample = Instant::now();
     let mut next_checkpoint = Instant::now() + Duration::from_secs(10);
     let mut swipe = Swipe::default();
+    let pointer_map = TouchMapper::new(
+        Axis { start: 0, end: 479 },
+        Axis { start: 0, end: 271 },
+        Rect::new(0, 0, 480, 272),
+        false,
+    )
+    .expect("calibração da janela válida");
     let mut mouse_was_down = false;
     while platform.presenter.is_open() && !platform.presenter.is_key_down(Key::Escape) {
         for key in platform.presenter.get_keys_pressed(KeyRepeat::No) {
@@ -207,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let position = platform
             .presenter
             .get_mouse_pos(MouseMode::Discard)
-            .map(|(x, y)| (x as i32, y as i32));
+            .and_then(|(x, y)| pointer_map.map(x as i32, y as i32));
         if mouse_down && !mouse_was_down {
             if let Some((x, y)) = position {
                 swipe.begin(viewport, x, y);
@@ -327,5 +337,32 @@ mod tests {
             simulation.sample_at(3000, now).clock_quality,
             Quality::Valid
         );
+    }
+
+    #[test]
+    fn calibrated_pointer_drives_swipe_in_viewport_coordinates() {
+        let mapper = TouchMapper::new(
+            Axis {
+                start: 4000,
+                end: 0,
+            },
+            Axis {
+                start: 0,
+                end: 2000,
+            },
+            Rect::new(0, 0, 480, 272),
+            false,
+        )
+        .unwrap();
+        let mut swipe = Swipe::default();
+        let viewport = Rect::new(0, 0, 480, 272);
+        let (x, y) = mapper.map(1000, 1000).unwrap();
+        swipe.begin(viewport, x, y);
+        let (x, y) = mapper.map(3000, 1000).unwrap();
+        assert!(matches!(
+            swipe.end(viewport, x, y),
+            Some(axia_ui::Event::Next)
+        ));
+        assert_eq!(mapper.map(4001, 1000), None);
     }
 }

@@ -9,6 +9,8 @@ A renderização usa uma área suja delimitada: alterações de dados invalidam 
 
 O renderizador limita linhas e círculos ao clip antes de percorrer pixels, preservando o traçado Bresenham das linhas e evitando estouro nas operações com extremos de coordenadas. A união de retângulos satura as dimensões quando a extensão exata ultrapassa `u32`; essa representação cobre os pixels visíveis do framebuffer, mas não representa toda a extensão geométrica original nesse caso.
 
+O `TouchMapper` da HAL converte coordenadas brutas calibradas em pixels usando mapeamento linear, inversão e troca de eixos. Pontos fora dos limites são rejeitados; o simulador usa calibração identidade para o mouse antes de reconhecer o arrasto. A calibração física, filtragem, debouncing e correção de distorções exigem medições do touchscreen real e ainda não foram implementados.
+
 A fonte proporcional IBM Plex Sans é incorporada sob a licença SIL Open Font License. Seus glifos são rasterizados durante a compilação pelo fontdue e armazenados em tabelas estáticas com cobertura de borda; o núcleo não precisa de alocação nem de rasterizador de fontes em execução. A cobertura é composta sobre os pixels existentes do framebuffer, com suporte a RGB565 e XRGB8888; as margens fora do viewport permanecem pretas. A fonte se aproxima, mas não reproduz exatamente, a tipografia dos SVGs. As coordenadas das três telas seguem as referências e cada informação é desenhada separadamente. O reinício da viagem simulada é acionado pela tecla R; persistência depende de uma solução de armazenamento futura.
 
 ## Modelo de viagem

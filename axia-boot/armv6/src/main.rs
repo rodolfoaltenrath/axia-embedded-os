@@ -157,6 +157,23 @@ extern "C" fn rust_main() -> ! {
         panic!("clipped primitives");
     }
     write0(b"AXIA: ARMv6 clipped primitives OK\n\0");
+    let touch = axia_hal::touch::TouchMapper::new(
+        axia_hal::touch::Axis {
+            start: 4000,
+            end: 0,
+        },
+        axia_hal::touch::Axis {
+            start: 0,
+            end: 2000,
+        },
+        Rect::new(0, 0, 480, 272),
+        false,
+    )
+    .unwrap();
+    if touch.map(2000, 1000) != Some((240, 136)) || touch.map(4001, 1000).is_some() {
+        panic!("touch mapping");
+    }
+    write0(b"AXIA: ARMv6 touch mapping OK\n\0");
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
     exit(true)
 }

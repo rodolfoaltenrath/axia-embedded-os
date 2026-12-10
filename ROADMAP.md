@@ -29,6 +29,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** linhas e círculos limitados à região visível, com aritmética segura para coordenadas extremas e comparação com referências geométricas.
 - **Entregue:** modos diurno e noturno e simulador desktop com fonte de dados explicitamente simulada.
 - **Entregue:** controles do simulador para interromper e recuperar independentemente velocidade, dados de motor e relógio, exercitando a resposta a leituras indisponíveis.
+- **Entregue:** mapeamento linear `no_std` de coordenadas de toque, com troca/inversão de eixos e rejeição de pontos fora da calibração; caminho usado pelo mouse no simulador e testado no QEMU ARMv6.
 - **Em andamento:** ampliar a correção de clipping, composição e atualizações parciais; comparar visualmente com as referências e validar a legibilidade.
 - **Planejado:** primitivas e componentes restantes, testes visuais reproduzíveis, medição de desempenho e recursos de acessibilidade pertinentes ao display.
 - **Dependente do hardware:** validar a área visível na moldura, o display, a retroiluminação e a entrada física/touch.

@@ -1,5 +1,6 @@
 //! Platform contracts; no hardware addresses or concrete drivers.
 #![no_std]
+pub mod touch;
 use axia_render::Framebuffer;
 use axia_telemetry::Sample;
 
