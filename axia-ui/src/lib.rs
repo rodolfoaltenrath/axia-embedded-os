@@ -35,6 +35,12 @@ fn text_width(text: &str, size: u32) -> i32 {
         .sum::<i32>()
         / 64
 }
+fn fitted_size(text: &str, max_size: u32, width: u32) -> Option<u32> {
+    [72, 32, 30, 20, 14, 12, 10]
+        .into_iter()
+        .filter(|&size| size <= max_size)
+        .find(|&size| i64::from(text_width(text, size)) <= i64::from(width.saturating_sub(2)))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -363,16 +369,41 @@ impl<'a, 'b> Painter<'a, 'b> {
     fn right(&mut self, x: i32, y: i32, text: &str, size: u32, c: Color) {
         self.text(x - text_width(text, size), y, text, size, c)
     }
-    fn value<T: Copy + fmt::Display>(&mut self, x: i32, y: i32, r: Reading<T>, size: u32) {
+    fn bounded_text(&mut self, x: i32, y: i32, text: &str, size: u32, width: u32) {
+        let (text, fitted) = match fitted_size(text, size, width) {
+            Some(fitted) => (text, fitted),
+            None => ("--", fitted_size("--", size, width).unwrap_or(size)),
+        };
+        let previous = self.fb.clip();
+        let area = self.mapped_rect(x, y - 3, width, size + 6);
+        self.fb.set_clip(previous.intersect(area));
+        self.text(x, y, text, fitted, self.white);
+        self.fb.set_clip(previous);
+    }
+    fn value<T: Copy + fmt::Display>(
+        &mut self,
+        x: i32,
+        y: i32,
+        r: Reading<T>,
+        size: u32,
+        width: u32,
+    ) {
         let mut b = Buf::new();
         if r.quality == Quality::Valid {
             let _ = write!(b, "{}", r.value);
         } else {
             let _ = write!(b, "--");
         }
-        self.text(x, y, b.as_str(), size, self.white);
+        self.bounded_text(x, y, b.as_str(), size, width);
     }
-    fn decimal<T: Copy + Into<u32>>(&mut self, x: i32, y: i32, r: Reading<T>, size: u32) {
+    fn decimal<T: Copy + Into<u32>>(
+        &mut self,
+        x: i32,
+        y: i32,
+        r: Reading<T>,
+        size: u32,
+        width: u32,
+    ) {
         let mut b = Buf::new();
         if r.quality == Quality::Valid {
             let n = r.value.into();
@@ -380,7 +411,7 @@ impl<'a, 'b> Painter<'a, 'b> {
         } else {
             let _ = write!(b, "--");
         }
-        self.text(x, y, b.as_str(), size, self.white);
+        self.bounded_text(x, y, b.as_str(), size, width);
     }
     fn bar(&mut self, x: i32, y: i32, w: u32, n: u32, max: u32, valid: bool) {
         self.rect(x, y, w, 4, self.dim);
@@ -423,11 +454,11 @@ impl<'a, 'b> Painter<'a, 'b> {
         match s {
             Screen::Home => {
                 self.text(18, 46, "VELOCIDADE", 10, self.gray);
-                self.value(14, 61, d.speed, 72);
+                self.value(14, 61, d.speed, 72, 178);
                 self.text(130, 115, "km/h", 12, self.gray);
                 self.rect(195, 45, 1, 100, self.dim);
                 self.text(213, 46, "MOTOR", 10, self.gray);
-                self.value(213, 61, d.engine_temp, 32);
+                self.value(213, 61, d.engine_temp, 32, 42);
                 self.text(255, 61, "°", 20, self.white);
                 self.bar(
                     213,
@@ -438,18 +469,18 @@ impl<'a, 'b> Painter<'a, 'b> {
                     d.engine_temp.quality == Quality::Valid,
                 );
                 self.text(348, 46, "BATERIA", 10, self.gray);
-                self.decimal(348, 61, d.voltage_tenths, 30);
+                self.decimal(348, 61, d.voltage_tenths, 30, 85);
                 self.text(446, 79, "V", 12, self.gray);
                 self.text(213, 128, "EXTERNA", 10, self.gray);
-                self.value(268, 128, d.outside_temp, 10);
+                self.value(268, 128, d.outside_temp, 10, 22);
                 self.text(290, 128, "°C", 10, self.gray);
                 self.text(348, 128, "TRIP", 10, self.gray);
-                self.decimal(380, 128, d.distance_tenths, 10);
+                self.decimal(380, 128, d.distance_tenths, 10, 45);
                 self.text(430, 128, "KM", 10, self.gray);
             }
             Screen::Engine => {
                 self.text(18, 52, "ROTAÇÃO", 10, self.gray);
-                self.value(18, 75, d.rpm, 32);
+                self.value(18, 75, d.rpm, 32, 125);
                 self.text(18, 119, "rpm", 10, self.gray);
                 self.bar(
                     18,
@@ -460,7 +491,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                     d.rpm.quality == Quality::Valid,
                 );
                 self.text(178, 52, "TEMPERATURA", 10, self.gray);
-                self.value(178, 75, d.engine_temp, 32);
+                self.value(178, 75, d.engine_temp, 32, 125);
                 self.text(178, 119, "°C", 10, self.gray);
                 self.bar(
                     178,
@@ -471,7 +502,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                     d.engine_temp.quality == Quality::Valid,
                 );
                 self.text(338, 52, "TENSÃO", 10, self.gray);
-                self.decimal(338, 75, d.voltage_tenths, 32);
+                self.decimal(338, 75, d.voltage_tenths, 32, 125);
                 self.text(338, 119, "V", 10, self.gray);
                 self.bar(
                     338,
@@ -484,7 +515,7 @@ impl<'a, 'b> Painter<'a, 'b> {
             }
             Screen::Trip => {
                 self.text(18, 52, "DISTÂNCIA", 10, self.gray);
-                self.decimal(18, 77, d.distance_tenths, 32);
+                self.decimal(18, 77, d.distance_tenths, 32, 125);
                 self.text(18, 123, "km", 10, self.gray);
                 self.text(178, 52, "TEMPO", 10, self.gray);
                 let mut v = Buf::new();
@@ -498,10 +529,10 @@ impl<'a, 'b> Painter<'a, 'b> {
                 } else {
                     let _ = write!(v, "--:--");
                 }
-                self.text(178, 77, v.as_str(), 32, self.white);
+                self.bounded_text(178, 77, v.as_str(), 32, 125);
                 self.text(178, 123, "h", 10, self.gray);
                 self.text(338, 52, "MÉDIA", 10, self.gray);
-                self.decimal(338, 77, d.average_tenths, 32);
+                self.decimal(338, 77, d.average_tenths, 32, 125);
                 self.text(338, 123, "km/h", 10, self.gray);
             }
         }
@@ -640,5 +671,71 @@ mod tests {
         expected
             .render(&mut Framebuffer::new(&mut b, 480, 272, 1920, PixelFormat::Xrgb8888).unwrap());
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn changing_each_field_matches_a_clean_redraw_even_for_large_values() {
+        let viewport = Rect::new(0, 0, 480, 190);
+        let setters: [fn(&mut Telemetry); 10] = [
+            |d| d.speed = Reading::valid(u16::MAX),
+            |d| d.rpm = Reading::valid(u16::MAX),
+            |d| d.engine_temp = Reading::valid(i16::MIN),
+            |d| d.voltage_tenths = Reading::valid(u16::MAX),
+            |d| d.outside_temp = Reading::valid(i16::MIN),
+            |d| d.distance_tenths = Reading::valid(u32::MAX),
+            |d| d.elapsed_seconds = Reading::valid(u32::MAX),
+            |d| d.average_tenths = Reading::valid(u16::MAX),
+            |d| {
+                d.year = u16::MAX;
+                d.day = u8::MAX;
+                d.month = 12;
+                d.hour = u8::MAX;
+                d.minute = u8::MAX;
+                d.clock_quality = Quality::Valid;
+            },
+            |d| d.status = Status::Warning,
+        ];
+        for screen in [Screen::Home, Screen::Engine, Screen::Trip] {
+            for (field, set) in setters.iter().enumerate() {
+                for shrink in [false, true] {
+                    let mut high = Telemetry::default();
+                    set(&mut high);
+                    let low = Telemetry::default();
+                    let (before, after) = if shrink { (high, low) } else { (low, high) };
+                    let mut actual = [0u8; 480 * 190 * 2];
+                    let mut expected = [0u8; 480 * 190 * 2];
+                    let mut partial = Dashboard::new(viewport);
+                    partial.event(Event::Select(screen));
+                    partial.update(before);
+                    partial.render(
+                        &mut Framebuffer::new(&mut actual, 480, 190, 960, PixelFormat::Rgb565)
+                            .unwrap(),
+                    );
+                    partial.update(after);
+                    partial.render(
+                        &mut Framebuffer::new(&mut actual, 480, 190, 960, PixelFormat::Rgb565)
+                            .unwrap(),
+                    );
+                    let mut clean = Dashboard::new(viewport);
+                    clean.event(Event::Select(screen));
+                    clean.update(after);
+                    clean.render(
+                        &mut Framebuffer::new(&mut expected, 480, 190, 960, PixelFormat::Rgb565)
+                            .unwrap(),
+                    );
+                    assert!(
+                        actual == expected,
+                        "screen {screen:?}, field {field}, shrink {shrink}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn numeric_values_shrink_to_fit_before_using_placeholder() {
+        assert_eq!(fitted_size("90", 32, 42), Some(32));
+        assert!(fitted_size("100", 32, 42).is_some());
+        assert!(fitted_size("4294967295.5", 32, 125).is_some());
+        assert_eq!(fitted_size("12345678901234567890", 32, 22), None);
     }
 }

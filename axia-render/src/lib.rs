@@ -95,6 +95,9 @@ impl<'a> Framebuffer<'a> {
     pub fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
     }
+    pub fn clip(&self) -> Rect {
+        self.clip
+    }
     pub fn set_clip(&mut self, clip: Rect) {
         self.clip = self.bounds().intersect(clip);
     }
