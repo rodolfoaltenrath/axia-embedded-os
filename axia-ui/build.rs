@@ -7,9 +7,25 @@ fn main() {
         .unwrap();
     let mut bitmaps = Vec::new();
     let mut code = String::from("static GLYPHS: &[Glyph] = &[\n");
-    let chars = (32u32..=126).chain([0x00b0, 0x00c2, 0x00c3, 0x00c7, 0x00c9, 0x00cd, 0x00d3]);
+    // Large glyphs are only used for dynamic numeric values; the smallest
+    // size retains the complete UI alphabet and punctuation. Keep fallback
+    // sizes in sync with `fitted_size` and the units drawn by the dashboard.
     for size in [10, 12, 14, 20, 30, 32, 72] {
-        for cp in chars.clone() {
+        let chars: Vec<u32> = if size == 10 {
+            (32u32..=126)
+                .chain([0x00b0, 0x00c2, 0x00c3, 0x00c7, 0x00c9, 0x00cd, 0x00d3])
+                .collect()
+        } else {
+            let mut chars: Vec<u32> = "0123456789-.:?".chars().map(u32::from).collect();
+            if size == 12 {
+                chars.extend("km/hV".chars().map(u32::from));
+            }
+            if size == 20 {
+                chars.push(u32::from('°'));
+            }
+            chars
+        };
+        for cp in chars {
             let (m, pixels) = font.rasterize(char::from_u32(cp).unwrap(), size as f32);
             let offset = bitmaps.len();
             bitmaps.extend(pixels);

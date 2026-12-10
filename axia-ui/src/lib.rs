@@ -584,6 +584,64 @@ mod tests {
     use super::*;
     use axia_render::PixelFormat;
     #[test]
+    fn representative_screens_match_raster_baselines() {
+        let data = Telemetry {
+            speed: Reading::valid(123),
+            rpm: Reading::valid(4567),
+            engine_temp: Reading::valid(105),
+            voltage_tenths: Reading::valid(139),
+            outside_temp: Reading::valid(-12),
+            distance_tenths: Reading::valid(428),
+            elapsed_seconds: Reading::valid(360_000),
+            average_tenths: Reading::valid(678),
+            day: 10,
+            month: 12,
+            year: 2026,
+            hour: 15,
+            minute: 21,
+            clock_quality: Quality::Valid,
+            status: Status::Warning,
+        };
+        for (screen, expected) in [
+            (Screen::Home, 0x70216ce158e93bec),
+            (Screen::Engine, 0x4e48a4b8235964c7),
+            (Screen::Trip, 0xccce172536ccefd3),
+        ] {
+            let mut bytes = [0u8; 480 * 190 * 2];
+            let mut dashboard = Dashboard::new(Rect::new(0, 0, 480, 190));
+            dashboard.event(Event::Select(screen));
+            dashboard.update(data);
+            dashboard.render(
+                &mut Framebuffer::new(&mut bytes, 480, 190, 960, PixelFormat::Rgb565).unwrap(),
+            );
+            let checksum = bytes.iter().fold(0xcbf29ce484222325u64, |s, b| {
+                (s ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+            });
+            assert_eq!(checksum, expected, "screen {screen:?}");
+        }
+    }
+    #[test]
+    fn embedded_font_contains_numeric_fallbacks_and_units() {
+        for size in [10, 12, 14, 20, 30, 32, 72] {
+            for ch in "0123456789-.:?".chars() {
+                assert!(
+                    GLYPHS.iter().any(|g| g.size == size && g.code == ch as u32),
+                    "missing {ch} at {size}"
+                );
+            }
+        }
+        for ch in "km/hV".chars() {
+            assert!(GLYPHS.iter().any(|g| g.size == 12 && g.code == ch as u32));
+        }
+        assert!(GLYPHS.iter().any(|g| g.size == 20 && g.code == '°' as u32));
+        for ch in "QUIKSILVER ROTAÇÃO DISTÂNCIA MÉDIA rpm km/h °C".chars() {
+            assert!(
+                GLYPHS.iter().any(|g| g.size == 10 && g.code == ch as u32),
+                "missing {ch} at 10"
+            );
+        }
+    }
+    #[test]
     fn navigation_and_idle() {
         let mut d = Dashboard::new(Rect::new(0, 0, 480, 190));
         assert_eq!(d.screen(), Screen::Home);
