@@ -9,6 +9,6 @@ cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 
 timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6
 ```
 
-Espera-se `AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK` e saída bem-sucedida. No Windows com QEMU no WSL, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-armv6-smoke.ps1 -Distribution FedoraLinux-44`; omita `-Distribution` para usar a distribuição padrão. Semihosting pode conceder acesso ao hospedeiro e deve ser usado apenas com imagens confiáveis.
+Espera-se `AXIA: ARMv6 clipped primitives OK`, `AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK` e saída bem-sucedida. No Windows com QEMU no WSL, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-armv6-smoke.ps1 -Distribution FedoraLinux-44`; omita `-Distribution` para usar a distribuição padrão. Semihosting pode conceder acesso ao hospedeiro e deve ser usado apenas com imagens confiáveis.
 
 O alvo e a construção de `core` são experimentais: atualizações do compilador podem exigir adaptações. O teste não valida o boot, a MMU, os periféricos ou o comportamento elétrico do aparelho real.

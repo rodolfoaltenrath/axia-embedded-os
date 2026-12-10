@@ -142,6 +142,21 @@ extern "C" fn rust_main() -> ! {
     {
         panic!("trip");
     }
+    let mut probe = [0u8; 4 * 4 * 2];
+    let mut test_fb = Framebuffer::new(&mut probe, 4, 4, 8, PixelFormat::Rgb565).unwrap();
+    test_fb.set_clip(Rect::new(1, 1, 2, 2));
+    test_fb.line(
+        i32::MIN,
+        i32::MIN,
+        i32::MAX,
+        i32::MAX,
+        axia_render::Color(255, 255, 255),
+    );
+    test_fb.circle(i32::MAX, 1, i32::MAX, axia_render::Color(255, 0, 0));
+    if probe[10..12] != [0, 248] || probe[0..2] != [0, 0] {
+        panic!("clipped primitives");
+    }
+    write0(b"AXIA: ARMv6 clipped primitives OK\n\0");
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
     exit(true)
 }

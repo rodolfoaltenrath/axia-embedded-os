@@ -25,6 +25,8 @@ impl Rect {
             (b - y).max(0) as u32,
         )
     }
+    /// Bounding rectangle; dimensions saturate when the exact span cannot fit
+    /// in u32. Framebuffer-visible coordinates remain covered on that axis.
     pub fn union(self, other: Self) -> Self {
         if self.w == 0 || self.h == 0 {
             return other;
@@ -38,7 +40,12 @@ impl Rect {
             (i64::from(self.x) + i64::from(self.w)).max(i64::from(other.x) + i64::from(other.w));
         let b =
             (i64::from(self.y) + i64::from(self.h)).max(i64::from(other.y) + i64::from(other.h));
-        Self::new(x, y, (r - i64::from(x)) as u32, (b - i64::from(y)) as u32)
+        Self::new(
+            x,
+            y,
+            u32::try_from(r - i64::from(x)).unwrap_or(u32::MAX),
+            u32::try_from(b - i64::from(y)).unwrap_or(u32::MAX),
+        )
     }
 }
 #[derive(Clone, Copy)]
@@ -185,36 +192,75 @@ impl<'a> Framebuffer<'a> {
             }
         }
     }
-    pub fn line(&mut self, mut x: i32, mut y: i32, x1: i32, y1: i32, c: Color) {
-        let dx = (x1 - x).abs();
-        let dy = -(y1 - y).abs();
-        let sx = if x < x1 { 1 } else { -1 };
-        let sy = if y < y1 { 1 } else { -1 };
-        let mut e = dx + dy;
-        loop {
+    /// Draw a clipped Bresenham line. Work is bounded by the clip's extent,
+    /// even when endpoints are far outside the framebuffer.
+    pub fn line(&mut self, x: i32, y: i32, x1: i32, y1: i32, c: Color) {
+        if self.clip.w == 0 || self.clip.h == 0 {
+            return;
+        }
+        let dx = (i64::from(x1) - i64::from(x)).unsigned_abs();
+        let dy = (i64::from(y1) - i64::from(y)).unsigned_abs();
+        if dx == 0 && dy == 0 {
             self.pixel(x, y, c);
-            if x == x1 && y == y1 {
-                break;
-            }
-            let e2 = 2 * e;
-            if e2 >= dy {
-                e += dy;
-                x += sx
-            }
-            if e2 <= dx {
-                e += dx;
-                y += sy
-            }
+            return;
+        }
+        let sx = if x < x1 { 1i64 } else { -1 };
+        let sy = if y < y1 { 1i64 } else { -1 };
+        // Restrict the major-axis step range before evaluating any pixels.
+        let (start, end, major, minor, horizontal) = if dx >= dy {
+            (i64::from(x), i64::from(self.clip.x), dx, dy, true)
+        } else {
+            (i64::from(y), i64::from(self.clip.y), dy, dx, false)
+        };
+        let direction = if horizontal { sx } else { sy };
+        let length = if horizontal { self.clip.w } else { self.clip.h };
+        let last = end + i64::from(length) - 1;
+        let (first_step, last_step) = if direction > 0 {
+            (end - start, last - start)
+        } else {
+            (start - last, start - end)
+        };
+        let first_step = first_step.max(0) as u64;
+        let last_step = last_step.min(major as i64);
+        if last_step < 0 || first_step > last_step as u64 {
+            return;
+        }
+        for step in first_step..=last_step as u64 {
+            // Values are at most u32::MAX, so this product and rounding fit u64.
+            let offset = (minor * step + major / 2) / major;
+            let (px, py) = if horizontal {
+                (
+                    i64::from(x) + sx * step as i64,
+                    i64::from(y) + sy * offset as i64,
+                )
+            } else {
+                (
+                    i64::from(x) + sx * offset as i64,
+                    i64::from(y) + sy * step as i64,
+                )
+            };
+            // Both coordinates lie between i32 endpoints.
+            self.pixel(px as i32, py as i32, c);
         }
     }
     pub fn circle(&mut self, cx: i32, cy: i32, r: i32, c: Color) {
-        if r < 0 {
+        if r < 0 || self.clip.w == 0 || self.clip.h == 0 {
             return;
         }
-        for y in -r..=r {
-            for x in -r..=r {
-                if x * x + y * y <= r * r {
-                    self.pixel(cx + x, cy + y, c)
+        let radius = i64::from(r);
+        let left = (i64::from(cx) - radius).max(i64::from(self.clip.x));
+        let top = (i64::from(cy) - radius).max(i64::from(self.clip.y));
+        let right =
+            (i64::from(cx) + radius).min(i64::from(self.clip.x) + i64::from(self.clip.w) - 1);
+        let bottom =
+            (i64::from(cy) + radius).min(i64::from(self.clip.y) + i64::from(self.clip.h) - 1);
+        let square = i128::from(radius) * i128::from(radius);
+        for y in top..=bottom {
+            for x in left..=right {
+                let dx = i128::from(x - i64::from(cx));
+                let dy = i128::from(y - i64::from(cy));
+                if dx * dx + dy * dy <= square {
+                    self.pixel(x as i32, y as i32, c)
                 }
             }
         }
@@ -269,5 +315,102 @@ mod tests {
         assert_eq!(fb.data, &[0x0f, 0x80]);
         fb.blend_pixel(0, 0, Color(0, 255, 0), 255);
         assert_eq!(fb.data, &[0xe0, 0x07]);
+    }
+
+    #[test]
+    fn clipped_lines_match_reference_bresenham_in_all_directions() {
+        for x0 in -2i32..=6 {
+            for y0 in -2i32..=6 {
+                for x1 in -2i32..=6 {
+                    for y1 in -2i32..=6 {
+                        let mut actual = [0u8; 5 * 5 * 2];
+                        let mut expected = [0u8; 5 * 5 * 2];
+                        let color = Color(255, 255, 255);
+                        let mut fb =
+                            Framebuffer::new(&mut actual, 5, 5, 10, PixelFormat::Rgb565).unwrap();
+                        fb.set_clip(Rect::new(1, 1, 3, 3));
+                        fb.line(x0, y0, x1, y1, color);
+                        let mut reference =
+                            Framebuffer::new(&mut expected, 5, 5, 10, PixelFormat::Rgb565).unwrap();
+                        reference.set_clip(Rect::new(1, 1, 3, 3));
+                        let (mut x, mut y) = (x0, y0);
+                        let dx = (x1 - x).abs();
+                        let dy = -(y1 - y).abs();
+                        let sx = if x < x1 { 1 } else { -1 };
+                        let sy = if y < y1 { 1 } else { -1 };
+                        let mut error = dx + dy;
+                        loop {
+                            reference.pixel(x, y, color);
+                            if x == x1 && y == y1 {
+                                break;
+                            }
+                            let doubled = 2 * error;
+                            if doubled >= dy {
+                                error += dy;
+                                x += sx;
+                            }
+                            if doubled <= dx {
+                                error += dx;
+                                y += sy;
+                            }
+                        }
+                        assert_eq!(actual, expected, "({x0},{y0}) to ({x1},{y1})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_primitives_remain_clipped_and_do_not_overflow() {
+        let mut bytes = [0u8; 4 * 4 * 2];
+        let mut fb = Framebuffer::new(&mut bytes, 4, 4, 8, PixelFormat::Rgb565).unwrap();
+        fb.set_clip(Rect::new(1, 1, 2, 2));
+        fb.line(i32::MIN, i32::MIN, i32::MAX, i32::MAX, Color(255, 255, 255));
+        assert_eq!(&fb.data[10..12], &[255, 255]);
+        assert_eq!(&fb.data[20..22], &[255, 255]);
+        fb.circle(i32::MAX, 1, i32::MAX, Color(255, 0, 0));
+        assert_eq!(&fb.data[10..12], &[0, 248]);
+        assert_eq!(&fb.data[0..2], &[0, 0]);
+        fb.line(i32::MIN, i32::MAX, i32::MIN, i32::MIN, Color(255, 255, 255));
+        fb.circle(i32::MIN, i32::MIN, i32::MAX, Color(255, 255, 255));
+    }
+
+    #[test]
+    fn clipped_circles_match_geometric_reference() {
+        for cy in -3..=7 {
+            for cx in -3..=7 {
+                for radius in 0..=6 {
+                    let mut actual = [0u8; 5 * 5 * 2];
+                    let mut fb =
+                        Framebuffer::new(&mut actual, 5, 5, 10, PixelFormat::Rgb565).unwrap();
+                    fb.set_clip(Rect::new(1, 1, 3, 3));
+                    fb.circle(cx, cy, radius, Color(255, 255, 255));
+                    for y in 0..5i32 {
+                        for x in 0..5i32 {
+                            let inside = (1..4).contains(&x)
+                                && (1..4).contains(&y)
+                                && (x - cx).pow(2) + (y - cy).pow(2) <= radius.pow(2);
+                            let offset = (y as usize * 5 + x as usize) * 2;
+                            assert_eq!(
+                                actual[offset] == 255,
+                                inside,
+                                "center ({cx},{cy}), radius {radius}, pixel ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enormous_rectangle_union_saturates_instead_of_wrapping() {
+        let a = Rect::new(i32::MIN, i32::MIN, 1, 1);
+        let b = Rect::new(i32::MAX, i32::MAX, u32::MAX, u32::MAX);
+        assert_eq!(
+            a.union(b),
+            Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX)
+        );
     }
 }
