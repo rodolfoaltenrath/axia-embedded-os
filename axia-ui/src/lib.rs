@@ -42,6 +42,54 @@ fn fitted_size(text: &str, max_size: u32, width: u32) -> Option<u32> {
         .find(|&size| i64::from(text_width(text, size)) <= i64::from(width.saturating_sub(2)))
 }
 
+/// Transform private, bounded layout coordinates before narrowing to pixels.
+#[derive(Clone, Copy)]
+struct Layout {
+    viewport: Rect,
+    ox: i64,
+    oy: i64,
+    scale: i64,
+}
+impl Layout {
+    fn new(viewport: Rect) -> Self {
+        let scale =
+            (u64::from(viewport.w) * 1024 / 480).min(u64::from(viewport.h) * 1024 / 190) as i64;
+        let ox = i64::from(viewport.x) + (i64::from(viewport.w) - 480 * scale / 1024) / 2;
+        let oy = i64::from(viewport.y) + (i64::from(viewport.h) - 190 * scale / 1024) / 2;
+        Self {
+            viewport,
+            ox,
+            oy,
+            scale,
+        }
+    }
+    fn map(self, rect: Rect) -> Rect {
+        let min_coord = i64::from(i32::MIN);
+        let max_coord = i64::from(i32::MAX) + 1;
+        let left = (self.ox + i64::from(rect.x) * self.scale / 1024)
+            .max(i64::from(self.viewport.x))
+            .max(min_coord);
+        let top = (self.oy + i64::from(rect.y) * self.scale / 1024)
+            .max(i64::from(self.viewport.y))
+            .max(min_coord);
+        let right = (self.ox + (i64::from(rect.x) + i64::from(rect.w)) * self.scale / 1024)
+            .min(i64::from(self.viewport.x) + i64::from(self.viewport.w))
+            .min(max_coord);
+        let bottom = (self.oy + (i64::from(rect.y) + i64::from(rect.h)) * self.scale / 1024)
+            .min(i64::from(self.viewport.y) + i64::from(self.viewport.h))
+            .min(max_coord);
+        if left >= right || top >= bottom {
+            return Rect::new(0, 0, 0, 0);
+        }
+        Rect::new(
+            left as i32,
+            top as i32,
+            u32::try_from(right - left).unwrap_or(u32::MAX),
+            u32::try_from(bottom - top).unwrap_or(u32::MAX),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Home,
@@ -165,17 +213,7 @@ impl Dashboard {
         }
     }
     fn invalidate_logical(&mut self, rect: Rect) {
-        let scale =
-            (u64::from(self.viewport.w) * 1024 / 480).min(u64::from(self.viewport.h) * 1024 / 190);
-        let ox = i64::from(self.viewport.x)
-            + (i64::from(self.viewport.w) - (480 * scale / 1024) as i64) / 2;
-        let oy = i64::from(self.viewport.y)
-            + (i64::from(self.viewport.h) - (190 * scale / 1024) as i64) / 2;
-        let x = ox + i64::from(rect.x) * scale as i64 / 1024;
-        let y = oy + i64::from(rect.y) * scale as i64 / 1024;
-        let right = ox + (i64::from(rect.x) + i64::from(rect.w)) * scale as i64 / 1024;
-        let bottom = oy + (i64::from(rect.y) + i64::from(rect.h)) * scale as i64 / 1024;
-        let physical = Rect::new(x as i32, y as i32, (right - x) as u32, (bottom - y) as u32);
+        let physical = Layout::new(self.viewport).map(rect);
         self.dirty = Some(self.dirty.unwrap_or(Rect::new(0, 0, 0, 0)).union(physical));
     }
     pub fn update(&mut self, data: Telemetry) {
@@ -283,10 +321,7 @@ impl Write for Buf {
 }
 struct Painter<'a, 'b> {
     fb: &'a mut Framebuffer<'b>,
-    viewport: Rect,
-    ox: i32,
-    oy: i32,
-    scale: u32,
+    layout: Layout,
     white: Color,
     gray: Color,
     red: Color,
@@ -295,10 +330,6 @@ struct Painter<'a, 'b> {
 }
 impl<'a, 'b> Painter<'a, 'b> {
     fn new(fb: &'a mut Framebuffer<'b>, v: Rect, theme: Theme) -> Self {
-        let scale = ((u64::from(v.w) * 1024 / 480).min(u64::from(v.h) * 1024 / 190))
-            .min(u64::from(u32::MAX)) as u32;
-        let w = (480 * u64::from(scale) / 1024) as i32;
-        let h = (190 * u64::from(scale) / 1024) as i32;
         let (white, gray, red, green, dim) = if theme == Theme::Day {
             (
                 Color(238, 238, 238),
@@ -318,10 +349,7 @@ impl<'a, 'b> Painter<'a, 'b> {
         };
         Self {
             fb,
-            viewport: v,
-            ox: v.x + (v.w as i32 - w) / 2,
-            oy: v.y + (v.h as i32 - h) / 2,
-            scale,
+            layout: Layout::new(v),
             white,
             gray,
             red,
@@ -330,18 +358,7 @@ impl<'a, 'b> Painter<'a, 'b> {
         }
     }
     fn mapped_rect(&self, x: i32, y: i32, w: u32, h: u32) -> Rect {
-        let s = i64::from(self.scale);
-        let left = self.ox as i64 + i64::from(x) * s / 1024;
-        let top = self.oy as i64 + i64::from(y) * s / 1024;
-        let right = self.ox as i64 + (i64::from(x) + i64::from(w)) * s / 1024;
-        let bottom = self.oy as i64 + (i64::from(y) + i64::from(h)) * s / 1024;
-        Rect::new(
-            left as i32,
-            top as i32,
-            (right - left).max(0) as u32,
-            (bottom - top).max(0) as u32,
-        )
-        .intersect(self.viewport)
+        self.layout.map(Rect::new(x, y, w, h))
     }
     fn rect(&mut self, x: i32, y: i32, w: u32, h: u32, c: Color) {
         self.fb.fill(self.mapped_rect(x, y, w, h), c);
@@ -737,5 +754,46 @@ mod tests {
         assert!(fitted_size("100", 32, 42).is_some());
         assert!(fitted_size("4294967295.5", 32, 125).is_some());
         assert_eq!(fitted_size("12345678901234567890", 32, 22), None);
+    }
+
+    #[test]
+    fn extreme_viewports_do_not_overflow_or_write_outside_framebuffer() {
+        for viewport in [
+            Rect::new(i32::MAX, i32::MAX, u32::MAX, u32::MAX),
+            Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX),
+            Rect::new(-100, -100, 700, 400),
+            Rect::new(200, 80, u32::MAX, 100),
+            Rect::new(0, 0, 0, 0),
+        ] {
+            let mut storage = [0x55u8; 32 + 480 * 190 * 2 + 32];
+            let data = Telemetry {
+                speed: Reading::valid(150),
+                ..Telemetry::default()
+            };
+            let mut dashboard = Dashboard::new(viewport);
+            dashboard.update(data);
+            let mut fb = Framebuffer::new(
+                &mut storage[32..32 + 480 * 190 * 2],
+                480,
+                190,
+                960,
+                PixelFormat::Rgb565,
+            )
+            .unwrap();
+            assert!(dashboard.render(&mut fb));
+            dashboard.update(Telemetry::default());
+            dashboard.render(&mut fb);
+            let mut expected = [0u8; 480 * 190 * 2];
+            let mut clean = Dashboard::new(viewport);
+            clean.render(
+                &mut Framebuffer::new(&mut expected, 480, 190, 960, PixelFormat::Rgb565).unwrap(),
+            );
+            assert!(
+                storage[32..32 + 480 * 190 * 2] == expected,
+                "viewport {viewport:?}"
+            );
+            assert_eq!(&storage[..32], &[0x55; 32]);
+            assert_eq!(&storage[32 + 480 * 190 * 2..], &[0x55; 32]);
+        }
     }
 }
