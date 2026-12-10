@@ -1,0 +1,178 @@
+use std::time::Instant;
+
+use axia_hal::{Input, Platform, Queue};
+use axia_render::{Framebuffer, PixelFormat};
+use axia_telemetry::{Sample, Telemetry};
+use axia_ui::{Event, Screen};
+use minifb::Window;
+
+pub const WIDTH: usize = 480;
+pub const HEIGHT: usize = 272;
+
+/// Presentation is the only part that depends on the desktop window.
+pub trait Presenter {
+    type Error;
+    fn present(&mut self, pixels: &[u32]) -> Result<(), Self::Error>;
+}
+impl Presenter for Window {
+    type Error = minifb::Error;
+    fn present(&mut self, pixels: &[u32]) -> Result<(), Self::Error> {
+        self.update_with_buffer(pixels, WIDTH, HEIGHT)
+    }
+}
+
+pub struct DesktopPlatform<P> {
+    pub presenter: P,
+    framebuffer: Vec<u8>,
+    pixels: Vec<u32>,
+    inputs: Queue<Input, 64>,
+    telemetry: Option<Sample>,
+    started: Instant,
+}
+impl<P> DesktopPlatform<P> {
+    pub fn new(presenter: P) -> Self {
+        Self {
+            presenter,
+            framebuffer: vec![0; WIDTH * HEIGHT * 4],
+            pixels: vec![0; WIDTH * HEIGHT],
+            inputs: Queue::new(),
+            telemetry: None,
+            started: Instant::now(),
+        }
+    }
+    pub fn push(&mut self, input: Input) -> Result<(), &'static str> {
+        self.inputs
+            .push(input)
+            .map_err(|_| "fila de entrada do simulador cheia")
+    }
+    pub fn set_telemetry(&mut self, data: Telemetry) {
+        self.telemetry = Some(Sample {
+            data,
+            captured_at_ms: axia_telemetry::CaptureTimes::uniform(Some(
+                self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            )),
+        });
+    }
+}
+impl<P: Presenter> Platform for DesktopPlatform<P> {
+    type PresentError = P::Error;
+    fn poll_input(&mut self) -> Option<Input> {
+        self.inputs.pop()
+    }
+    fn take_telemetry(&mut self) -> Option<Sample> {
+        self.telemetry.take()
+    }
+    fn monotonic_ms(&mut self) -> Option<u64> {
+        Some(self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    }
+    fn framebuffer(&mut self) -> Framebuffer<'_> {
+        Framebuffer::new(
+            &mut self.framebuffer,
+            WIDTH as u32,
+            HEIGHT as u32,
+            WIDTH * 4,
+            PixelFormat::Xrgb8888,
+        )
+        .expect("framebuffer válido")
+    }
+    fn present(&mut self) -> Result<(), Self::PresentError> {
+        for (pixel, source) in self
+            .pixels
+            .iter_mut()
+            .zip(self.framebuffer.as_chunks::<4>().0.iter())
+        {
+            *pixel = u32::from_le_bytes(*source);
+        }
+        self.presenter.present(&self.pixels)
+    }
+}
+
+/// Convert gesture navigation to the same commands used by other inputs.
+pub fn gesture_input(event: Event) -> Input {
+    match event {
+        Event::Next => Input::Next,
+        Event::Previous => Input::Previous,
+        Event::Home | Event::Select(Screen::Home) => Input::Home,
+        Event::Select(Screen::Engine) => Input::Engine,
+        Event::Select(Screen::Trip) => Input::Trip,
+        Event::ToggleTheme => Input::ToggleTheme,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axia_kernel::Kernel;
+    use axia_render::Rect;
+
+    #[derive(Default)]
+    struct TestPresenter {
+        calls: usize,
+        nonzero: bool,
+        fail: bool,
+    }
+    impl Presenter for TestPresenter {
+        type Error = ();
+        fn present(&mut self, pixels: &[u32]) -> Result<(), ()> {
+            self.calls += 1;
+            self.nonzero = pixels.iter().any(|p| *p != 0);
+            if self.fail {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    #[test]
+    fn desktop_adapter_uses_kernel_and_retains_queued_events() {
+        let mut platform = DesktopPlatform::new(TestPresenter::default());
+        let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+        platform.set_telemetry(Telemetry::default());
+        for _ in 0..33 {
+            platform.push(Input::Next).unwrap();
+        }
+        let first = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(first.inputs, 32);
+        assert!(first.more_input_possible && first.presented && first.received_telemetry);
+        assert_eq!(kernel.screen(), Screen::Trip);
+        assert!(platform.presenter.nonzero);
+        let second = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(second.inputs, 1);
+        assert!(!second.more_input_possible && second.presented && !second.received_telemetry);
+        assert_eq!(kernel.screen(), Screen::Home);
+        let idle = kernel.run_once(&mut platform).unwrap();
+        assert!(!idle.presented);
+        assert_eq!(platform.presenter.calls, 2);
+    }
+    #[test]
+    fn desktop_framebuffer_survives_failed_presentation() {
+        let mut platform = DesktopPlatform::new(TestPresenter {
+            fail: true,
+            ..TestPresenter::default()
+        });
+        let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+        assert_eq!(kernel.run_once(&mut platform), Err(()));
+        let original_pixels = platform.pixels.clone();
+        assert!(platform.presenter.nonzero);
+        platform.presenter.fail = false;
+        let retry = kernel.run_once(&mut platform).unwrap();
+        assert!(!retry.rendered && retry.presented);
+        assert_eq!(platform.pixels, original_pixels);
+        assert_eq!(platform.presenter.calls, 2);
+    }
+    #[test]
+    fn full_input_queue_reports_error_and_preserves_existing_commands() {
+        let mut platform = DesktopPlatform::new(TestPresenter::default());
+        for _ in 0..64 {
+            platform.push(Input::Next).unwrap();
+        }
+        assert!(platform.push(Input::Home).is_err());
+        let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+        assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 32);
+        assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 32);
+        assert_eq!(kernel.screen(), Screen::Engine);
+        platform.push(Input::Home).unwrap();
+        assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 1);
+        assert_eq!(kernel.screen(), Screen::Home);
+    }
+}

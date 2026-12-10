@@ -1,0 +1,13 @@
+﻿[package]
+name = "axia-simulator"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axia-render = { path = "../axia-render" }
+axia-ui = { path = "../axia-ui" }
+axia-telemetry = { path = "../axia-telemetry" }
+axia-kernel = { path = "../axia-kernel" }
+minifb = "0.28"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+axia-hal = { path = "../axia-hal" }

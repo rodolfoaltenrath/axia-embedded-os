@@ -1,0 +1,26 @@
+# Arquitetura — fase 01
+
+As referências usam uma composição lógica de 480 × 190; o display provisório tem 480 × 272. A composição é dimensionada uniformemente e centralizada dentro do viewport configurado. A área restante permanece preta. As posições são independentes do hardware e não implicam qualquer conhecimento do controlador do display.
+
+O workspace separa as bibliotecas `no_std` `axia-render` (framebuffer e primitivas), `axia-telemetry` (modelo e fontes de dados), `axia-ui` (componentes e navegação) e `axia-kernel` (coordenação) do `axia-simulator` hospedeiro. A interface depende do renderizador e do modelo de telemetria; o renderizador e o modelo não dependem da interface. O núcleo processa eventos e telemetria e solicita renderização; o simulador implementa a mesma interface `Platform` usada pela bancada QEMU, fornece entradas e apresenta o resultado. A FIFO de entrada tem capacidade fixa e informa saturação; no desktop comporta 64 comandos e preserva os que ultrapassem o limite de cada iteração; a janela hospedeira ainda precisa processar seus eventos enquanto não há redesenho. O `axia-boot` contém uma bancada bare metal exclusiva para a máquina virtual QEMU MPS2; `axia-hal` define contratos de plataforma sem depender de hardware específico, e `axia-drivers` permanece reservado.
+
+O núcleo inicializa na bancada QEMU ARM, mas ainda não no dispositivo real. A bancada de teste exercita uma interrupção SysTick e despertar no Cortex-M3 emulado; não há interrupções, escalonador, gerenciamento de memória, drivers nem mecanismo de despertar para o hardware real. A telemetria do simulador é explicitamente simulada; qualidade de cada leitura é representada no modelo.
+A renderização usa uma área suja delimitada: alterações de dados invalidam regiões do layout; navegação, tema e viewport invalidam a tela inteira. A atualização redesenha apenas as regiões invalidadas, e não ocorre sem eventos ou dados alterados. A interface entre renderização e framebuffer permite substituir a memória da janela por um buffer físico futuro. A troca de tema é visual; controle de retroiluminação é responsabilidade de um driver futuro.
+
+A fonte proporcional IBM Plex Sans é incorporada sob a licença SIL Open Font License. Seus glifos são rasterizados durante a compilação pelo fontdue e armazenados em tabelas estáticas com cobertura de borda; o núcleo não precisa de alocação nem de rasterizador de fontes em execução. A cobertura é composta sobre os pixels existentes do framebuffer, com suporte a RGB565 e XRGB8888; as margens fora do viewport permanecem pretas. A fonte se aproxima, mas não reproduz exatamente, a tipografia dos SVGs. As coordenadas das três telas seguem as referências e cada informação é desenhada separadamente. A persistência e reinício da viagem serão definidos quando houver armazenamento e fonte de dados reais.
+
+
+
+## Próxima etapa do núcleo
+
+Uma plataforma futura precisará inicializar o processador e a memória, fornecer framebuffer, entrada e fontes de dados, apresentar alterações e acordar o núcleo quando houver trabalho. O limite atual é deliberadamente síncrono e não presume escalonador, relógio, interrupções ou endereços. O núcleo consome até 32 comandos por iteração e repete apresentações que falhem. A decisão de dormir exige uma implementação futura que arme o despertar e verifique eventos sem condições de corrida; o resultado de uma iteração não oferece essa garantia sozinho. A bancada QEMU MPS2 está documentada em `axia-boot/README.md` e é independente do hardware final; a integração com o GP-430 depende de identificação e documentação verificadas.
+
+
+
+
+
+
+
+## Validade da telemetria
+
+As leituras iniciam indisponíveis. Cada amostra completa mantém o instante de aquisição de cada leitura no relógio monotônico da plataforma. O núcleo expira cada leitura separadamente e marca o estado operacional como indisponível quando seu próprio dado expira. Horários ausentes, futuros, fora de ordem ou um relógio que retrocede são tratados de forma conservadora; horários antigos ou repetidos não revalidam uma leitura já desatualizada. A interface oculta valores que não estejam válidos. O limite padrão de cinco segundos é provisório e pode ser configurado por leitura; não foi validado para sensores reais. Uma plataforma que entre em espera deve garantir que o núcleo rode no prazo indicado em `Iteration::next_telemetry_deadline_ms`. A plataforma deve preservar o horário original de cada campo ao agregar fontes e deve despertar no menor prazo informado.

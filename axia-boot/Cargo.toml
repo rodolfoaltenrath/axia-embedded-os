@@ -1,0 +1,25 @@
+﻿[package]
+name = "axia-boot"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+qemu-mps2 = []
+smoke = ["qemu-mps2"]
+
+[[bin]]
+name = "axia-qemu-mps2"
+path = "src/main.rs"
+test = false
+bench = false
+required-features = ["qemu-mps2"]
+
+[target.'cfg(target_arch = "arm")'.dependencies]
+axia-kernel = { path = "../axia-kernel" }
+axia-render = { path = "../axia-render" }
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+cortex-m-semihosting = "0.5"
+axia-hal = { path = "../axia-hal" }
+axia-telemetry = { path = "../axia-telemetry" }
+axia-ui = { path = "../axia-ui" }

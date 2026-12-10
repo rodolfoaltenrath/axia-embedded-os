@@ -1,0 +1,131 @@
+mod platform;
+
+use axia_hal::Input;
+use axia_kernel::Kernel;
+use axia_render::Rect;
+use axia_telemetry::{Quality, Reading, Status, Telemetry, TelemetrySource};
+use axia_ui::Swipe;
+use chrono::{Datelike, Local, Timelike};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
+use platform::{gesture_input, DesktopPlatform};
+use std::time::{Duration, Instant};
+
+struct Simulation {
+    start: Instant,
+}
+impl TelemetrySource for Simulation {
+    fn sample(&mut self) -> Telemetry {
+        let seconds = self.start.elapsed().as_secs() as u32;
+        let wave = seconds % 80;
+        let speed = 60 + if wave < 40 { wave } else { 80 - wave };
+        let now = Local::now();
+        Telemetry {
+            speed: Reading::valid(speed as u16),
+            rpm: Reading::valid((1600 + speed * 12) as u16),
+            engine_temp: Reading::valid((85 + seconds % 8) as i16),
+            voltage_tenths: Reading::valid((139 + seconds % 5) as u16),
+            outside_temp: Reading::valid(24),
+            distance_tenths: Reading::valid(428 + seconds / 45),
+            elapsed_seconds: Reading::valid(38 * 60 + seconds),
+            average_tenths: Reading::valid(676),
+            day: now.day() as u8,
+            month: now.month() as u8,
+            year: now.year() as u16,
+            hour: now.hour() as u8,
+            minute: now.minute() as u8,
+            clock_quality: Quality::Valid,
+            status: Status::Normal,
+        }
+    }
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let viewport = if args.len() == 4 {
+        Rect::new(
+            args[0].parse()?,
+            args[1].parse()?,
+            args[2].parse()?,
+            args[3].parse()?,
+        )
+    } else if args.is_empty() {
+        Rect::new(0, 0, 480, 272)
+    } else {
+        return Err("uso: axia-simulator [x y largura altura]".into());
+    };
+    if viewport.x < 0
+        || viewport.y < 0
+        || viewport.w == 0
+        || viewport.h == 0
+        || viewport.x as u64 + viewport.w as u64 > 480
+        || viewport.y as u64 + viewport.h as u64 > 272
+    {
+        return Err("viewport deve estar dentro de 480 × 272".into());
+    }
+    let mut window = Window::new(
+        "Axia — simulador de telemetria",
+        480,
+        272,
+        WindowOptions {
+            resize: false,
+            scale: Scale::X2,
+            ..WindowOptions::default()
+        },
+    )?;
+    window.set_target_fps(30);
+    let mut platform = DesktopPlatform::new(window);
+    let mut kernel = Kernel::new(viewport);
+    let mut simulation = Simulation {
+        start: Instant::now(),
+    };
+    let mut next_sample = Instant::now();
+    let mut swipe = Swipe::default();
+    let mut mouse_was_down = false;
+    while platform.presenter.is_open() && !platform.presenter.is_key_down(Key::Escape) {
+        for key in platform.presenter.get_keys_pressed(KeyRepeat::No) {
+            match key {
+                Key::Right => platform.push(Input::Next)?,
+                Key::Left => platform.push(Input::Previous)?,
+                Key::Key1 => platform.push(Input::Home)?,
+                Key::Key2 => platform.push(Input::Engine)?,
+                Key::Key3 => platform.push(Input::Trip)?,
+                Key::Home => platform.push(Input::Home)?,
+                Key::N => platform.push(Input::ToggleTheme)?,
+                _ => {}
+            }
+        }
+        let mouse_down = platform.presenter.get_mouse_down(MouseButton::Left);
+        let position = platform
+            .presenter
+            .get_mouse_pos(MouseMode::Discard)
+            .map(|(x, y)| (x as i32, y as i32));
+        if mouse_down && !mouse_was_down {
+            if let Some((x, y)) = position {
+                swipe.begin(viewport, x, y);
+            }
+        } else if !mouse_down && mouse_was_down {
+            if let Some((x, y)) = position {
+                if let Some(event) = swipe.end(viewport, x, y) {
+                    platform.push(gesture_input(event))?;
+                }
+            } else {
+                swipe.cancel();
+            }
+        }
+        mouse_was_down = mouse_down;
+        if Instant::now() >= next_sample {
+            next_sample = Instant::now() + Duration::from_secs(1);
+            platform.set_telemetry(simulation.sample());
+        }
+        loop {
+            let iteration = kernel.run_once(&mut platform)?;
+            if !iteration.presented {
+                // The host still needs its event pump even when the renderer is idle.
+                platform.presenter.update();
+            }
+            if !iteration.more_input_possible {
+                break;
+            }
+        }
+    }
+    Ok(())
+}

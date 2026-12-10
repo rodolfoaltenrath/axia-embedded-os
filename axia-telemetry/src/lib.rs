@@ -1,0 +1,524 @@
+#![no_std]
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    Valid,
+    Stale,
+    Invalid,
+    Unavailable,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reading<T: Copy> {
+    pub value: T,
+    pub quality: Quality,
+}
+impl<T: Copy> Reading<T> {
+    pub const fn unavailable(value: T) -> Self {
+        Self {
+            value,
+            quality: Quality::Unavailable,
+        }
+    }
+    pub const fn valid(value: T) -> Self {
+        Self {
+            value,
+            quality: Quality::Valid,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Normal,
+    Warning,
+    Unavailable,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Telemetry {
+    pub speed: Reading<u16>,
+    pub rpm: Reading<u16>,
+    pub engine_temp: Reading<i16>,
+    pub voltage_tenths: Reading<u16>,
+    pub outside_temp: Reading<i16>,
+    pub distance_tenths: Reading<u32>,
+    pub elapsed_seconds: Reading<u32>,
+    pub average_tenths: Reading<u16>,
+    pub day: u8,
+    pub month: u8,
+    pub year: u16,
+    pub hour: u8,
+    pub minute: u8,
+    pub clock_quality: Quality,
+    pub status: Status,
+}
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self {
+            speed: Reading::unavailable(0),
+            rpm: Reading::unavailable(0),
+            engine_temp: Reading::unavailable(0),
+            voltage_tenths: Reading::unavailable(0),
+            outside_temp: Reading::unavailable(0),
+            distance_tenths: Reading::unavailable(0),
+            elapsed_seconds: Reading::unavailable(0),
+            average_tenths: Reading::unavailable(0),
+            day: 1,
+            month: 1,
+            year: 2026,
+            hour: 0,
+            minute: 0,
+            clock_quality: Quality::Unavailable,
+            status: Status::Unavailable,
+        }
+    }
+}
+/// Capture times share the platform's monotonic clock domain. A missing time
+/// means the corresponding reading's age is unknown and cannot be trusted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureTimes {
+    pub speed: Option<u64>,
+    pub rpm: Option<u64>,
+    pub engine_temp: Option<u64>,
+    pub voltage_tenths: Option<u64>,
+    pub outside_temp: Option<u64>,
+    pub distance_tenths: Option<u64>,
+    pub elapsed_seconds: Option<u64>,
+    pub average_tenths: Option<u64>,
+    pub clock: Option<u64>,
+    pub status: Option<u64>,
+}
+impl CaptureTimes {
+    /// For snapshots whose fields were all actually captured together.
+    pub const fn uniform(time: Option<u64>) -> Self {
+        Self {
+            speed: time,
+            rpm: time,
+            engine_temp: time,
+            voltage_tenths: time,
+            outside_temp: time,
+            distance_tenths: time,
+            elapsed_seconds: time,
+            average_tenths: time,
+            clock: time,
+            status: time,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub data: Telemetry,
+    pub captured_at_ms: CaptureTimes,
+}
+impl Sample {
+    pub const fn uniform(data: Telemetry, captured_at_ms: Option<u64>) -> Self {
+        Self {
+            data,
+            captured_at_ms: CaptureTimes::uniform(captured_at_ms),
+        }
+    }
+}
+
+/// Per-field maximum ages in monotonic milliseconds; values are policy, not hardware facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeouts {
+    pub speed: u64,
+    pub rpm: u64,
+    pub engine_temp: u64,
+    pub voltage_tenths: u64,
+    pub outside_temp: u64,
+    pub distance_tenths: u64,
+    pub elapsed_seconds: u64,
+    pub average_tenths: u64,
+    pub clock: u64,
+    pub status: u64,
+}
+impl Timeouts {
+    pub const fn uniform(ms: u64) -> Self {
+        Self {
+            speed: ms,
+            rpm: ms,
+            engine_temp: ms,
+            voltage_tenths: ms,
+            outside_temp: ms,
+            distance_tenths: ms,
+            elapsed_seconds: ms,
+            average_tenths: ms,
+            clock: ms,
+            status: ms,
+        }
+    }
+}
+/// Ages each field independently using its own capture time and timeout.
+pub struct Freshness {
+    data: Telemetry,
+    captured_at_ms: CaptureTimes,
+    high_water: CaptureTimes,
+    pending: Option<Sample>,
+    last_now_ms: Option<u64>,
+    timeouts: Timeouts,
+}
+impl Freshness {
+    pub fn new(timeout_ms: u64) -> Self {
+        Self::with_timeouts(Timeouts::uniform(timeout_ms))
+    }
+    pub fn with_timeouts(timeouts: Timeouts) -> Self {
+        Self {
+            data: Telemetry::default(),
+            captured_at_ms: CaptureTimes::default(),
+            high_water: CaptureTimes::default(),
+            pending: None,
+            last_now_ms: None,
+            timeouts,
+        }
+    }
+    /// Queue the latest complete aggregate for validation on the next update.
+    pub fn observe(&mut self, sample: Sample) {
+        self.pending = Some(sample);
+    }
+    fn apply(&mut self, mut sample: Sample, now_ms: Option<u64>, regressed: bool) {
+        fn rejected(
+            previous: &mut Option<u64>,
+            incoming: Option<u64>,
+            was_unusable: bool,
+            now_ms: Option<u64>,
+            regressed: bool,
+        ) -> bool {
+            let Some(new) = incoming else { return true };
+            let Some(now) = now_ms else { return true };
+            // A bad/future timestamp must not poison the high-water mark and
+            // prevent a later correctly timestamped sample from recovering.
+            if regressed || new > now {
+                return true;
+            }
+            match *previous {
+                Some(old) if new < old || (was_unusable && new == old) => true,
+                _ => {
+                    *previous = Some(new);
+                    false
+                }
+            }
+        }
+        fn reject_quality(q: &mut Quality) {
+            if *q == Quality::Valid {
+                *q = Quality::Stale;
+            }
+        }
+        macro_rules! field {
+            ($field:ident) => {
+                if rejected(
+                    &mut self.high_water.$field,
+                    sample.captured_at_ms.$field,
+                    self.data.$field.quality != Quality::Valid,
+                    now_ms,
+                    regressed,
+                ) {
+                    reject_quality(&mut sample.data.$field.quality);
+                }
+            };
+        }
+        field!(speed);
+        field!(rpm);
+        field!(engine_temp);
+        field!(voltage_tenths);
+        field!(outside_temp);
+        field!(distance_tenths);
+        field!(elapsed_seconds);
+        field!(average_tenths);
+        if rejected(
+            &mut self.high_water.clock,
+            sample.captured_at_ms.clock,
+            self.data.clock_quality != Quality::Valid,
+            now_ms,
+            regressed,
+        ) {
+            reject_quality(&mut sample.data.clock_quality);
+        }
+        if rejected(
+            &mut self.high_water.status,
+            sample.captured_at_ms.status,
+            self.data.status == Status::Unavailable,
+            now_ms,
+            regressed,
+        ) {
+            sample.data.status = Status::Unavailable;
+        }
+        self.data = sample.data;
+        self.captured_at_ms = sample.captured_at_ms;
+    }
+    /// Expired, missing, future or regressing times fail closed independently.
+    pub fn update(&mut self, now_ms: Option<u64>) -> Telemetry {
+        let regressed = matches!((self.last_now_ms, now_ms), (Some(last), Some(now)) if now < last);
+        if let Some(sample) = self.pending.take() {
+            self.apply(sample, now_ms, regressed);
+        }
+        self.last_now_ms = now_ms;
+        let expired = |captured: Option<u64>, timeout_ms: u64| -> bool {
+            regressed
+                || match (captured, now_ms) {
+                    (Some(captured), Some(now)) => now
+                        .checked_sub(captured)
+                        .is_none_or(|age| age >= timeout_ms),
+                    _ => true,
+                }
+        };
+        fn stale(q: &mut Quality, expired: bool) {
+            if expired && *q == Quality::Valid {
+                *q = Quality::Stale;
+            }
+        }
+        macro_rules! field {
+            ($field:ident) => {
+                stale(
+                    &mut self.data.$field.quality,
+                    expired(self.captured_at_ms.$field, self.timeouts.$field),
+                );
+            };
+        }
+        field!(speed);
+        field!(rpm);
+        field!(engine_temp);
+        field!(voltage_tenths);
+        field!(outside_temp);
+        field!(distance_tenths);
+        field!(elapsed_seconds);
+        field!(average_tenths);
+        stale(
+            &mut self.data.clock_quality,
+            expired(self.captured_at_ms.clock, self.timeouts.clock),
+        );
+        if expired(self.captured_at_ms.status, self.timeouts.status) {
+            self.data.status = Status::Unavailable;
+        }
+        self.data
+    }
+    /// Earliest deadline among currently valid fields, for a platform timer.
+    pub fn deadline_ms(&self) -> Option<u64> {
+        let t = self.captured_at_ms;
+        let d = self.data;
+        let limits = self.timeouts;
+        [
+            (d.speed.quality == Quality::Valid, t.speed, limits.speed),
+            (d.rpm.quality == Quality::Valid, t.rpm, limits.rpm),
+            (
+                d.engine_temp.quality == Quality::Valid,
+                t.engine_temp,
+                limits.engine_temp,
+            ),
+            (
+                d.voltage_tenths.quality == Quality::Valid,
+                t.voltage_tenths,
+                limits.voltage_tenths,
+            ),
+            (
+                d.outside_temp.quality == Quality::Valid,
+                t.outside_temp,
+                limits.outside_temp,
+            ),
+            (
+                d.distance_tenths.quality == Quality::Valid,
+                t.distance_tenths,
+                limits.distance_tenths,
+            ),
+            (
+                d.elapsed_seconds.quality == Quality::Valid,
+                t.elapsed_seconds,
+                limits.elapsed_seconds,
+            ),
+            (
+                d.average_tenths.quality == Quality::Valid,
+                t.average_tenths,
+                limits.average_tenths,
+            ),
+            (d.clock_quality == Quality::Valid, t.clock, limits.clock),
+            (d.status != Status::Unavailable, t.status, limits.status),
+        ]
+        .into_iter()
+        .filter_map(|(valid, at, limit)| {
+            if valid {
+                at.map(|at| at.saturating_add(limit))
+            } else {
+                None
+            }
+        })
+        .min()
+    }
+}
+pub trait TelemetrySource {
+    fn sample(&mut self) -> Telemetry;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn snapshot() -> Telemetry {
+        Telemetry {
+            speed: Reading::valid(82),
+            rpm: Reading {
+                value: 12,
+                quality: Quality::Invalid,
+            },
+            status: Status::Normal,
+            clock_quality: Quality::Valid,
+            ..Telemetry::default()
+        }
+    }
+    #[test]
+    fn default_never_claims_sensor_values_are_valid() {
+        let t = Telemetry::default();
+        assert_eq!(t.speed.quality, Quality::Unavailable);
+        assert_eq!(t.rpm.quality, Quality::Unavailable);
+        assert_eq!(t.engine_temp.quality, Quality::Unavailable);
+        assert_eq!(t.voltage_tenths.quality, Quality::Unavailable);
+        assert_eq!(t.outside_temp.quality, Quality::Unavailable);
+        assert_eq!(t.distance_tenths.quality, Quality::Unavailable);
+        assert_eq!(t.elapsed_seconds.quality, Quality::Unavailable);
+        assert_eq!(t.average_tenths.quality, Quality::Unavailable);
+        assert_eq!(t.clock_quality, Quality::Unavailable);
+        assert_eq!(t.status, Status::Unavailable);
+    }
+    #[test]
+    fn expires_at_deadline_and_preserves_other_qualities_until_new_sample() {
+        let mut monitor = Freshness::new(5000);
+        monitor.observe(Sample {
+            data: snapshot(),
+            captured_at_ms: CaptureTimes::uniform(Some(100)),
+        });
+        assert_eq!(monitor.update(Some(5099)).speed.quality, Quality::Valid);
+        assert_eq!(monitor.deadline_ms(), Some(5100));
+        let stale = monitor.update(Some(5100));
+        assert_eq!(stale.speed.quality, Quality::Stale);
+        assert_eq!(stale.rpm.quality, Quality::Invalid);
+        assert_eq!(stale.engine_temp.quality, Quality::Unavailable);
+        assert_eq!(stale.clock_quality, Quality::Stale);
+        assert_eq!(stale.status, Status::Unavailable);
+        assert_eq!(monitor.deadline_ms(), None);
+        monitor.observe(Sample {
+            data: snapshot(),
+            captured_at_ms: CaptureTimes::uniform(Some(5200)),
+        });
+        assert_eq!(monitor.update(Some(5200)).speed.quality, Quality::Valid);
+    }
+    #[test]
+    fn unknown_regressing_and_future_clocks_fail_closed() {
+        let mut monitor = Freshness::new(5000);
+        monitor.observe(Sample {
+            data: snapshot(),
+            captured_at_ms: CaptureTimes::uniform(None),
+        });
+        assert_eq!(monitor.update(Some(10)).speed.quality, Quality::Stale);
+        monitor.observe(Sample {
+            data: snapshot(),
+            captured_at_ms: CaptureTimes::uniform(Some(20)),
+        });
+        assert_eq!(monitor.update(Some(19)).speed.quality, Quality::Stale);
+        assert_eq!(monitor.update(Some(20)).speed.quality, Quality::Stale);
+        monitor.observe(Sample {
+            data: snapshot(),
+            captured_at_ms: CaptureTimes::uniform(Some(25)),
+        });
+        assert_eq!(monitor.update(None).speed.quality, Quality::Stale);
+        monitor.observe(Sample {
+            data: snapshot(),
+            captured_at_ms: CaptureTimes::uniform(Some(30)),
+        });
+        assert_eq!(monitor.update(Some(30)).speed.quality, Quality::Valid);
+        assert_eq!(monitor.update(Some(29)).speed.quality, Quality::Stale);
+        assert_eq!(monitor.update(Some(31)).speed.quality, Quality::Stale);
+    }
+    #[test]
+    fn independent_sources_expire_at_earliest_deadlines_and_never_refresh_each_other() {
+        let mut monitor = Freshness::new(5000);
+        let data = Telemetry {
+            speed: Reading::valid(42),
+            rpm: Reading::valid(2400),
+            status: Status::Normal,
+            ..Telemetry::default()
+        };
+        let mut captured_at_ms = CaptureTimes {
+            speed: Some(100),
+            rpm: Some(1000),
+            status: Some(1000),
+            ..CaptureTimes::default()
+        };
+        monitor.observe(Sample {
+            data,
+            captured_at_ms,
+        });
+        let first = monitor.update(Some(1000));
+        assert_eq!(first.speed.quality, Quality::Valid);
+        assert_eq!(first.rpm.quality, Quality::Valid);
+        assert_eq!(monitor.deadline_ms(), Some(5100));
+        let partial = monitor.update(Some(5100));
+        assert_eq!(partial.speed.quality, Quality::Stale);
+        assert_eq!(partial.rpm.quality, Quality::Valid);
+        assert_eq!(partial.status, Status::Normal);
+        assert_eq!(monitor.deadline_ms(), Some(6000));
+        captured_at_ms.rpm = Some(5200);
+        captured_at_ms.status = Some(5200);
+        monitor.observe(Sample {
+            data,
+            captured_at_ms,
+        });
+        let refreshed = monitor.update(Some(5200));
+        assert_eq!(refreshed.speed.quality, Quality::Stale);
+        assert_eq!(refreshed.rpm.quality, Quality::Valid);
+        assert_eq!(monitor.deadline_ms(), Some(10200));
+        captured_at_ms.speed = Some(5300);
+        monitor.observe(Sample {
+            data,
+            captured_at_ms,
+        });
+        assert_eq!(monitor.update(Some(5300)).speed.quality, Quality::Valid);
+    }
+    #[test]
+    fn old_and_duplicate_readings_cannot_undo_staleness() {
+        let mut monitor = Freshness::new(5000);
+        let data = Telemetry {
+            speed: Reading::valid(42),
+            ..Telemetry::default()
+        };
+        monitor.observe(Sample::uniform(data, Some(1000)));
+        assert_eq!(monitor.update(Some(1000)).speed.quality, Quality::Valid);
+        monitor.observe(Sample::uniform(data, Some(900)));
+        assert_eq!(monitor.update(Some(1001)).speed.quality, Quality::Stale);
+        monitor.observe(Sample::uniform(data, Some(950)));
+        assert_eq!(monitor.update(Some(1002)).speed.quality, Quality::Stale);
+        monitor.observe(Sample::uniform(data, None));
+        assert_eq!(monitor.update(Some(1003)).speed.quality, Quality::Stale);
+        monitor.observe(Sample::uniform(data, Some(1000)));
+        assert_eq!(monitor.update(Some(1004)).speed.quality, Quality::Stale);
+        monitor.observe(Sample::uniform(data, Some(1005)));
+        assert_eq!(monitor.update(Some(1005)).speed.quality, Quality::Valid);
+    }
+    #[test]
+    fn separate_timeout_policies_apply_to_each_reading() {
+        let mut limits = Timeouts::uniform(5000);
+        limits.speed = 1000;
+        let mut monitor = Freshness::with_timeouts(limits);
+        let data = Telemetry {
+            speed: Reading::valid(50),
+            rpm: Reading::valid(2000),
+            ..Telemetry::default()
+        };
+        monitor.observe(Sample::uniform(data, Some(100)));
+        assert_eq!(monitor.update(Some(100)).speed.quality, Quality::Valid);
+        assert_eq!(monitor.deadline_ms(), Some(1100));
+        let partial = monitor.update(Some(1100));
+        assert_eq!(partial.speed.quality, Quality::Stale);
+        assert_eq!(partial.rpm.quality, Quality::Valid);
+        assert_eq!(monitor.deadline_ms(), Some(5100));
+    }
+    #[test]
+    fn future_timestamp_cannot_poison_new_valid_sample() {
+        let mut monitor = Freshness::new(5000);
+        let data = Telemetry {
+            speed: Reading::valid(42),
+            ..Telemetry::default()
+        };
+        monitor.observe(Sample::uniform(data, Some(1000)));
+        assert_eq!(monitor.update(Some(1000)).speed.quality, Quality::Valid);
+        monitor.observe(Sample::uniform(data, Some(u64::MAX)));
+        assert_eq!(monitor.update(Some(1001)).speed.quality, Quality::Stale);
+        monitor.observe(Sample::uniform(data, Some(1002)));
+        assert_eq!(monitor.update(Some(1002)).speed.quality, Quality::Valid);
+    }
+}

@@ -1,0 +1,13 @@
+# Axia Embedded OS
+
+Base experimental em Rust para um futuro sistema operacional embarcado bare metal. Esta fase executa apenas no simulador desktop; não inicializa hardware nem acessa o veículo. As especificações do Lenoxx GP-430 são provisórias e não se presume compatibilidade OBD-II.
+
+## Executar
+
+Instale Rust e Cargo e execute `cargo run -p axia-simulator`. O simulador abre uma janela 480 × 272 com viewport de 480 × 272 ocupando toda a tela. Para configurar a região visível, passe `cargo run -p axia-simulator -- X Y LARGURA ALTURA`; ela deve caber no display. O layout mantém proporção e é centralizado na região.
+
+Controles: arraste com o botão esquerdo do mouse dentro da área da interface e solte para trocar de tela (para a esquerda avança; para a direita volta). As setas esquerda/direita também navegam; 1, 2 e 3 selecionam telas; Home retorna à tela principal; N alterna dia/noite; Esc fecha. Os números apresentados são simulados e não representam sensores reais. O relógio vem do computador hospedeiro.
+
+Para verificar: `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` e `cargo test --workspace`.
+
+A arquitetura e limitações estão em [docs/architecture.md](docs/architecture.md); as referências originais estão em `assets/references`. As bibliotecas `axia-render`, `axia-telemetry`, `axia-ui` e `axia-kernel` são `no_std`; a janela é somente uma ferramenta de desenvolvimento. O núcleo atual também inicializa em uma [bancada ARM no QEMU](axia-boot/README.md), com renderização em memória. Ele ainda não inicializa no hardware real; gerenciamento de memória, interrupções e drivers permanecem para etapas futuras.

@@ -1,0 +1,644 @@
+#![no_std]
+
+use axia_render::{Color, Framebuffer, Rect};
+use axia_telemetry::{Quality, Reading, Status, Telemetry};
+use core::fmt::{self, Write};
+
+const BACKGROUND: Color = Color(24, 26, 28);
+
+struct Glyph {
+    size: u32,
+    code: u32,
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+    advance: i32,
+    offset: usize,
+}
+include!(concat!(env!("OUT_DIR"), "/glyphs.rs"));
+static GLYPH_PIXELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyphs.bin"));
+fn glyph(ch: char, size: u32) -> Option<&'static Glyph> {
+    GLYPHS
+        .iter()
+        .find(|g| g.size == size && g.code == ch as u32)
+        .or_else(|| {
+            GLYPHS
+                .iter()
+                .find(|g| g.size == size && g.code == '?' as u32)
+        })
+}
+fn text_width(text: &str, size: u32) -> i32 {
+    text.chars()
+        .filter_map(|ch| glyph(ch, size))
+        .map(|g| g.advance)
+        .sum::<i32>()
+        / 64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Home,
+    Engine,
+    Trip,
+}
+#[derive(Clone, Copy)]
+pub enum Event {
+    Next,
+    Previous,
+    Select(Screen),
+    Home,
+    ToggleTheme,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Day,
+    Night,
+}
+/// Recognizes a horizontal swipe in framebuffer coordinates, independent of input hardware.
+#[derive(Default)]
+pub struct Swipe {
+    start: Option<(i32, i32)>,
+}
+impl Swipe {
+    fn contains(viewport: Rect, x: i32, y: i32) -> bool {
+        i64::from(x) >= i64::from(viewport.x)
+            && i64::from(y) >= i64::from(viewport.y)
+            && i64::from(x) < i64::from(viewport.x) + i64::from(viewport.w)
+            && i64::from(y) < i64::from(viewport.y) + i64::from(viewport.h)
+    }
+    pub fn begin(&mut self, viewport: Rect, x: i32, y: i32) {
+        self.start = Self::contains(viewport, x, y).then_some((x, y));
+    }
+    pub fn cancel(&mut self) {
+        self.start = None;
+    }
+    pub fn end(&mut self, viewport: Rect, x: i32, y: i32) -> Option<Event> {
+        let (start_x, start_y) = self.start.take()?;
+        if !Self::contains(viewport, x, y) {
+            return None;
+        }
+        let dx = i64::from(x) - i64::from(start_x);
+        let dy = i64::from(y) - i64::from(start_y);
+        let threshold = (viewport.w / 10).max(12);
+        if dx.unsigned_abs() < u64::from(threshold) || dx.unsigned_abs() <= dy.unsigned_abs() {
+            return None;
+        }
+        Some(if dx < 0 { Event::Next } else { Event::Previous })
+    }
+}
+pub struct Dashboard {
+    screen: Screen,
+    theme: Theme,
+    viewport: Rect,
+    data: Telemetry,
+    dirty: Option<Rect>,
+    initialized: bool,
+}
+impl Dashboard {
+    pub fn new(viewport: Rect) -> Self {
+        Self {
+            screen: Screen::Home,
+            theme: Theme::Day,
+            viewport,
+            data: Telemetry::default(),
+            dirty: Some(viewport),
+            initialized: false,
+        }
+    }
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+    pub fn set_viewport(&mut self, viewport: Rect) {
+        self.dirty = Some(
+            self.dirty
+                .unwrap_or(Rect::new(0, 0, 0, 0))
+                .union(self.viewport)
+                .union(viewport),
+        );
+        self.viewport = viewport;
+    }
+    pub fn event(&mut self, event: Event) {
+        let old = self.screen;
+        match event {
+            Event::Next => {
+                self.screen = match self.screen {
+                    Screen::Home => Screen::Engine,
+                    Screen::Engine => Screen::Trip,
+                    Screen::Trip => Screen::Home,
+                }
+            }
+            Event::Previous => {
+                self.screen = match self.screen {
+                    Screen::Home => Screen::Trip,
+                    Screen::Engine => Screen::Home,
+                    Screen::Trip => Screen::Engine,
+                }
+            }
+            Event::Select(s) => self.screen = s,
+            Event::Home => self.screen = Screen::Home,
+            Event::ToggleTheme => {
+                self.theme = if self.theme == Theme::Day {
+                    Theme::Night
+                } else {
+                    Theme::Day
+                };
+                self.dirty = Some(
+                    self.dirty
+                        .unwrap_or(Rect::new(0, 0, 0, 0))
+                        .union(self.viewport),
+                );
+            }
+        }
+        if old != self.screen {
+            self.dirty = Some(
+                self.dirty
+                    .unwrap_or(Rect::new(0, 0, 0, 0))
+                    .union(self.viewport),
+            )
+        }
+    }
+    fn invalidate_logical(&mut self, rect: Rect) {
+        let scale =
+            (u64::from(self.viewport.w) * 1024 / 480).min(u64::from(self.viewport.h) * 1024 / 190);
+        let ox = i64::from(self.viewport.x)
+            + (i64::from(self.viewport.w) - (480 * scale / 1024) as i64) / 2;
+        let oy = i64::from(self.viewport.y)
+            + (i64::from(self.viewport.h) - (190 * scale / 1024) as i64) / 2;
+        let x = ox + i64::from(rect.x) * scale as i64 / 1024;
+        let y = oy + i64::from(rect.y) * scale as i64 / 1024;
+        let right = ox + (i64::from(rect.x) + i64::from(rect.w)) * scale as i64 / 1024;
+        let bottom = oy + (i64::from(rect.y) + i64::from(rect.h)) * scale as i64 / 1024;
+        let physical = Rect::new(x as i32, y as i32, (right - x) as u32, (bottom - y) as u32);
+        self.dirty = Some(self.dirty.unwrap_or(Rect::new(0, 0, 0, 0)).union(physical));
+    }
+    pub fn update(&mut self, data: Telemetry) {
+        let old = self.data;
+        if (
+            old.day,
+            old.month,
+            old.year,
+            old.hour,
+            old.minute,
+            old.clock_quality,
+        ) != (
+            data.day,
+            data.month,
+            data.year,
+            data.hour,
+            data.minute,
+            data.clock_quality,
+        ) {
+            self.invalidate_logical(Rect::new(190, 0, 280, 30));
+        }
+        if old.status != data.status {
+            self.invalidate_logical(Rect::new(14, 163, 250, 24));
+        }
+        match self.screen {
+            Screen::Home => {
+                if old.speed != data.speed {
+                    self.invalidate_logical(Rect::new(14, 58, 178, 85));
+                }
+                if old.engine_temp != data.engine_temp || old.outside_temp != data.outside_temp {
+                    self.invalidate_logical(Rect::new(210, 58, 120, 85));
+                }
+                if old.voltage_tenths != data.voltage_tenths
+                    || old.distance_tenths != data.distance_tenths
+                {
+                    self.invalidate_logical(Rect::new(345, 58, 120, 85));
+                }
+            }
+            Screen::Engine => {
+                if old.rpm != data.rpm {
+                    self.invalidate_logical(Rect::new(18, 70, 125, 76));
+                }
+                if old.engine_temp != data.engine_temp {
+                    self.invalidate_logical(Rect::new(178, 70, 125, 76));
+                }
+                if old.voltage_tenths != data.voltage_tenths {
+                    self.invalidate_logical(Rect::new(338, 70, 125, 76));
+                }
+            }
+            Screen::Trip => {
+                if old.distance_tenths != data.distance_tenths {
+                    self.invalidate_logical(Rect::new(18, 70, 125, 65));
+                }
+                if old.elapsed_seconds != data.elapsed_seconds {
+                    self.invalidate_logical(Rect::new(178, 70, 125, 65));
+                }
+                if old.average_tenths != data.average_tenths {
+                    self.invalidate_logical(Rect::new(338, 70, 125, 65));
+                }
+            }
+        }
+        self.data = data;
+    }
+    pub fn render(&mut self, fb: &mut Framebuffer<'_>) -> bool {
+        let Some(dirty) = self.dirty.take() else {
+            return false;
+        };
+        if !self.initialized {
+            fb.set_clip(fb.bounds());
+            fb.fill(fb.bounds(), Color(0, 0, 0));
+            self.initialized = true;
+        }
+        fb.set_clip(dirty);
+        fb.fill(dirty, Color(0, 0, 0));
+        fb.fill(self.viewport, BACKGROUND);
+        let mut p = Painter::new(fb, self.viewport, self.theme);
+        p.draw(self.screen, &self.data);
+        true
+    }
+}
+struct Buf {
+    bytes: [u8; 64],
+    len: usize,
+}
+impl Buf {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+impl Write for Buf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.len + s.len() > self.bytes.len() {
+            return Err(fmt::Error);
+        }
+        self.bytes[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+        self.len += s.len();
+        Ok(())
+    }
+}
+struct Painter<'a, 'b> {
+    fb: &'a mut Framebuffer<'b>,
+    viewport: Rect,
+    ox: i32,
+    oy: i32,
+    scale: u32,
+    white: Color,
+    gray: Color,
+    red: Color,
+    green: Color,
+    dim: Color,
+}
+impl<'a, 'b> Painter<'a, 'b> {
+    fn new(fb: &'a mut Framebuffer<'b>, v: Rect, theme: Theme) -> Self {
+        let scale = ((u64::from(v.w) * 1024 / 480).min(u64::from(v.h) * 1024 / 190))
+            .min(u64::from(u32::MAX)) as u32;
+        let w = (480 * u64::from(scale) / 1024) as i32;
+        let h = (190 * u64::from(scale) / 1024) as i32;
+        let (white, gray, red, green, dim) = if theme == Theme::Day {
+            (
+                Color(238, 238, 238),
+                Color(153, 153, 153),
+                Color(220, 48, 56),
+                Color(103, 189, 146),
+                Color(57, 59, 61),
+            )
+        } else {
+            (
+                Color(150, 150, 150),
+                Color(90, 90, 90),
+                Color(130, 25, 30),
+                Color(60, 110, 80),
+                Color(46, 48, 50),
+            )
+        };
+        Self {
+            fb,
+            viewport: v,
+            ox: v.x + (v.w as i32 - w) / 2,
+            oy: v.y + (v.h as i32 - h) / 2,
+            scale,
+            white,
+            gray,
+            red,
+            green,
+            dim,
+        }
+    }
+    fn mapped_rect(&self, x: i32, y: i32, w: u32, h: u32) -> Rect {
+        let s = i64::from(self.scale);
+        let left = self.ox as i64 + i64::from(x) * s / 1024;
+        let top = self.oy as i64 + i64::from(y) * s / 1024;
+        let right = self.ox as i64 + (i64::from(x) + i64::from(w)) * s / 1024;
+        let bottom = self.oy as i64 + (i64::from(y) + i64::from(h)) * s / 1024;
+        Rect::new(
+            left as i32,
+            top as i32,
+            (right - left).max(0) as u32,
+            (bottom - top).max(0) as u32,
+        )
+        .intersect(self.viewport)
+    }
+    fn rect(&mut self, x: i32, y: i32, w: u32, h: u32, c: Color) {
+        self.fb.fill(self.mapped_rect(x, y, w, h), c);
+    }
+    fn text(&mut self, x: i32, y: i32, text: &str, size: u32, c: Color) {
+        let mut pen = x * 64;
+        let baseline = y + (size as i32 * 85 / 100);
+        for ch in text.chars() {
+            if let Some(g) = glyph(ch, size) {
+                let left = pen / 64 + g.x;
+                let top = baseline - g.height as i32 - g.y;
+                for row in 0..g.height {
+                    for col in 0..g.width {
+                        let alpha = GLYPH_PIXELS[g.offset + row * g.width + col];
+                        if alpha != 0 {
+                            let rect = self.mapped_rect(left + col as i32, top + row as i32, 1, 1);
+                            self.fb.blend_fill(rect, c, alpha);
+                        }
+                    }
+                }
+                pen += g.advance;
+            }
+        }
+    }
+    fn right(&mut self, x: i32, y: i32, text: &str, size: u32, c: Color) {
+        self.text(x - text_width(text, size), y, text, size, c)
+    }
+    fn value<T: Copy + fmt::Display>(&mut self, x: i32, y: i32, r: Reading<T>, size: u32) {
+        let mut b = Buf::new();
+        if r.quality == Quality::Valid {
+            let _ = write!(b, "{}", r.value);
+        } else {
+            let _ = write!(b, "--");
+        }
+        self.text(x, y, b.as_str(), size, self.white);
+    }
+    fn decimal<T: Copy + Into<u32>>(&mut self, x: i32, y: i32, r: Reading<T>, size: u32) {
+        let mut b = Buf::new();
+        if r.quality == Quality::Valid {
+            let n = r.value.into();
+            let _ = write!(b, "{}.{}", n / 10, n % 10);
+        } else {
+            let _ = write!(b, "--");
+        }
+        self.text(x, y, b.as_str(), size, self.white);
+    }
+    fn bar(&mut self, x: i32, y: i32, w: u32, n: u32, max: u32, valid: bool) {
+        self.rect(x, y, w, 4, self.dim);
+        if valid {
+            self.rect(x, y, w.saturating_mul(n.min(max)) / max, 4, self.red)
+        }
+    }
+    fn draw(&mut self, s: Screen, d: &Telemetry) {
+        self.text(14, 10, "QUIKSILVER", 10, self.gray);
+        let months = [
+            "JAN", "FEV", "MAR", "ABR", "MAI", "JUN", "JUL", "AGO", "SET", "OUT", "NOV", "DEZ",
+        ];
+        let mut b = Buf::new();
+        if d.clock_quality == Quality::Valid && (1..=12).contains(&d.month) {
+            let _ = write!(
+                b,
+                "{:02} {} {}",
+                d.day,
+                months[(d.month - 1) as usize],
+                d.year
+            );
+        } else {
+            let _ = write!(b, "-- --- ----");
+        }
+        self.text(
+            240 - text_width(b.as_str(), 10) / 2,
+            10,
+            b.as_str(),
+            10,
+            self.gray,
+        );
+        let mut t = Buf::new();
+        if d.clock_quality == Quality::Valid {
+            let _ = write!(t, "{:02}:{:02}", d.hour, d.minute);
+        } else {
+            let _ = write!(t, "--:--");
+        }
+        self.right(466, 7, t.as_str(), 14, self.white);
+        self.rect(14, 30, 452, 2, self.red);
+        match s {
+            Screen::Home => {
+                self.text(18, 46, "VELOCIDADE", 10, self.gray);
+                self.value(14, 61, d.speed, 72);
+                self.text(130, 115, "km/h", 12, self.gray);
+                self.rect(195, 45, 1, 100, self.dim);
+                self.text(213, 46, "MOTOR", 10, self.gray);
+                self.value(213, 61, d.engine_temp, 32);
+                self.text(255, 61, "°", 20, self.white);
+                self.bar(
+                    213,
+                    104,
+                    104,
+                    d.engine_temp.value.max(0) as u32,
+                    140,
+                    d.engine_temp.quality == Quality::Valid,
+                );
+                self.text(348, 46, "BATERIA", 10, self.gray);
+                self.decimal(348, 61, d.voltage_tenths, 30);
+                self.text(446, 79, "V", 12, self.gray);
+                self.text(213, 128, "EXTERNA", 10, self.gray);
+                self.value(268, 128, d.outside_temp, 10);
+                self.text(290, 128, "°C", 10, self.gray);
+                self.text(348, 128, "TRIP", 10, self.gray);
+                self.decimal(380, 128, d.distance_tenths, 10);
+                self.text(430, 128, "KM", 10, self.gray);
+            }
+            Screen::Engine => {
+                self.text(18, 52, "ROTAÇÃO", 10, self.gray);
+                self.value(18, 75, d.rpm, 32);
+                self.text(18, 119, "rpm", 10, self.gray);
+                self.bar(
+                    18,
+                    140,
+                    120,
+                    d.rpm.value as u32,
+                    7000,
+                    d.rpm.quality == Quality::Valid,
+                );
+                self.text(178, 52, "TEMPERATURA", 10, self.gray);
+                self.value(178, 75, d.engine_temp, 32);
+                self.text(178, 119, "°C", 10, self.gray);
+                self.bar(
+                    178,
+                    140,
+                    120,
+                    d.engine_temp.value.max(0) as u32,
+                    140,
+                    d.engine_temp.quality == Quality::Valid,
+                );
+                self.text(338, 52, "TENSÃO", 10, self.gray);
+                self.decimal(338, 75, d.voltage_tenths, 32);
+                self.text(338, 119, "V", 10, self.gray);
+                self.bar(
+                    338,
+                    140,
+                    120,
+                    d.voltage_tenths.value as u32,
+                    160,
+                    d.voltage_tenths.quality == Quality::Valid,
+                );
+            }
+            Screen::Trip => {
+                self.text(18, 52, "DISTÂNCIA", 10, self.gray);
+                self.decimal(18, 77, d.distance_tenths, 32);
+                self.text(18, 123, "km", 10, self.gray);
+                self.text(178, 52, "TEMPO", 10, self.gray);
+                let mut v = Buf::new();
+                if d.elapsed_seconds.quality == Quality::Valid {
+                    let _ = write!(
+                        v,
+                        "{:02}:{:02}",
+                        d.elapsed_seconds.value / 3600,
+                        d.elapsed_seconds.value / 60 % 60
+                    );
+                } else {
+                    let _ = write!(v, "--:--");
+                }
+                self.text(178, 77, v.as_str(), 32, self.white);
+                self.text(178, 123, "h", 10, self.gray);
+                self.text(338, 52, "MÉDIA", 10, self.gray);
+                self.decimal(338, 77, d.average_tenths, 32);
+                self.text(338, 123, "km/h", 10, self.gray);
+            }
+        }
+        self.rect(14, 158, 452, 1, self.dim);
+        self.rect(
+            16,
+            171,
+            6,
+            6,
+            if d.status == Status::Normal {
+                self.green
+            } else {
+                self.red
+            },
+        );
+        self.text(
+            30,
+            170,
+            match d.status {
+                Status::Normal => "SISTEMA NORMAL",
+                Status::Warning => "SISTEMA EM ALERTA",
+                Status::Unavailable => "SISTEMA INDISPONÍVEL",
+            },
+            10,
+            self.gray,
+        );
+        self.right(466, 170, "PEUGEOT 206", 10, self.gray);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axia_render::PixelFormat;
+    #[test]
+    fn navigation_and_idle() {
+        let mut d = Dashboard::new(Rect::new(0, 0, 480, 190));
+        assert_eq!(d.screen(), Screen::Home);
+        d.event(Event::Previous);
+        assert_eq!(d.screen(), Screen::Trip);
+        d.event(Event::Home);
+        let mut b = [0; 480 * 190 * 2];
+        let mut f = Framebuffer::new(&mut b, 480, 190, 960, PixelFormat::Rgb565).unwrap();
+        assert!(d.render(&mut f));
+        assert!(!d.render(&mut f));
+    }
+    #[test]
+    fn viewport_keeps_margins_black() {
+        let mut d = Dashboard::new(Rect::new(0, 41, 480, 190));
+        let mut b = [0; 480 * 272 * 4];
+        let mut f = Framebuffer::new(&mut b, 480, 272, 1920, PixelFormat::Xrgb8888).unwrap();
+        d.render(&mut f);
+        assert!(b[..480 * 41 * 4].iter().all(|v| *v == 0));
+        assert!(b[480 * 231 * 4..].iter().all(|v| *v == 0));
+        assert_eq!(&b[(41 * 480) * 4..(41 * 480) * 4 + 4], &[28, 26, 24, 0]);
+    }
+    #[test]
+    fn partial_update_matches_full_redraw() {
+        let viewport = Rect::new(0, 41, 480, 190);
+        let mut a = [0u8; 480 * 272 * 4];
+        let mut b = [0u8; 480 * 272 * 4];
+        let mut partial = Dashboard::new(viewport);
+        let mut full = Dashboard::new(viewport);
+        let mut data = Telemetry::default();
+        for screen in [Screen::Home, Screen::Engine, Screen::Trip] {
+            partial.event(Event::Select(screen));
+            full.event(Event::Select(screen));
+            partial.update(data);
+            full.update(data);
+            partial.render(
+                &mut Framebuffer::new(&mut a, 480, 272, 1920, PixelFormat::Xrgb8888).unwrap(),
+            );
+            full.render(
+                &mut Framebuffer::new(&mut b, 480, 272, 1920, PixelFormat::Xrgb8888).unwrap(),
+            );
+            data.speed = Reading::valid(82);
+            data.rpm = Reading::valid(2450);
+            data.engine_temp = Reading::valid(89);
+            data.voltage_tenths = Reading::valid(142);
+            data.distance_tenths = Reading::valid(428);
+            data.elapsed_seconds = Reading::valid(2280);
+            partial.update(data);
+            full.update(data);
+            full.event(Event::ToggleTheme);
+            full.event(Event::ToggleTheme);
+            partial.render(
+                &mut Framebuffer::new(&mut a, 480, 272, 1920, PixelFormat::Xrgb8888).unwrap(),
+            );
+            full.render(
+                &mut Framebuffer::new(&mut b, 480, 272, 1920, PixelFormat::Xrgb8888).unwrap(),
+            );
+            assert_eq!(a, b);
+            data = Telemetry::default();
+        }
+    }
+    #[test]
+    fn swipe_navigates_only_for_horizontal_gestures_in_viewport() {
+        let viewport = Rect::new(0, 41, 480, 190);
+        let mut swipe = Swipe::default();
+        let mut dashboard = Dashboard::new(viewport);
+        swipe.begin(viewport, 300, 100);
+        dashboard.event(swipe.end(viewport, 200, 100).unwrap());
+        assert_eq!(dashboard.screen(), Screen::Engine);
+        swipe.begin(viewport, 100, 100);
+        dashboard.event(swipe.end(viewport, 200, 100).unwrap());
+        assert_eq!(dashboard.screen(), Screen::Home);
+        swipe.begin(viewport, 100, 20);
+        assert!(swipe.end(viewport, 200, 100).is_none());
+        swipe.begin(viewport, 100, 100);
+        assert!(swipe.end(viewport, 200, 240).is_none());
+        swipe.begin(viewport, 100, 100);
+        assert!(swipe.end(viewport, 120, 100).is_none());
+        swipe.begin(viewport, 100, 100);
+        assert!(swipe.end(viewport, 155, 180).is_none());
+        swipe.begin(viewport, 100, 100);
+        swipe.cancel();
+        assert!(swipe.end(viewport, 200, 100).is_none());
+    }
+    #[test]
+    fn multiple_viewport_changes_and_theme_preserve_pending_dirty_area() {
+        let initial = Rect::new(0, 0, 100, 100);
+        let final_view = Rect::new(300, 100, 180, 100);
+        let mut a = [0u8; 480 * 272 * 4];
+        let mut b = [0u8; 480 * 272 * 4];
+        let mut changed = Dashboard::new(initial);
+        changed
+            .render(&mut Framebuffer::new(&mut a, 480, 272, 1920, PixelFormat::Xrgb8888).unwrap());
+        changed.set_viewport(Rect::new(140, 0, 100, 100));
+        changed.set_viewport(final_view);
+        changed.event(Event::ToggleTheme);
+        changed.event(Event::Select(Screen::Trip));
+        changed
+            .render(&mut Framebuffer::new(&mut a, 480, 272, 1920, PixelFormat::Xrgb8888).unwrap());
+        let mut expected = Dashboard::new(final_view);
+        expected.event(Event::ToggleTheme);
+        expected.event(Event::Select(Screen::Trip));
+        expected
+            .render(&mut Framebuffer::new(&mut b, 480, 272, 1920, PixelFormat::Xrgb8888).unwrap());
+        assert_eq!(a, b);
+    }
+}

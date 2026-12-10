@@ -1,0 +1,10 @@
+﻿[package]
+name = "axia-kernel"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axia-render = { path = "../axia-render" }
+axia-ui = { path = "../axia-ui" }
+axia-telemetry = { path = "../axia-telemetry" }
+axia-hal = { path = "../axia-hal" }

@@ -1,0 +1,285 @@
+#![no_std]
+#![no_main]
+
+// This executable is exclusively for QEMU's mps2-an385 Cortex-M3 board.
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
+compile_error!("axia-qemu-mps2 requires --target thumbv7m-none-eabi");
+
+#[cfg(feature = "smoke")]
+use axia_hal::Queue;
+use axia_hal::{Input, Platform};
+use axia_kernel::Kernel;
+use axia_render::{Framebuffer, PixelFormat, Rect};
+use axia_telemetry::Sample;
+#[cfg(feature = "smoke")]
+use core::{
+    cell::RefCell,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use core::{convert::Infallible, panic::PanicInfo};
+use cortex_m_rt::entry;
+#[cfg(feature = "smoke")]
+use cortex_m_rt::exception;
+use cortex_m_semihosting::hprintln;
+
+const WIDTH: usize = 480;
+const HEIGHT: usize = 272;
+
+// QEMU-only synthetic input queue; IRQ and main both use a Cortex-M critical section.
+#[cfg(feature = "smoke")]
+static TEST_INPUTS: cortex_m::interrupt::Mutex<RefCell<Queue<Input, 8>>> =
+    cortex_m::interrupt::Mutex::new(RefCell::new(Queue::new()));
+#[cfg(feature = "smoke")]
+static TEST_INPUT_OVERFLOW: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "smoke")]
+static TEST_TIMER_MODE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "smoke")]
+static TEST_TIMER_FIRED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "smoke")]
+#[exception]
+fn SysTick() {
+    if TEST_TIMER_MODE.load(Ordering::Acquire) {
+        TEST_TIMER_FIRED.store(true, Ordering::Release);
+    } else {
+        cortex_m::interrupt::free(|cs| {
+            if TEST_INPUTS
+                .borrow(cs)
+                .borrow_mut()
+                .push(Input::Next)
+                .is_err()
+            {
+                TEST_INPUT_OVERFLOW.store(true, Ordering::Release);
+            }
+        });
+    }
+}
+
+// Cortex-M3 WFI wakes on an interrupt pending while PRIMASK masks its handler.
+// Keeping interrupts masked between the queue check and WFI closes the lost-wakeup
+// window. This applies only to this test platform and its one interrupt source.
+#[cfg(feature = "smoke")]
+fn wait_for_test_input() -> bool {
+    cortex_m::interrupt::free(|cs| {
+        if !TEST_INPUTS.borrow(cs).borrow().is_empty() {
+            false
+        } else {
+            cortex_m::asm::dsb();
+            cortex_m::asm::wfi();
+            true
+        }
+    })
+}
+// QEMU-only memory-backed test adapter; it has no display or input drivers.
+struct MemoryPlatform<'a> {
+    pixels: &'a mut [u8],
+    sample: Option<Sample>,
+    now_ms: Option<u64>,
+}
+impl Platform for MemoryPlatform<'_> {
+    type PresentError = Infallible;
+    fn poll_input(&mut self) -> Option<Input> {
+        #[cfg(feature = "smoke")]
+        {
+            cortex_m::interrupt::free(|cs| TEST_INPUTS.borrow(cs).borrow_mut().pop())
+        }
+        #[cfg(not(feature = "smoke"))]
+        {
+            None
+        }
+    }
+    fn take_telemetry(&mut self) -> Option<Sample> {
+        self.sample.take()
+    }
+    fn monotonic_ms(&mut self) -> Option<u64> {
+        self.now_ms
+    }
+    fn framebuffer(&mut self) -> Framebuffer<'_> {
+        Framebuffer::new(
+            self.pixels,
+            WIDTH as u32,
+            HEIGHT as u32,
+            WIDTH * 2,
+            PixelFormat::Rgb565,
+        )
+        .expect("valid framebuffer")
+    }
+    fn present(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+}
+#[entry]
+fn main() -> ! {
+    // cortex-m-rt gives this entry function exclusive access to the static buffer.
+    static mut PIXELS: [u8; WIDTH * HEIGHT * 2] = [0; WIDTH * HEIGHT * 2];
+    let mut platform = MemoryPlatform {
+        pixels: &mut *PIXELS,
+        sample: None,
+        now_ms: None,
+    };
+    let mut kernel = Kernel::with_telemetry_timeout(
+        Rect::new(0, 0, WIDTH as u32, HEIGHT as u32),
+        if cfg!(feature = "smoke") { 100 } else { 5_000 },
+    );
+    let first = kernel.run_once(&mut platform).unwrap();
+    let idle = kernel.run_once(&mut platform).unwrap();
+    if !first.rendered || !first.presented || idle.rendered || idle.presented {
+        panic!("kernel initial render or idle failed");
+    }
+    let background = [platform.pixels[0], platform.pixels[1]];
+    if background == [0, 0]
+        || !platform
+            .pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pixel| *pixel != background)
+    {
+        panic!("framebuffer has no visible content");
+    }
+    hprintln!("AXIA: QEMU ARM boot OK; initial render OK; idle OK");
+    #[cfg(feature = "smoke")]
+    {
+        // A pre-existing event must prevent sleep; do not navigate on this probe.
+        cortex_m::interrupt::free(|cs| {
+            if TEST_INPUTS
+                .borrow(cs)
+                .borrow_mut()
+                .push(Input::Next)
+                .is_err()
+            {
+                TEST_INPUT_OVERFLOW.store(true, Ordering::Release);
+            }
+        });
+        if wait_for_test_input() || platform.poll_input() != Some(Input::Next) {
+            panic!("pending event was not observed before sleep");
+        }
+
+        // Force the critical race: the interrupt becomes pending after the
+        // queue check but before WFI, while its handler is masked by PRIMASK.
+        cortex_m::interrupt::free(|cs| {
+            assert!(TEST_INPUTS.borrow(cs).borrow().is_empty());
+            cortex_m::peripheral::SCB::set_pendst();
+            cortex_m::asm::dsb();
+            cortex_m::asm::wfi();
+            assert!(TEST_INPUTS.borrow(cs).borrow().is_empty());
+        });
+        if platform.poll_input() != Some(Input::Next) {
+            panic!("interrupt pending before WFI was lost");
+        }
+        // QEMU mps2-an385 has a 25 MHz system clock; 0.25 s fits SysTick's 24 bits.
+        let mut peripherals = cortex_m::Peripherals::take().expect("Cortex-M peripherals");
+        peripherals
+            .SYST
+            .set_clock_source(cortex_m::peripheral::syst::SystClkSource::Core);
+        peripherals.SYST.set_reload(6_250_000 - 1);
+        peripherals.SYST.clear_current();
+        peripherals.SYST.enable_interrupt();
+        peripherals.SYST.enable_counter();
+        if !wait_for_test_input() {
+            panic!("SysTick did not wake the idle core");
+        }
+        peripherals.SYST.disable_counter();
+        peripherals.SYST.disable_interrupt();
+        cortex_m::interrupt::free(|cs| {
+            let mut queue = TEST_INPUTS.borrow(cs).borrow_mut();
+            queue.push(Input::Trip).unwrap();
+            queue.push(Input::Home).unwrap();
+            queue.push(Input::Next).unwrap();
+        });
+        let input = kernel.run_once(&mut platform).unwrap();
+        if input.inputs != 4
+            || !input.rendered
+            || !input.presented
+            || kernel.screen() != axia_ui::Screen::Engine
+        {
+            panic!("wakeup input was not processed");
+        }
+        let idle = kernel.run_once(&mut platform).unwrap();
+        if idle.inputs != 0 || idle.rendered || idle.presented {
+            panic!("kernel did not return to idle");
+        }
+        hprintln!("AXIA: pending input OK; WFI race OK; SysTick wakeup OK; navigation OK");
+        // Exercise expiry without new input using one SysTick interval. The
+        // logical test clock advances to the programmed deadline on wakeup;
+        // it is not a general-purpose monotonic timer for a real platform.
+        let sample = axia_telemetry::Telemetry {
+            rpm: axia_telemetry::Reading::valid(2450),
+            status: axia_telemetry::Status::Normal,
+            ..axia_telemetry::Telemetry::default()
+        };
+        platform.now_ms = Some(0);
+        platform.sample = Some(Sample::uniform(sample, Some(0)));
+        let fresh = kernel.run_once(&mut platform).unwrap();
+        if !fresh.rendered || !fresh.presented || fresh.next_telemetry_deadline_ms != Some(100) {
+            panic!("fresh telemetry or deadline failed");
+        }
+        let fresh_checksum = platform.pixels.iter().fold(0u32, |acc, &p| {
+            acc.wrapping_mul(31).wrapping_add(u32::from(p))
+        });
+        TEST_TIMER_FIRED.store(false, Ordering::Release);
+        TEST_TIMER_MODE.store(true, Ordering::Release);
+        let deadline_ms = fresh.next_telemetry_deadline_ms.expect("deadline");
+        let delay_ms = deadline_ms
+            .checked_sub(platform.now_ms.expect("test clock"))
+            .expect("future deadline");
+        // The one-shot 24-bit SysTick can cover at most 671 ms at 25 MHz.
+        assert!((1..=671).contains(&delay_ms));
+        peripherals.SYST.clear_current();
+        peripherals.SYST.set_reload((delay_ms as u32) * 25_000 - 1);
+        cortex_m::interrupt::free(|cs| {
+            peripherals.SYST.enable_interrupt();
+            peripherals.SYST.enable_counter();
+            if !TEST_TIMER_FIRED.load(Ordering::Acquire)
+                && TEST_INPUTS.borrow(cs).borrow().is_empty()
+            {
+                cortex_m::asm::dsb();
+                cortex_m::asm::wfi();
+            }
+        });
+        peripherals.SYST.disable_counter();
+        peripherals.SYST.disable_interrupt();
+        if !TEST_TIMER_FIRED.swap(false, Ordering::AcqRel) {
+            panic!("deadline timer did not fire");
+        }
+        platform.now_ms = Some(deadline_ms);
+        let expired = kernel.run_once(&mut platform).unwrap();
+        if expired.inputs != 0
+            || expired.received_telemetry
+            || !expired.rendered
+            || !expired.presented
+            || expired.next_telemetry_deadline_ms.is_some()
+        {
+            panic!("deadline wake did not expire telemetry");
+        }
+        let expired_checksum = platform.pixels.iter().fold(0u32, |acc, &p| {
+            acc.wrapping_mul(31).wrapping_add(u32::from(p))
+        });
+        if fresh_checksum == expired_checksum {
+            panic!("expired telemetry did not change the framebuffer");
+        }
+        let idle = kernel.run_once(&mut platform).unwrap();
+        if idle.rendered || idle.presented {
+            panic!("kernel did not return to idle after expiry");
+        }
+        if TEST_INPUT_OVERFLOW.load(Ordering::Acquire) {
+            panic!("test input queue overflow");
+        }
+        hprintln!("AXIA: timer deadline OK; telemetry expired OK; idle OK");
+        cortex_m_semihosting::debug::exit(cortex_m_semihosting::debug::EXIT_SUCCESS);
+    }
+    loop {
+        // No interrupts are configured yet. A future platform must supply a wakeup source.
+        cortex_m::asm::wfi();
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    hprintln!("AXIA: panic: {}", info);
+    #[cfg(feature = "smoke")]
+    cortex_m_semihosting::debug::exit(cortex_m_semihosting::debug::EXIT_FAILURE);
+    loop {
+        cortex_m::asm::bkpt();
+    }
+}

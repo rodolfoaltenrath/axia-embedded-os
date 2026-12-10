@@ -1,0 +1,23 @@
+use std::{env, fmt::Write, fs, path::PathBuf};
+
+fn main() {
+    let path = "../assets/fonts/IBMPlexSans.ttf";
+    println!("cargo:rerun-if-changed={path}");
+    let font = fontdue::Font::from_bytes(fs::read(path).unwrap(), fontdue::FontSettings::default())
+        .unwrap();
+    let mut bitmaps = Vec::new();
+    let mut code = String::from("static GLYPHS: &[Glyph] = &[\n");
+    let chars = (32u32..=126).chain([0x00b0, 0x00c2, 0x00c3, 0x00c7, 0x00c9, 0x00cd, 0x00d3]);
+    for size in [10, 12, 14, 20, 30, 32, 72] {
+        for cp in chars.clone() {
+            let (m, pixels) = font.rasterize(char::from_u32(cp).unwrap(), size as f32);
+            let offset = bitmaps.len();
+            bitmaps.extend(pixels);
+            writeln!(code, "Glyph {{ size: {size}, code: {cp}, x: {}, y: {}, width: {}, height: {}, advance: {}, offset: {offset} }},", m.xmin, m.ymin, m.width, m.height, (m.advance_width * 64.0).round() as i32).unwrap();
+        }
+    }
+    code.push_str("];\n");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("glyphs.rs"), code).unwrap();
+    fs::write(out.join("glyphs.bin"), bitmaps).unwrap();
+}

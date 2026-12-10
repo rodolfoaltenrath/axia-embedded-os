@@ -1,0 +1,297 @@
+//! Hardware-independent execution coordinator for Axia.
+//!
+//! This library is not a bootable kernel: a future platform must initialize hardware,
+//! supply input and telemetry, present the framebuffer and arrange idle/wakeup.
+#![no_std]
+
+use axia_hal::{Input, Platform};
+use axia_render::{Framebuffer, Rect};
+use axia_telemetry::{Freshness, Telemetry, Timeouts};
+use axia_ui::{Dashboard, Event, Screen};
+
+/// Outcome of an iteration; this alone does not guarantee sleep is race-free.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Iteration {
+    pub inputs: usize,
+    pub received_telemetry: bool,
+    pub rendered: bool,
+    pub presented: bool,
+    pub more_input_possible: bool,
+    pub next_telemetry_deadline_ms: Option<u64>,
+}
+/// Coordinates one bounded iteration without owning hardware or allocating memory.
+pub struct Kernel {
+    dashboard: Dashboard,
+    present_pending: bool,
+    freshness: Freshness,
+}
+
+impl Kernel {
+    /// Starts on Home with every telemetry reading unavailable until a source provides data.
+    pub fn new(viewport: Rect) -> Self {
+        Self::with_telemetry_timeout(viewport, 5_000)
+    }
+
+    /// Expiry is provisional and must be configured for each eventual source.
+    pub fn with_telemetry_timeout(viewport: Rect, timeout_ms: u64) -> Self {
+        Self::with_telemetry_timeouts(viewport, Timeouts::uniform(timeout_ms))
+    }
+
+    pub fn with_telemetry_timeouts(viewport: Rect, timeouts: Timeouts) -> Self {
+        Self {
+            dashboard: Dashboard::new(viewport),
+            present_pending: false,
+            freshness: Freshness::with_timeouts(timeouts),
+        }
+    }
+    /// Poll at most 32 commands, render once, and present any pending changes.
+    /// `more_input_possible` is conservative: run again before considering sleep.
+    /// A failed presentation is retried on the next call, even without new input.
+    pub fn run_once<P: Platform>(
+        &mut self,
+        platform: &mut P,
+    ) -> Result<Iteration, P::PresentError> {
+        const LIMIT: usize = 32;
+        let mut events = [None; LIMIT];
+        let mut count = 0;
+        for slot in &mut events {
+            let Some(input) = platform.poll_input() else {
+                break;
+            };
+            *slot = Some(match input {
+                Input::Next => Event::Next,
+                Input::Previous => Event::Previous,
+                Input::Home => Event::Home,
+                Input::Engine => Event::Select(Screen::Engine),
+                Input::Trip => Event::Select(Screen::Trip),
+                Input::ToggleTheme => Event::ToggleTheme,
+            });
+            count += 1;
+        }
+        let telemetry = platform.take_telemetry();
+        let received_telemetry = telemetry.is_some();
+        if let Some(sample) = telemetry {
+            self.freshness.observe(sample);
+        }
+        let snapshot = self.freshness.update(platform.monotonic_ms());
+        let rendered = self.step(
+            &mut platform.framebuffer(),
+            events.into_iter().flatten(),
+            Some(snapshot),
+        );
+        self.present_pending |= rendered;
+        let presented = self.present_pending;
+        if self.present_pending {
+            platform.present()?;
+            self.present_pending = false;
+        }
+        Ok(Iteration {
+            inputs: count,
+            received_telemetry,
+            rendered,
+            presented,
+            more_input_possible: count == LIMIT,
+            next_telemetry_deadline_ms: self.freshness.deadline_ms(),
+        })
+    }
+    pub fn screen(&self) -> Screen {
+        self.dashboard.screen()
+    }
+
+    // Internal rendering path; callers go through run_once so age is always checked.
+    fn step(
+        &mut self,
+        framebuffer: &mut Framebuffer<'_>,
+        events: impl IntoIterator<Item = Event>,
+        telemetry: Option<Telemetry>,
+    ) -> bool {
+        for event in events {
+            self.dashboard.event(event);
+        }
+        if let Some(snapshot) = telemetry {
+            self.dashboard.update(snapshot);
+        }
+        self.dashboard.render(framebuffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axia_render::PixelFormat;
+    use axia_telemetry::Reading;
+
+    #[test]
+    fn steps_process_input_and_remain_idle_until_something_changes() {
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut bytes = [0; 480 * 272 * 2];
+        let mut fb = Framebuffer::new(&mut bytes, 480, 272, 960, PixelFormat::Rgb565).unwrap();
+        assert_eq!(kernel.screen(), Screen::Home);
+        assert!(kernel.step(&mut fb, [], None));
+        assert!(!kernel.step(&mut fb, [], None));
+        assert!(kernel.step(&mut fb, [Event::Next], None));
+        assert_eq!(kernel.screen(), Screen::Engine);
+        let data = Telemetry {
+            rpm: Reading::valid(2450),
+            ..Telemetry::default()
+        };
+        assert!(kernel.step(&mut fb, [], Some(data)));
+        assert!(!kernel.step(&mut fb, [], Some(data)));
+        assert!(kernel.step(&mut fb, [Event::Home], None));
+        assert_eq!(kernel.screen(), Screen::Home);
+    }
+    struct TestPlatform {
+        pixels: [u8; 480 * 272 * 2],
+        remaining: usize,
+        presentations: usize,
+        fail: bool,
+        sample: Option<axia_telemetry::Sample>,
+        now: Option<u64>,
+    }
+    impl Platform for TestPlatform {
+        type PresentError = ();
+        fn poll_input(&mut self) -> Option<Input> {
+            if self.remaining == 0 {
+                None
+            } else {
+                self.remaining -= 1;
+                Some(Input::Next)
+            }
+        }
+        fn take_telemetry(&mut self) -> Option<axia_telemetry::Sample> {
+            self.sample.take()
+        }
+        fn monotonic_ms(&mut self) -> Option<u64> {
+            self.now
+        }
+        fn framebuffer(&mut self) -> Framebuffer<'_> {
+            Framebuffer::new(&mut self.pixels, 480, 272, 960, PixelFormat::Rgb565).unwrap()
+        }
+        fn present(&mut self) -> Result<(), ()> {
+            self.presentations += 1;
+            if self.fail {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    #[test]
+    fn platform_iteration_bounds_input_and_retries_failed_presentation() {
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 33,
+            presentations: 0,
+            fail: true,
+            sample: None,
+            now: Some(0),
+        };
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        assert_eq!(kernel.run_once(&mut platform), Err(()));
+        assert_eq!(platform.remaining, 1);
+        assert_eq!(kernel.screen(), Screen::Trip);
+        platform.fail = false;
+        let result = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(result.inputs, 1);
+        assert!(result.presented);
+        assert!(!result.more_input_possible);
+        assert_eq!(kernel.screen(), Screen::Home);
+        assert_eq!(platform.presentations, 2);
+        let idle = kernel.run_once(&mut platform).unwrap();
+        assert!(!idle.rendered && !idle.presented);
+        assert_eq!(platform.presentations, 2);
+        platform.fail = true;
+        platform.remaining = 1;
+        assert_eq!(kernel.run_once(&mut platform), Err(()));
+        platform.fail = false;
+        let retry = kernel.run_once(&mut platform).unwrap();
+        assert!(!retry.rendered && retry.presented);
+    }
+    #[test]
+    fn expired_telemetry_redraws_once_and_exposes_wakeup_deadline() {
+        use axia_telemetry::{Quality, Sample, Status};
+        let sample = Telemetry {
+            speed: Reading::valid(82),
+            status: Status::Normal,
+            clock_quality: Quality::Valid,
+            ..Telemetry::default()
+        };
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: Some(Sample {
+                data: sample,
+                captured_at_ms: axia_telemetry::CaptureTimes::uniform(Some(100)),
+            }),
+            now: Some(100),
+        };
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 5000);
+        let first = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(first.next_telemetry_deadline_ms, Some(5100));
+        assert!(first.rendered);
+        let fresh_checksum = platform.pixels.iter().fold(0u64, |acc, &p| {
+            acc.wrapping_mul(31).wrapping_add(u64::from(p))
+        });
+        platform.now = Some(5099);
+        assert!(!kernel.run_once(&mut platform).unwrap().rendered);
+        platform.now = Some(5100);
+        let expired = kernel.run_once(&mut platform).unwrap();
+        assert!(expired.rendered && expired.presented);
+        assert_eq!(expired.next_telemetry_deadline_ms, None);
+        let stale_checksum = platform.pixels.iter().fold(0u64, |acc, &p| {
+            acc.wrapping_mul(31).wrapping_add(u64::from(p))
+        });
+        assert_ne!(fresh_checksum, stale_checksum);
+        assert!(!kernel.run_once(&mut platform).unwrap().rendered);
+        platform.now = Some(5200);
+        platform.sample = Some(Sample {
+            data: sample,
+            captured_at_ms: axia_telemetry::CaptureTimes::uniform(Some(5200)),
+        });
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        let restored = platform.pixels.iter().fold(0u64, |acc, &p| {
+            acc.wrapping_mul(31).wrapping_add(u64::from(p))
+        });
+        assert_eq!(fresh_checksum, restored);
+    }
+    #[test]
+    fn platform_delivers_independent_sensor_deadlines() {
+        use axia_telemetry::{CaptureTimes, Sample, Status};
+        let data = Telemetry {
+            speed: Reading::valid(42),
+            engine_temp: Reading::valid(90),
+            status: Status::Normal,
+            ..Telemetry::default()
+        };
+        let captured_at_ms = CaptureTimes {
+            speed: Some(100),
+            engine_temp: Some(1000),
+            status: Some(1000),
+            ..CaptureTimes::default()
+        };
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: Some(Sample {
+                data,
+                captured_at_ms,
+            }),
+            now: Some(1000),
+        };
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 5000);
+        let first = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(first.next_telemetry_deadline_ms, Some(5100));
+        platform.now = Some(5100);
+        let partial = kernel.run_once(&mut platform).unwrap();
+        assert!(partial.rendered && partial.presented);
+        assert_eq!(partial.next_telemetry_deadline_ms, Some(6000));
+        platform.now = Some(6000);
+        let final_expiry = kernel.run_once(&mut platform).unwrap();
+        assert!(final_expiry.rendered && final_expiry.presented);
+        assert_eq!(final_expiry.next_telemetry_deadline_ms, None);
+    }
+}
