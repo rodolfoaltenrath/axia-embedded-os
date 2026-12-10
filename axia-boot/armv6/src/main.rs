@@ -45,6 +45,10 @@ const HEIGHT: usize = 272;
 static mut PIXELS: [u8; WIDTH * HEIGHT * 2] = [0; WIDTH * HEIGHT * 2];
 #[no_mangle]
 static mut BSS_PROBE: u32 = 0;
+extern "C" {
+    static __stack_bottom: u8;
+    static __stack_top: u8;
+}
 
 fn write0(message: &'static [u8]) {
     // SAFETY: QEMU semihosting accepts SYS_WRITE0 and a static NUL-terminated string.
@@ -141,6 +145,16 @@ extern "C" fn rust_main() -> ! {
         || diagnostics.presentation_errors != 0
     {
         panic!("diagnostics");
+    }
+    let sp: usize;
+    // SAFETY: reading SP and the linker-defined bounds has no side effects.
+    unsafe {
+        asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+    let low = core::ptr::addr_of!(__stack_bottom) as usize;
+    let high = core::ptr::addr_of!(__stack_top) as usize;
+    if sp < low || sp > high {
+        panic!("stack pointer");
     }
     let mut trip = axia_telemetry::trip::Trip::new(60_000);
     trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();

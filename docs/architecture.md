@@ -37,6 +37,8 @@ O contrato `WaitPlatform` recebe o próximo prazo de telemetria e exige que a pl
 
 O núcleo mantém contadores `no_std` em memória para iterações, entradas consumidas, limite de lote atingido, amostras, renderizações, apresentações e esperas, incluindo erros de apresentação e espera. Cada contador satura em `u32::MAX`; a consulta ou reinício explícito não altera o estado operacional. O simulador imprime esses dados no terminal com D. Uma chamada de espera não prova que a CPU dormiu; os contadores não são persistentes nem medem duração, energia ou perda de eventos antes da fila.
 
+As imagens ARMv6 e ARMv7-A reservam pilha de teste e verificam alinhamento e limites do mapa de RAM no link; a bancada também confere o ponteiro de pilha em um ponto da execução. O relatório `scripts/memory-report.ps1` mostra o tamanho das seções ELF das três bancadas. `.stack` é reserva, não medição de uso máximo, e o total do ELF inclui seções que não necessariamente ocupam memória em execução. A bancada Cortex-M3 usa o mapa e a inicialização do `cortex-m-rt`; seu relatório não informa a reserva ou o pico da pilha. Nenhum desses números estabelece os limites do GP-430.
+
 
 
 

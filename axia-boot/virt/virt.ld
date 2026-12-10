@@ -18,3 +18,6 @@ SECTIONS {
     } > RAM
     /DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) }
 }
+ASSERT((__bss_start & 3) == 0 && (__bss_end & 3) == 0, "BSS must be word aligned")
+ASSERT((__stack_top & 15) == 0, "stack must be 16-byte aligned")
+ASSERT(__stack_top <= ORIGIN(RAM) + LENGTH(RAM), "test image exceeds QEMU RAM")
