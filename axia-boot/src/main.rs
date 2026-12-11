@@ -44,9 +44,8 @@ static TEST_CLOCK_TICKS: AtomicU32 = AtomicU32::new(0);
 #[exception]
 fn SysTick() {
     if TEST_CLOCK_MODE.load(Ordering::Acquire) {
-        // Saturate instead of wrapping and falsely moving the clock backwards.
-        let _ = TEST_CLOCK_TICKS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+        // A logical test counter only; missed interrupts can still coalesce.
+        TEST_CLOCK_TICKS.fetch_add(1, Ordering::AcqRel);
     } else if TEST_TIMER_MODE.load(Ordering::Acquire) {
         TEST_TIMER_FIRED.store(true, Ordering::Release);
     } else {
@@ -83,6 +82,8 @@ struct MemoryPlatform<'a> {
     pixels: &'a mut [u8],
     sample: Option<Sample>,
     now_ms: Option<u64>,
+    #[cfg(feature = "smoke")]
+    test_clock: Option<axia_hal::clock::CounterClock>,
 }
 impl Platform for MemoryPlatform<'_> {
     type PresentError = Infallible;
@@ -103,7 +104,13 @@ impl Platform for MemoryPlatform<'_> {
         #[cfg(feature = "smoke")]
         if TEST_CLOCK_MODE.load(Ordering::Acquire) {
             let ticks = TEST_CLOCK_TICKS.load(Ordering::Acquire);
-            return (ticks != u32::MAX).then_some(u64::from(ticks));
+            // The test uses an offset to continue the earlier logical epoch.
+            return self
+                .test_clock
+                .as_mut()?
+                .sample(ticks)
+                .ok()?
+                .checked_add(200);
         }
         self.now_ms
     }
@@ -130,12 +137,9 @@ impl axia_hal::WaitPlatform for MemoryPlatform<'_> {
         }
         if TEST_CLOCK_MODE.load(Ordering::Acquire) {
             return cortex_m::interrupt::free(|cs| {
-                let ticks = TEST_CLOCK_TICKS.load(Ordering::Acquire);
-                if ticks == u32::MAX {
-                    return Err("test clock exhausted");
-                }
+                let now = self.monotonic_ms().ok_or("test clock unavailable")?;
                 if !TEST_INPUTS.borrow(cs).borrow().is_empty()
-                    || deadline_ms.is_some_and(|deadline| u64::from(ticks) >= deadline)
+                    || deadline_ms.is_some_and(|deadline| now >= deadline)
                 {
                     return Ok(());
                 }
@@ -162,6 +166,8 @@ fn main() -> ! {
         pixels: &mut *PIXELS,
         sample: None,
         now_ms: None,
+        #[cfg(feature = "smoke")]
+        test_clock: None,
     };
     let mut kernel = Kernel::with_telemetry_timeout(
         Rect::new(0, 0, WIDTH as u32, HEIGHT as u32),
@@ -315,7 +321,11 @@ fn main() -> ! {
         // Exercise the actual drive/wait/deadline path with a periodic
         // interrupt-count clock. It is a QEMU test clock, not a production
         // elapsed-time source: masked interrupts can coalesce.
-        TEST_CLOCK_TICKS.store(200, Ordering::Release);
+        let start_ticks = u32::MAX - 50;
+        TEST_CLOCK_TICKS.store(start_ticks, Ordering::Release);
+        let mut test_clock = axia_hal::clock::CounterClock::new(32, 1000, 5000).unwrap();
+        test_clock.sample(start_ticks).unwrap();
+        platform.test_clock = Some(test_clock);
         TEST_CLOCK_MODE.store(true, Ordering::Release);
         peripherals.SYST.set_reload(25_000 - 1);
         peripherals.SYST.clear_current();
@@ -346,16 +356,20 @@ fn main() -> ! {
         if !expired {
             panic!("periodic deadline never expired");
         }
+        if TEST_CLOCK_TICKS.load(Ordering::Acquire) > 1000 {
+            panic!("periodic counter did not wrap");
+        }
         TEST_CLOCK_MODE.store(true, Ordering::Release);
         let now = platform.monotonic_ms().expect("periodic clock");
         if axia_hal::WaitPlatform::wait_for_work(&mut platform, Some(now)).is_err() {
             panic!("elapsed deadline should not wait");
         }
-        TEST_CLOCK_TICKS.store(u32::MAX, Ordering::Release);
+        let ticks = TEST_CLOCK_TICKS.load(Ordering::Acquire);
+        TEST_CLOCK_TICKS.store(ticks.wrapping_add(5001), Ordering::Release);
         if platform.monotonic_ms().is_some()
             || axia_hal::WaitPlatform::wait_for_work(&mut platform, None).is_ok()
         {
-            panic!("exhausted clock must fail closed");
+            panic!("invalid clock step must fail closed");
         }
         TEST_CLOCK_MODE.store(false, Ordering::Release);
         hprintln!("AXIA: periodic clock and kernel deadline wake OK");
