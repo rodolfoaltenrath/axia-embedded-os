@@ -5,7 +5,7 @@
 compile_error!("axia-qemu-raspi-display requires --target armv6-none-eabi");
 
 use axia_hal::{Input, Platform, Queue, WaitPlatform};
-use axia_kernel::{timers::Timers, Kernel};
+use axia_kernel::{timers::Timers, watchdog::Supervisor, Kernel};
 use axia_render::{Framebuffer, PixelFormat, Rect};
 use axia_telemetry::{
     aggregate::{Clock, Timed, Update},
@@ -443,6 +443,8 @@ struct DisplayPlatform<'a> {
     force_pending: bool,
     #[cfg(feature = "qemu-display-probe")]
     force_timer_pending: bool,
+    #[cfg(feature = "qemu-display-probe")]
+    suppress_supervision_timer: bool,
 }
 impl Platform for DisplayPlatform<'_> {
     type PresentError = Infallible;
@@ -482,6 +484,11 @@ impl Platform for DisplayPlatform<'_> {
                     self.backup_speed = !self.backup_speed;
                     self.source_change = true;
                     self.control_pending = true;
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'h' => {
+                    self.suppress_supervision_timer = true;
+                    write0(b"AXIA: QEMU supervision timer reports suppressed\n\0");
                 }
                 #[cfg(feature = "qemu-display-probe")]
                 b'e' => {
@@ -913,7 +920,7 @@ extern "C" fn rust_main() -> ! {
     if initial.clock_error {
         panic!("source clock");
     }
-    let mut timers = Timers::<2>::new();
+    let mut timers = Timers::<3>::new();
     timers
         .arm(0, now.checked_add(1_000).expect("deadline"), Some(1_000))
         .unwrap();
@@ -935,6 +942,8 @@ extern "C" fn rust_main() -> ! {
         force_pending: false,
         #[cfg(feature = "qemu-display-probe")]
         force_timer_pending: false,
+        #[cfg(feature = "qemu-display-probe")]
+        suppress_supervision_timer: false,
     };
     let mut kernel =
         Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 5_000);
@@ -944,6 +953,18 @@ extern "C" fn rust_main() -> ! {
     if !result.rendered || !result.presented {
         panic!("render");
     }
+    // QEMU-only liveness experiment: successful kernel iterations and
+    // dispatches of a separate periodic timer are the two participants.
+    // This does not configure or emulate an independent hardware watchdog.
+    let supervision_start = platform.clock.sample().expect("QEMU clock").1;
+    let mut supervision = Some(Supervisor::new(supervision_start, [8_000, 4_500]).unwrap());
+    timers
+        .arm(
+            2,
+            supervision_start.checked_add(1_000).expect("deadline"),
+            Some(1_000),
+        )
+        .unwrap();
     write0(b"AXIA: QEMU raspi0 display ready\n\0");
     let mut sampling = true;
     let mut reported_drops = 0;
@@ -1007,6 +1028,16 @@ extern "C" fn rust_main() -> ! {
         if let Some(expiration) = timers.poll(now).expect("timer clock") {
             if !expiration.rescheduled {
                 panic!("timer overflow");
+            }
+            if expiration.slot == 2 {
+                #[cfg(feature = "qemu-display-probe")]
+                let report = !platform.suppress_supervision_timer;
+                #[cfg(not(feature = "qemu-display-probe"))]
+                let report = true;
+                if report {
+                    let now = platform.clock.sample().map(|(_, ms)| ms);
+                    report_supervision(&mut supervision, 1, now);
+                }
             }
             #[cfg(feature = "qemu-display-storage")]
             if expiration.slot == 1
@@ -1219,9 +1250,13 @@ extern "C" fn rust_main() -> ! {
                 }
             }
         }
-        let selected = sources.evaluate(Some(now));
+        let mut selected = sources.evaluate(Some(now));
         if selected.clock_error {
             panic!("source clock");
+        }
+        if supervision.is_none() {
+            selected.sample.data.status = Status::Warning;
+            selected.sample.captured_at_ms.status = Some(now);
         }
         #[cfg(feature = "qemu-display-probe")]
         if selected.sources.speed != previous_speed_source {
@@ -1236,6 +1271,10 @@ extern "C" fn rust_main() -> ! {
         let deadline = match (timers.next_deadline(), selected.next_deadline_ms) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        };
+        let deadline = match supervision.as_ref().and_then(Supervisor::next_deadline) {
+            Some(next) => Some(deadline.map_or(next, |old| old.min(next))),
+            None => deadline,
         };
         #[cfg(feature = "qemu-display-storage")]
         let deadline = if persistence_enabled {
@@ -1258,6 +1297,22 @@ extern "C" fn rust_main() -> ! {
             deadline
         };
         let result = kernel.drive_once_until(&mut platform, deadline).unwrap();
+        let now = platform.clock.sample().map(|(_, ms)| ms);
+        report_supervision(&mut supervision, 0, now);
+        if let Some(supervisor) = supervision.as_mut() {
+            match supervisor.take_permit(now) {
+                Ok(true) => {
+                    // Simulated permission only. There is no hardware feed.
+                    #[cfg(feature = "qemu-display-probe")]
+                    write0(b"AXIA: QEMU supervision permit\n\0");
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    write0(b"AXIA: QEMU supervision fault\n\0");
+                    supervision = None;
+                }
+            }
+        }
         if result.iteration.presented && result.iteration.inputs > 0 {
             match kernel.screen() {
                 axia_ui::Screen::Home => write0(b"AXIA: QEMU screen home\n\0"),
@@ -1265,6 +1320,20 @@ extern "C" fn rust_main() -> ! {
                 axia_ui::Screen::Trip => write0(b"AXIA: QEMU screen trip\n\0"),
             }
         }
+    }
+}
+
+fn report_supervision(
+    supervision: &mut Option<Supervisor<2>>,
+    participant: usize,
+    now: Option<u64>,
+) {
+    if supervision
+        .as_mut()
+        .is_some_and(|s| s.report(participant, now).is_err())
+    {
+        write0(b"AXIA: QEMU supervision fault\n\0");
+        *supervision = None;
     }
 }
 

@@ -20,6 +20,11 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not $linuxFaultScript) { throw "Falha ao converter o caminho do teste de exceções." }
     & wsl.exe @wslArgs -e python3 $linuxFaultScript $linuxImage
     if ($LASTEXITCODE -ne 0) { throw "O teste de exceções no QEMU falhou (código $LASTEXITCODE)." }
+    $supervisorScript = Join-Path $root "scripts/qemu-raspi-supervisor-smoke.py"
+    $linuxSupervisorScript = & wsl.exe @wslArgs -e wslpath -a $supervisorScript
+    if ($LASTEXITCODE -ne 0 -or -not $linuxSupervisorScript) { throw "Falha ao converter o caminho do teste de supervisão." }
+    & wsl.exe @wslArgs -e python3 $linuxSupervisorScript $linuxImage
+    if ($LASTEXITCODE -ne 0) { throw "O teste de supervisão no QEMU falhou (código $LASTEXITCODE)." }
 } finally {
     Pop-Location
 }
