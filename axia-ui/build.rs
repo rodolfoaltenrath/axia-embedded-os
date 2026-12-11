@@ -22,6 +22,7 @@ fn main() {
             }
             if size == 20 {
                 chars.push(u32::from('°'));
+                chars.extend("MODE RUPCA".chars().map(u32::from));
             }
             chars
         };

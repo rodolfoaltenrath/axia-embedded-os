@@ -113,6 +113,34 @@ pub enum Theme {
     Day,
     Night,
 }
+
+/// Render a minimal recovery view using the same viewport and palette as the
+/// dashboard. Input and the conditions for retry belong to the platform.
+pub fn render_recovery(fb: &mut Framebuffer<'_>, viewport: Rect, retry_available: bool) {
+    let previous = fb.clip();
+    fb.set_clip(previous.intersect(viewport));
+    fb.fill(viewport, BACKGROUND);
+    let mut p = Painter::new(fb, viewport, Theme::Day);
+    p.text(14, 10, "QUIKSILVER", 10, p.gray);
+    p.rect(14, 36, 452, 2, p.red);
+    p.text(18, 54, "MODO RECUPERACAO", 20, p.white);
+    p.text(18, 91, "INICIALIZACAO INTERROMPIDA", 10, p.gray);
+    p.text(
+        18,
+        111,
+        if retry_available {
+            "AGUARDANDO NOVA TENTATIVA"
+        } else {
+            "HISTORICO INDISPONIVEL"
+        },
+        10,
+        p.gray,
+    );
+    p.rect(14, 158, 452, 1, p.dim);
+    p.rect(16, 171, 6, 6, p.red);
+    p.text(30, 170, "SISTEMA EM ALERTA", 10, p.gray);
+    fb.set_clip(previous);
+}
 /// Recognizes a horizontal swipe in framebuffer coordinates, independent of input hardware.
 #[derive(Default)]
 pub struct Swipe {
@@ -592,6 +620,28 @@ impl<'a, 'b> Painter<'a, 'b> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_view_distinguishes_retry_and_invalid_history_and_clips() {
+        let mut retry = [0x55u8; 480 * 272 * 2];
+        let mut invalid = retry;
+        let viewport = Rect::new(20, 20, 440, 232);
+        let mut retry_fb =
+            Framebuffer::new(&mut retry, 480, 272, 960, axia_render::PixelFormat::Rgb565).unwrap();
+        render_recovery(&mut retry_fb, viewport, true);
+        let mut invalid_fb = Framebuffer::new(
+            &mut invalid,
+            480,
+            272,
+            960,
+            axia_render::PixelFormat::Rgb565,
+        )
+        .unwrap();
+        render_recovery(&mut invalid_fb, viewport, false);
+        assert_ne!(retry, invalid);
+        assert_eq!(&retry[..40], &[0x55; 40]);
+        assert!(retry.iter().any(|&byte| byte != 0x55));
+    }
     use axia_render::PixelFormat;
     #[test]
     fn representative_screens_match_raster_baselines() {

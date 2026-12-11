@@ -5,7 +5,12 @@
 compile_error!("axia-qemu-raspi-display requires --target armv6-none-eabi");
 
 use axia_hal::{Input, Platform, Queue, WaitPlatform};
-use axia_kernel::{timers::Timers, watchdog::Supervisor, Kernel};
+use axia_kernel::{
+    boot_history::{BootMode, History},
+    timers::Timers,
+    watchdog::Supervisor,
+    Kernel,
+};
 use axia_render::{Framebuffer, PixelFormat, Rect};
 use axia_telemetry::{
     aggregate::{Clock, Timed, Update},
@@ -193,6 +198,9 @@ const IRQ_PENDING_1: usize = 0x2000_b204;
 const IRQ_PENDING_2: usize = 0x2000_b208;
 const UART_RX_EMPTY: u32 = 1 << 4;
 const UART_RX_ERROR: u32 = 0x0f00;
+// QEMU-only RAM reservation, outside the linked ELF and stack. QEMU preserves
+// it over system reset; initial zeroes are an emulator-specific assumption.
+const RETAINED_HISTORY: usize = 0x01ff_f000;
 
 // QEMU's legacy framebuffer mailbox consumes this 16-byte-aligned buffer.
 #[repr(C, align(16))]
@@ -204,6 +212,100 @@ static mut UART_DROPPED: u32 = 0;
 static mut UART_IRQS: u32 = 0;
 static mut TIMER_IRQS: u32 = 0;
 static mut TIMER_FIRED: bool = false;
+
+fn write_boot_history(history: History) {
+    let bytes = history.encode().expect("boot history encoding");
+    for (index, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        // SAFETY: the linker reserves this aligned QEMU RAM from all images;
+        // this single CPU exclusively owns the record.
+        unsafe {
+            core::ptr::write_volatile(
+                (RETAINED_HISTORY as *mut u32).add(index),
+                u32::from_le_bytes(*word),
+            )
+        };
+    }
+    // SAFETY: ARM1176 drains the write buffer before a possible reset.
+    unsafe { asm!("mcr p15, 0, {zero}, c7, c10, 4", zero = in(reg) 0u32, options(nostack)) };
+}
+
+fn begin_boot() -> Result<(History, BootMode), ()> {
+    let mut bytes = [0u8; 16];
+    for (index, target) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        // SAFETY: reserved QEMU RAM is aligned and exclusively owned here.
+        let word = unsafe { core::ptr::read_volatile((RETAINED_HISTORY as *const u32).add(index)) };
+        *target = word.to_le_bytes();
+    }
+    let previous = if bytes == [0; 16] {
+        None
+    } else {
+        Some(History::decode(&bytes).map_err(|_| ())?)
+    };
+    let (history, mode) = History::begin(previous, 2).map_err(|_| ())?;
+    write_boot_history(history);
+    write0(b"AXIA: QEMU startup recorded\n\0");
+    Ok((history, mode))
+}
+
+fn recovery_console(video: usize, history: Option<History>) -> History {
+    // SAFETY: the only framebuffer owner in this single-core recovery path.
+    let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PIXELS) };
+    let mut frame = Framebuffer::new(
+        pixels,
+        WIDTH as u32,
+        HEIGHT as u32,
+        WIDTH * 2,
+        PixelFormat::Rgb565,
+    )
+    .unwrap();
+    axia_ui::render_recovery(
+        &mut frame,
+        Rect::new(0, 0, WIDTH as u32, HEIGHT as u32),
+        history.is_some(),
+    );
+    for (index, bytes) in pixels.as_chunks::<2>().0.iter().enumerate() {
+        // SAFETY: framebuffer address and bounds were validated by the mailbox.
+        unsafe {
+            core::ptr::write_volatile((video as *mut u16).add(index), u16::from_le_bytes(*bytes))
+        };
+    }
+    // SAFETY: this is QEMU PL011 in polling mode; IRQ remains masked.
+    unsafe {
+        core::ptr::write_volatile(UART_INTERRUPT_MASK as *mut u32, 0);
+        core::ptr::write_volatile(UART_LINE as *mut u32, 0x70);
+        core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
+    }
+    write0(b"AXIA: QEMU recovery ready\n\0");
+    loop {
+        // SAFETY: the recovery loop exclusively owns the emulated UART.
+        let data = unsafe {
+            if core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0 {
+                None
+            } else {
+                Some(core::ptr::read_volatile(UART_DATA as *const u32))
+            }
+        };
+        if let Some(data) = data {
+            if data & UART_RX_ERROR == 0 && data as u8 == b'r' {
+                if let Some(authorized) = history.and_then(|value| value.authorize_retry().ok()) {
+                    // Record authorization and its consumption separately so
+                    // a reset at either boundary never invents readiness.
+                    write_boot_history(authorized);
+                    let (next, mode) = History::begin(Some(authorized), 2).expect("retry history");
+                    if mode != BootMode::Retry {
+                        panic!("retry mode");
+                    }
+                    write_boot_history(next);
+                    write0(b"AXIA: QEMU recovery retry started\n\0");
+                    return next;
+                }
+                write0(b"AXIA: QEMU recovery retry unavailable\n\0");
+            } else {
+                write0(b"AXIA: QEMU recovery command ignored\n\0");
+            }
+        }
+    }
+}
 
 /// Single-core critical section. Preserve the caller's IRQ mask.
 fn with_irq_masked<T>(f: impl FnOnce() -> T) -> T {
@@ -484,6 +586,16 @@ impl Platform for DisplayPlatform<'_> {
                     self.backup_speed = !self.backup_speed;
                     self.source_change = true;
                     self.control_pending = true;
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'c' => {
+                    // Deliberately damage the retained record to verify that
+                    // recovery preserves evidence and refuses a retry.
+                    unsafe {
+                        core::ptr::write_volatile(RETAINED_HISTORY as *mut u32, 0x0102_0304);
+                        asm!("mcr p15, 0, {zero}, c7, c10, 4", zero = in(reg) 0u32, options(nostack));
+                    }
+                    write0(b"AXIA: QEMU boot history corrupted by probe\n\0");
                 }
                 #[cfg(feature = "qemu-display-probe")]
                 b'h' => {
@@ -858,8 +970,14 @@ fn publish_speeds(sources: &mut Sources<2>, value: u16, now: u64, primary: bool,
 
 #[no_mangle]
 extern "C" fn rust_main() -> ! {
+    let boot = begin_boot();
     let Some(video) = framebuffer_address() else {
         panic!("QEMU framebuffer")
+    };
+    let startup_history = match boot {
+        Ok((history, BootMode::Normal | BootMode::Retry)) => history,
+        Ok((history, BootMode::Recovery)) => recovery_console(video, Some(history)),
+        Err(()) => recovery_console(video, None),
     };
     // SAFETY: QEMU raspi0's emulated PL011 is configured with FIFO and RX/TX;
     // the serial transport is synthetic and is not a GP-430 UART driver.
@@ -968,6 +1086,8 @@ extern "C" fn rust_main() -> ! {
     write0(b"AXIA: QEMU raspi0 display ready\n\0");
     let mut sampling = true;
     let mut reported_drops = 0;
+    let mut startup_history = Some(startup_history);
+    let mut startup_permits = 0u8;
     #[cfg(feature = "qemu-display-storage")]
     let mut async_slots = display_storage::AsyncHostSlots::new();
     #[cfg(feature = "qemu-display-storage")]
@@ -1305,6 +1425,14 @@ extern "C" fn rust_main() -> ! {
                     // Simulated permission only. There is no hardware feed.
                     #[cfg(feature = "qemu-display-probe")]
                     write0(b"AXIA: QEMU supervision permit\n\0");
+                    if let Some(history) = startup_history {
+                        startup_permits += 1;
+                        if startup_permits == 3 {
+                            write_boot_history(history.ready().expect("startup readiness"));
+                            startup_history = None;
+                            write0(b"AXIA: QEMU startup confirmed\n\0");
+                        }
+                    }
                 }
                 Ok(false) => {}
                 Err(_) => {

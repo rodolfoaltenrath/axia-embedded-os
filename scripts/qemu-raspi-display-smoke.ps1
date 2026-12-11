@@ -25,6 +25,13 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not $linuxSupervisorScript) { throw "Falha ao converter o caminho do teste de supervisão." }
     & wsl.exe @wslArgs -e python3 $linuxSupervisorScript $linuxImage
     if ($LASTEXITCODE -ne 0) { throw "O teste de supervisão no QEMU falhou (código $LASTEXITCODE)." }
+    $recoveryScript = Join-Path $root "scripts/qemu-raspi-recovery-smoke.py"
+    $linuxRecoveryScript = & wsl.exe @wslArgs -e wslpath -a $recoveryScript
+    if ($LASTEXITCODE -ne 0 -or -not $linuxRecoveryScript) { throw "Falha ao converter o caminho do teste de recuperação." }
+    & wsl.exe @wslArgs -e python3 $linuxRecoveryScript $linuxImage
+    if ($LASTEXITCODE -ne 0) { throw "O teste de recuperação no QEMU falhou (código $LASTEXITCODE)." }
+    & wsl.exe @wslArgs -e python3 $linuxRecoveryScript $linuxImage --stall
+    if ($LASTEXITCODE -ne 0) { throw "O teste de inicialização interrompida no QEMU falhou (código $LASTEXITCODE)." }
 } finally {
     Pop-Location
 }
