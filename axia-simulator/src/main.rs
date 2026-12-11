@@ -14,7 +14,7 @@ use axia_telemetry::{
     trip::{storage, ResumePolicy, Trip, TripMetrics},
     Quality, Reading, Sample, Status, Telemetry,
 };
-use axia_ui::Swipe;
+use axia_ui::PointerGesture;
 use chrono::{Datelike, Local, Timelike};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 use platform::{gesture_input, DesktopPlatform};
@@ -236,7 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut timers = Timers::<2>::new();
     timers.arm(SAMPLE, 0, Some(1_000)).unwrap();
     timers.arm(CHECKPOINT, 10_000, Some(10_000)).unwrap();
-    let mut swipe = Swipe::default();
+    let mut pointer = PointerGesture::default();
     let pointer_map = TouchMapper::new(
         Axis { start: 0, end: 479 },
         Axis { start: 0, end: 271 },
@@ -244,17 +244,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         false,
     )
     .expect("calibração da janela válida");
-    let mut mouse_was_down = false;
+    let mut reported_dropped_inputs = 0;
     while platform.presenter.is_open() && !platform.presenter.is_key_down(Key::Escape) {
         for key in platform.presenter.get_keys_pressed(KeyRepeat::No) {
             match key {
-                Key::Right => platform.push(Input::Next)?,
-                Key::Left => platform.push(Input::Previous)?,
-                Key::Key1 => platform.push(Input::Home)?,
-                Key::Key2 => platform.push(Input::Engine)?,
-                Key::Key3 => platform.push(Input::Trip)?,
-                Key::Home => platform.push(Input::Home)?,
-                Key::N => platform.push(Input::ToggleTheme)?,
+                Key::Right => platform.enqueue(Input::Next),
+                Key::Left => platform.enqueue(Input::Previous),
+                Key::Key1 => platform.enqueue(Input::Home),
+                Key::Key2 => platform.enqueue(Input::Engine),
+                Key::Key3 => platform.enqueue(Input::Trip),
+                Key::Home => platform.enqueue(Input::Home),
+                Key::N => platform.enqueue(Input::ToggleTheme),
                 Key::D => {
                     let d = kernel.diagnostics();
                     eprintln!("Axia: iterações={}, entradas={}, limite de entradas={}, amostras={}, renderizações={}, apresentações={}, falhas de apresentação={}, esperas={}, falhas de espera={}",
@@ -266,6 +266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ => "indisponível",
                     };
                     eprintln!("Axia: fonte de velocidade simulada: {source}");
+                    eprintln!("Axia: entradas descartadas: {}", platform.dropped_inputs());
                 }
                 Key::V => {
                     simulation.speed_offline = !simulation.speed_offline;
@@ -300,25 +301,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => {}
             }
         }
+        let active = platform.presenter.is_active();
         let mouse_down = platform.presenter.get_mouse_down(MouseButton::Left);
         let position = platform
             .presenter
             .get_mouse_pos(MouseMode::Discard)
             .and_then(|(x, y)| pointer_map.map(x as i32, y as i32));
-        if mouse_down && !mouse_was_down {
-            if let Some((x, y)) = position {
-                swipe.begin(viewport, x, y);
-            }
-        } else if !mouse_down && mouse_was_down {
-            if let Some((x, y)) = position {
-                if let Some(event) = swipe.end(viewport, x, y) {
-                    platform.push(gesture_input(event))?;
-                }
-            } else {
-                swipe.cancel();
-            }
+        if let Some(event) = pointer.sample(viewport, active, mouse_down, position) {
+            platform.enqueue(gesture_input(event));
         }
-        mouse_was_down = mouse_down;
+        if platform.dropped_inputs() != reported_dropped_inputs {
+            reported_dropped_inputs = platform.dropped_inputs();
+            eprintln!(
+                "Axia: fila de entrada cheia; entradas descartadas: {reported_dropped_inputs}"
+            );
+        }
         // Bound work per frame even if a callback takes longer than its period.
         for _ in 0..2 {
             let Some(expired) = timers
@@ -527,13 +524,13 @@ mod tests {
             false,
         )
         .unwrap();
-        let mut swipe = Swipe::default();
+        let mut pointer = PointerGesture::default();
         let viewport = Rect::new(0, 0, 480, 272);
         let (x, y) = mapper.map(1000, 1000).unwrap();
-        swipe.begin(viewport, x, y);
+        assert!(pointer.sample(viewport, true, true, Some((x, y))).is_none());
         let (x, y) = mapper.map(3000, 1000).unwrap();
         assert!(matches!(
-            swipe.end(viewport, x, y),
+            pointer.sample(viewport, true, false, Some((x, y))),
             Some(axia_ui::Event::Next)
         ));
         assert_eq!(mapper.map(4001, 1000), None);

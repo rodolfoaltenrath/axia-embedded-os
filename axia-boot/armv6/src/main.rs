@@ -228,6 +228,23 @@ extern "C" fn rust_main() -> ! {
         panic!("touch mapping");
     }
     write0(b"AXIA: ARMv6 touch mapping OK\n\0");
+    let viewport = Rect::new(0, 0, 480, 272);
+    let mut pointer = axia_ui::PointerGesture::default();
+    let start = touch.map(1000, 1000);
+    let end = touch.map(3000, 1000);
+    pointer.sample(viewport, true, true, start);
+    pointer.sample(viewport, true, true, None);
+    if pointer.sample(viewport, true, false, end).is_some() {
+        panic!("interrupted touch gesture");
+    }
+    pointer.sample(viewport, true, true, start);
+    if !matches!(
+        pointer.sample(viewport, true, false, end),
+        Some(axia_ui::Event::Next)
+    ) {
+        panic!("touch gesture");
+    }
+    write0(b"AXIA: ARMv6 pointer interruption and swipe OK\n\0");
     let mut freshness = axia_telemetry::Freshness::new(1000);
     let clock = axia_telemetry::Telemetry {
         year: 2023,

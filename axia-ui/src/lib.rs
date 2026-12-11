@@ -144,7 +144,7 @@ pub fn render_recovery(fb: &mut Framebuffer<'_>, viewport: Rect, retry_available
 /// Recognizes a horizontal swipe in framebuffer coordinates, independent of input hardware.
 #[derive(Default)]
 pub struct Swipe {
-    start: Option<(i32, i32)>,
+    start: Option<(Rect, i32, i32)>,
 }
 impl Swipe {
     fn contains(viewport: Rect, x: i32, y: i32) -> bool {
@@ -154,14 +154,14 @@ impl Swipe {
             && i64::from(y) < i64::from(viewport.y) + i64::from(viewport.h)
     }
     pub fn begin(&mut self, viewport: Rect, x: i32, y: i32) {
-        self.start = Self::contains(viewport, x, y).then_some((x, y));
+        self.start = Self::contains(viewport, x, y).then_some((viewport, x, y));
     }
     pub fn cancel(&mut self) {
         self.start = None;
     }
     pub fn end(&mut self, viewport: Rect, x: i32, y: i32) -> Option<Event> {
-        let (start_x, start_y) = self.start.take()?;
-        if !Self::contains(viewport, x, y) {
+        let (start_viewport, start_x, start_y) = self.start.take()?;
+        if viewport != start_viewport || !Self::contains(viewport, x, y) {
             return None;
         }
         let dx = i64::from(x) - i64::from(start_x);
@@ -171,6 +171,61 @@ impl Swipe {
             return None;
         }
         Some(if dx < 0 { Event::Next } else { Event::Previous })
+    }
+}
+
+/// Converts a stream of pointer samples into swipes. A lost pointer, focus,
+/// or viewport change cancels the gesture until the button is released.
+#[derive(Default)]
+pub struct PointerGesture {
+    swipe: Swipe,
+    down: bool,
+    cancelled: bool,
+    viewport: Option<Rect>,
+}
+impl PointerGesture {
+    /// `position` is None if the pointer is unavailable or outside the surface.
+    /// `active` must be false while input focus is unavailable.
+    pub fn sample(
+        &mut self,
+        viewport: Rect,
+        active: bool,
+        pressed: bool,
+        position: Option<(i32, i32)>,
+    ) -> Option<Event> {
+        if !active {
+            self.swipe.cancel();
+            self.cancelled = true;
+            self.down = true; // Require a release after focus returns.
+            return None;
+        }
+        if !pressed {
+            let result = if self.down && !self.cancelled && self.viewport == Some(viewport) {
+                position.and_then(|(x, y)| self.swipe.end(viewport, x, y))
+            } else {
+                None
+            };
+            self.swipe.cancel();
+            self.down = false;
+            self.cancelled = false;
+            self.viewport = None;
+            return result;
+        }
+        if !self.down {
+            self.down = true;
+            self.viewport = Some(viewport);
+            if let Some((x, y)) = position.filter(|&(x, y)| Swipe::contains(viewport, x, y)) {
+                self.swipe.begin(viewport, x, y);
+            } else {
+                self.cancelled = true;
+            }
+        } else if self.viewport != Some(viewport)
+            || !position.is_some_and(|(x, y)| Swipe::contains(viewport, x, y))
+        {
+            self.swipe.cancel();
+            self.cancelled = true;
+        }
+        None
     }
 }
 pub struct Dashboard {
@@ -649,6 +704,39 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn interrupted_pointer_gestures_require_release_before_rearming() {
+        let viewport = Rect::new(0, 0, 480, 272);
+        let mut pointer = PointerGesture::default();
+        let start = Some((300, 100));
+        let end = Some((100, 100));
+
+        assert!(pointer.sample(viewport, true, true, start).is_none());
+        assert!(pointer.sample(viewport, true, true, None).is_none());
+        assert!(pointer.sample(viewport, true, true, end).is_none());
+        assert!(pointer.sample(viewport, true, false, end).is_none());
+
+        pointer.sample(viewport, true, true, start);
+        pointer.sample(viewport, false, true, None);
+        assert!(pointer.sample(viewport, true, true, start).is_none());
+        assert!(pointer.sample(viewport, true, false, end).is_none());
+
+        pointer.sample(viewport, true, true, start);
+        pointer.sample(Rect::new(1, 0, 479, 272), true, true, end);
+        assert!(pointer.sample(viewport, true, false, end).is_none());
+
+        pointer.sample(viewport, true, true, start);
+        pointer.sample(viewport, true, true, Some((481, 100)));
+        assert!(pointer.sample(viewport, true, false, end).is_none());
+
+        pointer.sample(viewport, true, true, start);
+        assert!(matches!(
+            pointer.sample(viewport, true, false, end),
+            Some(Event::Next)
+        ));
+        assert!(pointer.sample(viewport, true, false, end).is_none());
+    }
 
     #[test]
     fn native_scale_text_matches_per_pixel_reference() {

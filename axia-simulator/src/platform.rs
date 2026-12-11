@@ -26,6 +26,7 @@ pub struct DesktopPlatform<P> {
     framebuffer: Vec<u8>,
     pixels: Vec<u32>,
     inputs: Queue<Input, 64>,
+    dropped_inputs: u32,
     telemetry: Option<Sample>,
     started: Instant,
 }
@@ -36,6 +37,7 @@ impl<P> DesktopPlatform<P> {
             framebuffer: vec![0; WIDTH * HEIGHT * 4],
             pixels: vec![0; WIDTH * HEIGHT],
             inputs: Queue::new(),
+            dropped_inputs: 0,
             telemetry: None,
             started: Instant::now(),
         }
@@ -44,6 +46,15 @@ impl<P> DesktopPlatform<P> {
         self.inputs
             .push(input)
             .map_err(|_| "fila de entrada do simulador cheia")
+    }
+    /// Keep accepted commands in FIFO order and account for rejected ones.
+    pub fn enqueue(&mut self, input: Input) {
+        if self.push(input).is_err() {
+            self.dropped_inputs = self.dropped_inputs.saturating_add(1);
+        }
+    }
+    pub fn dropped_inputs(&self) -> u32 {
+        self.dropped_inputs
     }
     /// All simulator deadlines and capture times use this same epoch.
     pub fn now_ms(&self) -> u64 {
@@ -220,5 +231,23 @@ mod tests {
         platform.push(Input::Home).unwrap();
         assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 1);
         assert_eq!(kernel.screen(), Screen::Home);
+    }
+    #[test]
+    fn saturated_queue_counts_dropped_commands_and_continues() {
+        let mut platform = DesktopPlatform::new(TestPresenter::default());
+        for _ in 0..64 {
+            platform.enqueue(Input::Next);
+        }
+        platform.enqueue(Input::Home);
+        platform.enqueue(Input::Trip);
+        assert_eq!(platform.dropped_inputs(), 2);
+        let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+        assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 32);
+        assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 32);
+        assert_eq!(kernel.screen(), Screen::Engine);
+        platform.enqueue(Input::Home);
+        assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 1);
+        assert_eq!(kernel.screen(), Screen::Home);
+        assert_eq!(platform.dropped_inputs(), 2);
     }
 }
