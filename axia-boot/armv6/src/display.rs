@@ -28,9 +28,15 @@ use core::task::Poll;
 
 #[cfg(feature = "qemu-display-storage")]
 #[derive(Clone, Copy)]
+struct ResetRequest {
+    state: TripState,
+    writes_left: u8,
+}
+#[cfg(feature = "qemu-display-storage")]
+#[derive(Clone, Copy)]
 enum SaveKind {
     Periodic,
-    Reset(TripState),
+    Reset(ResetRequest),
 }
 
 // QEMU raspi0 only. This is not a GP-430 boot sequence or hardware driver.
@@ -798,7 +804,7 @@ extern "C" fn rust_main() -> ! {
     #[cfg(feature = "qemu-display-storage")]
     let mut async_slots = display_storage::AsyncHostSlots::new();
     #[cfg(feature = "qemu-display-storage")]
-    let mut pending_reset: Option<TripState> = None;
+    let mut pending_reset: Option<ResetRequest> = None;
     #[cfg(feature = "qemu-display-storage")]
     let mut checkpoint_due = false;
     #[cfg(feature = "qemu-display-storage")]
@@ -831,9 +837,13 @@ extern "C" fn rust_main() -> ! {
             trip.reset();
             #[cfg(feature = "qemu-display-storage")]
             if persistence_enabled {
-                pending_reset = Some(trip.snapshot());
+                pending_reset = Some(ResetRequest {
+                    state: trip.snapshot(),
+                    writes_left: 2,
+                });
                 checkpoint_due = false;
                 retry_at = None;
+                storage_fault = true;
                 write0(b"AXIA: QEMU dashboard reset pending\n\0");
             }
             if sampling {
@@ -939,6 +949,8 @@ extern "C" fn rust_main() -> ! {
                                         panic!("restored continuity");
                                     }
                                     write0(b"AXIA: QEMU dashboard continuity unknown\n\0");
+                                } else {
+                                    write0(b"AXIA: QEMU dashboard restored reset\n\0");
                                 }
                             }
                         } else {
@@ -976,8 +988,8 @@ extern "C" fn rust_main() -> ! {
                 .as_mut()
                 .expect("loaded checkpoint policy");
             if !checkpoint_writer.is_busy() && retry_at.is_none_or(|deadline| now >= deadline) {
-                let next = if let Some(state) = pending_reset.take() {
-                    Some((state, SaveKind::Reset(state), true))
+                let next = if let Some(reset) = pending_reset.take() {
+                    Some((reset.state, SaveKind::Reset(reset), true))
                 } else if core::mem::take(&mut checkpoint_due) {
                     Some((trip.snapshot(), SaveKind::Periodic, false))
                 } else {
@@ -1000,13 +1012,26 @@ extern "C" fn rust_main() -> ! {
                     Poll::Pending => {}
                     Poll::Ready(Ok(_)) => {
                         let was_fault = storage_fault;
-                        storage_fault = checkpoint_writer.is_uncertain();
                         match save_kind.take().expect("checkpoint kind") {
-                            SaveKind::Reset(_) => write0(b"AXIA: QEMU dashboard reset saved\n\0"),
+                            SaveKind::Reset(reset) => {
+                                // A newer reset supersedes this one. Confirm only
+                                // after two synced copies of the newest request.
+                                if pending_reset.is_none() {
+                                    if reset.writes_left > 1 {
+                                        pending_reset = Some(ResetRequest {
+                                            state: reset.state,
+                                            writes_left: reset.writes_left - 1,
+                                        });
+                                    } else {
+                                        write0(b"AXIA: QEMU dashboard reset saved\n\0");
+                                    }
+                                }
+                            }
                             SaveKind::Periodic => {
                                 write0(b"AXIA: QEMU dashboard checkpoint saved\n\0")
                             }
                         }
+                        storage_fault = checkpoint_writer.is_uncertain() || pending_reset.is_some();
                         if was_fault && !storage_fault {
                             write0(b"AXIA: QEMU dashboard storage recovered\n\0");
                         }
@@ -1021,9 +1046,9 @@ extern "C" fn rust_main() -> ! {
                             ))
                         ) {
                             match kind {
-                                SaveKind::Reset(state) => {
+                                SaveKind::Reset(reset) => {
                                     if pending_reset.is_none() {
-                                        pending_reset = Some(state);
+                                        pending_reset = Some(reset);
                                     }
                                 }
                                 SaveKind::Periodic => {

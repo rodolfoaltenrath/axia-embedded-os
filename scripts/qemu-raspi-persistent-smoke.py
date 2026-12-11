@@ -33,10 +33,11 @@ def sync_directory(directory):
 
 
 class StoreService:
-    def __init__(self, conn, directory, fail_first_sync=False, hold_first_sync=False, hold_first_read=False):
+    def __init__(self, conn, directory, fail_first_sync=False, hold_first_sync=False, hold_first_read=False, fail_sync_at=None):
         self.conn = conn
         self.directory = directory
         self.fail_first_sync = fail_first_sync
+        self.fail_sync_at = fail_sync_at
         self.hold_first_sync = hold_first_sync
         self.sync_started = threading.Event()
         self.release_sync = threading.Event()
@@ -106,7 +107,7 @@ class StoreService:
                         self.sync_started.set()
                         if not self.release_sync.wait(timeout=6):
                             raise TimeoutError("teste não liberou a sincronização")
-                    if self.fail_first_sync:
+                    if self.fail_first_sync or self.stats[b"S"] == self.fail_sync_at:
                         self.fail_first_sync = False
                         self.conn.sendall(b"\x01")
                         continue
@@ -161,7 +162,7 @@ def connect(path, process):
 
 
 class Guest:
-    def __init__(self, qemu, image, directory, phase, fail_first_sync=False, hold_first_sync=False, hold_first_read=False):
+    def __init__(self, qemu, image, directory, phase, fail_first_sync=False, hold_first_sync=False, hold_first_read=False, fail_sync_at=None):
         serial = os.path.join(directory, f"input-{phase}.sock")
         storage = os.path.join(directory, f"storage-{phase}.sock")
         self.log_path = os.path.join(directory, f"display-{phase}.log")
@@ -177,7 +178,7 @@ class Guest:
         self.input = None
         try:
             store_conn = connect(storage, self.process)
-            self.service = StoreService(store_conn, directory, fail_first_sync, hold_first_sync, hold_first_read)
+            self.service = StoreService(store_conn, directory, fail_first_sync, hold_first_sync, hold_first_read, fail_sync_at)
             self.service.thread.start()
             self.wait(b"AXIA: QEMU raspi0 display ready")
             self.input = connect(serial, self.process)
@@ -245,6 +246,17 @@ def latest(directory):
     return generation, data
 
 
+def assert_reset_copies(directory):
+    records = slot_records(directory)
+    if len(records) != 2 or records[0][0] == records[1][0]:
+        raise RuntimeError("reset não possui dois checkpoints válidos")
+    for _, data, _ in records:
+        if (data[5] != 6 or data[6] != 0
+                or struct.unpack_from("<Q", data, 16)[0]
+                or struct.unpack_from("<Q", data, 24)[0]):
+            raise RuntimeError("um slot ainda contém a viagem anterior")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("image")
@@ -263,9 +275,7 @@ def main():
             first.service.release_sync.set()
             first.wait(b"AXIA: QEMU dashboard checkpoint failed", timeout=5)
             first.wait(b"AXIA: QEMU dashboard reset saved", timeout=15)
-            _, reset = latest(directory)
-            if reset[5] & 1 or struct.unpack_from("<Q", reset, 16)[0] or struct.unpack_from("<Q", reset, 24)[0]:
-                raise RuntimeError("reset pendente não foi persistido após falha")
+            assert_reset_copies(directory)
             first.wait(b"AXIA: QEMU dashboard storage recovered")
             first.wait(b"AXIA: QEMU dashboard checkpoint saved", timeout=15)
             _, data = latest(directory)
@@ -295,33 +305,54 @@ def main():
             startup.wait(b"AXIA: QEMU dashboard checkpoint restored")
             startup.wait(b"AXIA: QEMU dashboard restore superseded by reset")
             startup.wait(b"AXIA: QEMU dashboard reset saved")
-            _, data = latest(startup_dir)
-            if data[5] & 1 or struct.unpack_from("<Q", data, 16)[0] or struct.unpack_from("<Q", data, 24)[0]:
-                raise RuntimeError("reset solicitado durante a leitura foi perdido")
+            assert_reset_copies(startup_dir)
         finally:
             startup.close()
 
-        second = Guest(args.qemu, args.image, directory, 1)
+        second = Guest(args.qemu, args.image, directory, 1, fail_sync_at=2, hold_first_sync=True)
         try:
             second.wait(b"AXIA: QEMU dashboard checkpoint restored")
             second.wait(b"AXIA: QEMU dashboard continuity unknown")
             second.input.sendall(b"3")
             second.wait(b"AXIA: QEMU screen trip")
             second.input.sendall(b"r")
-            second.wait(b"AXIA: QEMU dashboard reset saved")
-            _, data = latest(directory)
-            if data[5] & 1 or struct.unpack_from("<Q", data, 16)[0] or struct.unpack_from("<Q", data, 24)[0]:
-                raise RuntimeError("reinício da viagem não foi persistido")
+            if not second.service.sync_started.wait(timeout=10):
+                raise TimeoutError("primeira cópia do reset não começou")
+            second.input.sendall(b"r")
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if second.output().count(b"AXIA: QEMU dashboard reset pending") >= 2:
+                    break
+                time.sleep(0.03)
+            else:
+                raise TimeoutError("segundo reset não foi aceito durante a gravação")
+            second.service.release_sync.set()
+            second.wait(b"AXIA: QEMU dashboard checkpoint failed")
+            if b"AXIA: QEMU dashboard reset saved" in second.output():
+                raise RuntimeError("reset foi confirmado antes da segunda sincronização")
+            second.wait(b"AXIA: QEMU dashboard reset saved", timeout=15)
+            assert_reset_copies(directory)
         finally:
             second.close()
 
-        third = Guest(args.qemu, args.image, directory, 2)
-        try:
-            third.wait(b"AXIA: QEMU dashboard checkpoint restored")
-            if b"AXIA: QEMU dashboard continuity unknown" in third.output():
-                raise RuntimeError("checkpoint reiniciado não deveria conter viagem ativa")
-        finally:
-            third.close()
+        for broken in range(2):
+            reset_dir = os.path.join(directory, f"reset-corruption-{broken}")
+            os.mkdir(reset_dir)
+            for slot in range(2):
+                shutil.copyfile(os.path.join(directory, f"slot-{slot}.bin"), os.path.join(reset_dir, f"slot-{slot}.bin"))
+            with open(os.path.join(reset_dir, f"slot-{broken}.bin"), "wb") as target:
+                target.write(bytes(SIZE))
+                target.flush()
+                os.fsync(target.fileno())
+            sync_directory(reset_dir)
+            third = Guest(args.qemu, args.image, reset_dir, 2 + broken)
+            try:
+                third.wait(b"AXIA: QEMU dashboard restored reset")
+                third.wait(b"AXIA: QEMU dashboard checkpoint degraded")
+                if b"AXIA: QEMU dashboard continuity unknown" in third.output():
+                    raise RuntimeError("checkpoint reiniciado não deveria conter viagem ativa")
+            finally:
+                third.close()
 
         records = slot_records(directory)
         if len(records) != 2:

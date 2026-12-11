@@ -102,6 +102,15 @@ impl CheckpointWriter {
             }
         }
     }
+
+    /// Confirm a user reset only after two successive synchronized records.
+    /// If either write fails, the outcome is uncertain and the caller must
+    /// report failure and retry; do not claim the reset is fully replicated.
+    pub fn commit_reset<S: Slots>(&mut self, slots: &mut S) -> Result<Checkpoint, Error<S::Error>> {
+        let reset = TripState::default();
+        self.force_commit(slots, reset)?;
+        self.force_commit(slots, reset)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -403,6 +412,72 @@ mod tests {
             writer.commit(&mut store, recovered.state),
             Ok(Commit::Unchanged)
         );
+    }
+
+    #[test]
+    fn acknowledged_reset_survives_corruption_of_either_slot() {
+        let mut store = Memory::default();
+        save(&mut store, state(10)).unwrap();
+        save(&mut store, state(20)).unwrap();
+        let mut writer = CheckpointWriter::new(load(&mut store).unwrap());
+        let reset = writer.commit_reset(&mut store).unwrap();
+        assert_eq!(reset.generation, 4);
+        assert!(reset.redundant);
+        for slot in 0..2 {
+            let mut damaged = Memory {
+                slots: store.slots,
+                ..Memory::default()
+            };
+            damaged.slots[slot][0] ^= 1;
+            let recovered = load(&mut damaged).unwrap().unwrap();
+            assert!(recovered.recovered);
+            assert_eq!(recovered.state, TripState::default());
+        }
+    }
+
+    #[test]
+    fn incomplete_reset_is_reported_and_retry_replicates_both_slots() {
+        struct FailSecond {
+            inner: Memory,
+            writes: usize,
+        }
+        impl Slots for FailSecond {
+            type Error = ();
+            fn read(&mut self, slot: usize, data: &mut [u8; RECORD_SIZE]) -> Result<(), ()> {
+                self.inner.read(slot, data)
+            }
+            fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> Result<(), ()> {
+                self.writes += 1;
+                if self.writes == 2 {
+                    self.inner.slots[slot][..12].copy_from_slice(&data[..12]);
+                    return Err(());
+                }
+                self.inner.write(slot, data)
+            }
+            fn sync(&mut self) -> Result<(), ()> {
+                self.inner.sync()
+            }
+        }
+        let mut store = FailSecond {
+            inner: Memory::default(),
+            writes: 0,
+        };
+        save(&mut store.inner, state(10)).unwrap();
+        save(&mut store.inner, state(20)).unwrap();
+        let mut writer = CheckpointWriter::new(load(&mut store).unwrap());
+        assert_eq!(writer.commit_reset(&mut store), Err(Error::Io(())));
+        assert!(writer.is_uncertain());
+        assert_eq!(
+            load(&mut store).unwrap().unwrap().state,
+            TripState::default()
+        );
+        writer.commit_reset(&mut store).unwrap();
+        assert!(!writer.is_uncertain());
+        for slot in 0..2 {
+            assert!(
+                matches!(decode(&store.inner.slots[slot]), Decoded::Valid { state, .. } if state == TripState::default())
+            );
+        }
     }
 
     #[test]

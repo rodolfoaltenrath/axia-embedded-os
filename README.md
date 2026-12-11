@@ -16,7 +16,7 @@ Para gerar imagens fixas das três telas sem abrir uma janela, execute `cargo ru
 
 Há também uma [demonstração gráfica bare metal no QEMU ARMv6](axia-boot/armv6/README.md#demonstração-gráfica-no-qemu), com dados fixos e navegação por comandos seriais; ela é independente do simulador desktop.
 
-Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador verifica a cada dez segundos se há alterações para salvar, grava ao reiniciar a viagem e verifica novamente ao fechar normalmente. Ao restaurar, distância, tempo e média ficam desatualizados porque o intervalo desligado é desconhecido; R inicia uma nova viagem. O arquivo `trip.lock` é mantido no diretório e impede a abertura simultânea por outra instância cooperante; não o remova enquanto estiver em uso. Sem essa opção, a viagem continua somente em memória.
+Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador verifica a cada dez segundos se há alterações para salvar, grava o reset nos dois slots e verifica novamente ao fechar normalmente. Ao restaurar, distância, tempo e média ficam desatualizados porque o intervalo desligado é desconhecido; R inicia uma nova viagem. O arquivo `trip.lock` é mantido no diretório e impede a abertura simultânea por outra instância cooperante; não o remova enquanto estiver em uso. Sem essa opção, a viagem continua somente em memória.
 
 O simulador atual lê checkpoints da versão anterior e grava no formato versão 2. Versões anteriores do simulador não leem o novo formato; preserve uma cópia do diretório se precisar voltar à versão antiga.
 

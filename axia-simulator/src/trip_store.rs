@@ -260,6 +260,33 @@ mod tests {
     }
 
     #[test]
+    fn replicated_reset_survives_either_corrupt_checkpoint_file() {
+        use axia_telemetry::trip::storage::CheckpointWriter;
+        for broken in 0..2 {
+            let directory = TestDirectory::new();
+            let mut store = FileSlots::open(&directory.0).unwrap();
+            let mut trip = Trip::new(60_000);
+            trip.observe(0, Reading::valid(60)).unwrap();
+            trip.observe(60_000, Reading::valid(60)).unwrap();
+            storage::save(&mut store, trip.snapshot()).unwrap();
+            trip.observe(120_000, Reading::valid(60)).unwrap();
+            storage::save(&mut store, trip.snapshot()).unwrap();
+            let mut writer = CheckpointWriter::new(storage::load(&mut store).unwrap());
+            writer.commit_reset(&mut store).unwrap();
+            drop(store);
+            fs::write(
+                directory.0.join(format!("trip-{broken}.axtr")),
+                [0; RECORD_SIZE],
+            )
+            .unwrap();
+            let mut store = FileSlots::open(&directory.0).unwrap();
+            let recovered = storage::load(&mut store).unwrap().unwrap();
+            assert!(recovered.recovered);
+            assert_eq!(recovered.state, Trip::new(60_000).snapshot());
+        }
+    }
+
+    #[test]
     fn truncated_file_is_reported_and_not_treated_as_empty() {
         let directory = TestDirectory::new();
         fs::write(directory.0.join("trip-0.axtr"), []).unwrap();

@@ -286,11 +286,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Key::R => {
                     simulation.reset_trip();
                     if let Some(store) = &mut store {
-                        checkpoint_writer
-                            .force_commit(store, simulation.trip.snapshot())
-                            .map_err(|error| {
-                                format!("falha ao salvar reinício da viagem: {error:?}")
-                            })?;
+                        checkpoint_writer.commit_reset(store).map_err(|error| {
+                            format!("falha ao salvar reinício da viagem: {error:?}")
+                        })?;
                         let deadline = platform
                             .now_ms()
                             .checked_add(10_000)
