@@ -537,6 +537,7 @@ struct DisplayPlatform<'a> {
     reset_trip: bool,
     primary_speed: bool,
     backup_speed: bool,
+    invalid_primary_speed: bool,
     source_change: bool,
     control_pending: bool,
     #[cfg(feature = "qemu-display-probe")]
@@ -584,6 +585,11 @@ impl Platform for DisplayPlatform<'_> {
                 }
                 b'b' | b'B' => {
                     self.backup_speed = !self.backup_speed;
+                    self.source_change = true;
+                    self.control_pending = true;
+                }
+                b'i' | b'I' => {
+                    self.invalid_primary_speed = !self.invalid_primary_speed;
                     self.source_change = true;
                     self.control_pending = true;
                 }
@@ -942,8 +948,21 @@ fn publish(sources: &mut Sources<2>, data: Telemetry, now: u64) {
     }
 }
 
-fn publish_speeds(sources: &mut Sources<2>, value: u16, now: u64, primary: bool, backup: bool) {
-    for (source, enabled, speed) in [(0, primary, value), (1, backup, value + 3)] {
+fn publish_speeds(
+    sources: &mut Sources<2>,
+    value: u16,
+    now: u64,
+    primary: bool,
+    backup: bool,
+    invalid_primary: bool,
+) {
+    // This range is solely for the synthetic QEMU sources.
+    let limits = axia_telemetry::validation::Limits {
+        speed: axia_telemetry::validation::Bounds::new(0, 200),
+        ..Default::default()
+    };
+    let primary_value = if invalid_primary { 500 } else { value };
+    for (source, enabled, speed) in [(0, primary, primary_value), (1, backup, value + 3)] {
         let reading = if enabled {
             Reading::valid(speed)
         } else {
@@ -952,13 +971,13 @@ fn publish_speeds(sources: &mut Sources<2>, value: u16, now: u64, primary: bool,
         let result = sources
             .observe(
                 source,
-                Update {
+                limits.apply(Update {
                     speed: Some(Timed {
                         value: reading,
                         captured_at_ms: now,
                     }),
                     ..Update::default()
-                },
+                }),
                 Some(now),
             )
             .expect("speed source");
@@ -1028,7 +1047,7 @@ extern "C" fn rust_main() -> ! {
         sample.average_tenths = metrics.average_tenths;
     }
     let mut sources = Sources::new(SourceTimeouts::uniform([5_000, 5_000]));
-    publish_speeds(&mut sources, sample.speed.value, now, true, true);
+    publish_speeds(&mut sources, sample.speed.value, now, true, true, false);
     publish(&mut sources, sample, now);
     let initial = sources.evaluate(Some(now));
     if initial.clock_error {
@@ -1048,6 +1067,7 @@ extern "C" fn rust_main() -> ! {
         reset_trip: false,
         primary_speed: true,
         backup_speed: true,
+        invalid_primary_speed: false,
         source_change: false,
         control_pending: false,
         #[cfg(feature = "qemu-display-probe")]
@@ -1174,6 +1194,7 @@ extern "C" fn rust_main() -> ! {
                     now,
                     platform.primary_speed,
                     platform.backup_speed,
+                    platform.invalid_primary_speed,
                 );
                 let speed = sources.evaluate(Some(now));
                 if speed.clock_error {
@@ -1187,7 +1208,10 @@ extern "C" fn rust_main() -> ! {
                 #[cfg(not(feature = "qemu-display-storage"))]
                 trip.observe(now, speed.sample.data.speed)
                     .expect("trip sample");
-                next.status = if platform.primary_speed && platform.backup_speed {
+                next.status = if platform.primary_speed
+                    && platform.backup_speed
+                    && !platform.invalid_primary_speed
+                {
                     Status::Normal
                 } else {
                     Status::Warning

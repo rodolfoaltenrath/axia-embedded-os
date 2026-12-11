@@ -275,6 +275,43 @@ def main():
                             if reader.read().count(b"AXIA: QEMU trip distance incomplete") != incomplete:
                                 raise RuntimeError("reinício não restaurou a qualidade da viagem")
                         print("AXIA: QEMU outage, expiry, trip gap and reset OK")
+                        # Inject a numerically invalid primary. The secondary
+                        # must take over without breaking the trip, and a loss
+                        # of both sources must show the same unavailable value
+                        # as the previously captured expiry case.
+                        with open(log_path, "rb") as reader:
+                            output = reader.read()
+                        backups = output.count(b"AXIA: QEMU speed source backup")
+                        incomplete = output.count(b"AXIA: QEMU trip distance incomplete")
+                        input_conn.sendall(b"i")
+                        wait_for_marker(b"AXIA: QEMU speed source backup", backups)
+                        with open(log_path, "rb") as reader:
+                            ticks = reader.read().count(b"AXIA: QEMU telemetry update")
+                        wait_for_marker(b"AXIA: QEMU telemetry update", ticks + 1)
+                        with open(log_path, "rb") as reader:
+                            output = reader.read()
+                        if output.count(b"AXIA: QEMU trip distance incomplete") != incomplete:
+                            raise RuntimeError("reserva válida não preservou a continuidade da viagem")
+                        unavailable = output.count(b"AXIA: QEMU speed source unavailable")
+                        input_conn.sendall(b"b")
+                        wait_for_marker(b"AXIA: QEMU speed source unavailable", unavailable)
+                        wait_for_marker(b"AXIA: QEMU trip distance incomplete", incomplete)
+                        deadline = time.monotonic() + 10
+                        while time.monotonic() < deadline:
+                            if speed_region(capture_pixels()) == stale:
+                                break
+                            time.sleep(0.05)
+                        else:
+                            raise TimeoutError("velocidade inválida permaneceu visível")
+                        with open(log_path, "rb") as reader:
+                            backups = reader.read().count(b"AXIA: QEMU speed source backup")
+                        input_conn.sendall(b"b")
+                        wait_for_marker(b"AXIA: QEMU speed source backup", backups)
+                        with open(log_path, "rb") as reader:
+                            primary = reader.read().count(b"AXIA: QEMU speed source primary")
+                        input_conn.sendall(b"i")
+                        wait_for_marker(b"AXIA: QEMU speed source primary", primary)
+                        print("AXIA: QEMU invalid speed, fallback, display and trip gap OK")
             finally:
                 process.terminate()
                 try:
