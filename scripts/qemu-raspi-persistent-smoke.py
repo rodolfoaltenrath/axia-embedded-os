@@ -2,6 +2,7 @@
 """Test the QEMU dashboard with a host-backed checkpoint service."""
 import argparse
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -32,13 +33,16 @@ def sync_directory(directory):
 
 
 class StoreService:
-    def __init__(self, conn, directory, fail_first_sync=False, hold_first_sync=False):
+    def __init__(self, conn, directory, fail_first_sync=False, hold_first_sync=False, hold_first_read=False):
         self.conn = conn
         self.directory = directory
         self.fail_first_sync = fail_first_sync
         self.hold_first_sync = hold_first_sync
         self.sync_started = threading.Event()
         self.release_sync = threading.Event()
+        self.hold_first_read = hold_first_read
+        self.read_started = threading.Event()
+        self.release_read = threading.Event()
         self.pending = None
         self.dirty = set()
         self.synced = []
@@ -74,6 +78,11 @@ class StoreService:
                             data = bytes(SIZE)
                     except FileNotFoundError:
                         data = b"\xff" * SIZE
+                    if self.hold_first_read:
+                        self.hold_first_read = False
+                        self.read_started.set()
+                        if not self.release_read.wait(timeout=6):
+                            raise TimeoutError("teste não liberou a leitura")
                     self.conn.sendall(b"\x00" + data)
                 elif op == b"W":
                     slot = read_exact(self.conn, 1)[0]
@@ -123,6 +132,7 @@ class StoreService:
     def close(self):
         self.stopping.set()
         self.release_sync.set()
+        self.release_read.set()
         try:
             self.conn.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -151,7 +161,7 @@ def connect(path, process):
 
 
 class Guest:
-    def __init__(self, qemu, image, directory, phase, fail_first_sync=False, hold_first_sync=False):
+    def __init__(self, qemu, image, directory, phase, fail_first_sync=False, hold_first_sync=False, hold_first_read=False):
         serial = os.path.join(directory, f"input-{phase}.sock")
         storage = os.path.join(directory, f"storage-{phase}.sock")
         self.log_path = os.path.join(directory, f"display-{phase}.log")
@@ -167,7 +177,7 @@ class Guest:
         self.input = None
         try:
             store_conn = connect(storage, self.process)
-            self.service = StoreService(store_conn, directory, fail_first_sync, hold_first_sync)
+            self.service = StoreService(store_conn, directory, fail_first_sync, hold_first_sync, hold_first_read)
             self.service.thread.start()
             self.wait(b"AXIA: QEMU raspi0 display ready")
             self.input = connect(serial, self.process)
@@ -195,6 +205,10 @@ class Guest:
     def close(self):
         if self.input is not None:
             self.input.close()
+        if self.service is not None:
+            self.service.stopping.set()
+            self.service.release_read.set()
+            self.service.release_sync.set()
         if self.process.poll() is None:
             self.process.terminate()
             try:
@@ -262,6 +276,30 @@ def main():
                 raise RuntimeError("sync não incluiu a escrita incerta anterior")
         finally:
             first.close()
+
+        startup_dir = os.path.join(directory, "startup-reset")
+        os.mkdir(startup_dir)
+        for slot in range(2):
+            shutil.copyfile(os.path.join(directory, f"slot-{slot}.bin"), os.path.join(startup_dir, f"slot-{slot}.bin"))
+        startup = Guest(args.qemu, args.image, startup_dir, 6, hold_first_read=True)
+        try:
+            if not startup.service.read_started.wait(timeout=5):
+                raise TimeoutError("leitura inicial não começou")
+            startup.input.sendall(b"2")
+            startup.wait(b"AXIA: QEMU screen engine", timeout=1.5)
+            startup.input.sendall(b"r")
+            startup.wait(b"AXIA: QEMU dashboard reset pending", timeout=1.5)
+            if startup.service.stats[b"W"] or startup.service.stats[b"S"]:
+                raise RuntimeError("gravação começou antes da leitura inicial")
+            startup.service.release_read.set()
+            startup.wait(b"AXIA: QEMU dashboard checkpoint restored")
+            startup.wait(b"AXIA: QEMU dashboard restore superseded by reset")
+            startup.wait(b"AXIA: QEMU dashboard reset saved")
+            _, data = latest(startup_dir)
+            if data[5] & 1 or struct.unpack_from("<Q", data, 16)[0] or struct.unpack_from("<Q", data, 24)[0]:
+                raise RuntimeError("reset solicitado durante a leitura foi perdido")
+        finally:
+            startup.close()
 
         second = Guest(args.qemu, args.image, directory, 1)
         try:
@@ -348,6 +386,23 @@ def main():
             stalled.wait(b"AXIA: QEMU screen trip", timeout=3)
         finally:
             stalled.close()
+        startup_timeout_dir = os.path.join(directory, "startup-timeout")
+        os.mkdir(startup_timeout_dir)
+        startup_timeout = Guest(args.qemu, args.image, startup_timeout_dir, 7, hold_first_read=True)
+        try:
+            if not startup_timeout.service.read_started.wait(timeout=5):
+                raise TimeoutError("leitura inicial para timeout não começou")
+            startup_timeout.input.sendall(b"2")
+            startup_timeout.wait(b"AXIA: QEMU screen engine", timeout=1.5)
+            startup_timeout.wait(b"AXIA: QEMU dashboard checkpoint unavailable", timeout=6)
+            startup_timeout.service.release_read.set()
+            time.sleep(1)
+            if startup_timeout.service.stats[b"W"] or startup_timeout.service.stats[b"S"]:
+                raise RuntimeError("resposta atrasada da leitura causou gravação")
+            startup_timeout.input.sendall(b"3")
+            startup_timeout.wait(b"AXIA: QEMU screen trip", timeout=3)
+        finally:
+            startup_timeout.close()
     print("AXIA: QEMU dashboard persistence, reset and failures OK")
 
 

@@ -43,6 +43,91 @@ pub enum Failure<E> {
 }
 
 #[derive(Clone, Copy)]
+enum LoadPhase {
+    Start0,
+    Read0,
+    Start1,
+    Read1,
+    Finished,
+}
+
+/// One cooperative load. Failed or completed loaders are terminal; construct a
+/// new backend and loader to retry an uncertain transport.
+pub struct Loader {
+    phase: LoadPhase,
+    first: [u8; RECORD_SIZE],
+}
+impl Default for Loader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Loader {
+    pub const fn new() -> Self {
+        Self {
+            phase: LoadPhase::Start0,
+            first: [0; RECORD_SIZE],
+        }
+    }
+
+    /// Perform at most one backend call, returning the same selection and
+    /// error policy as `storage::load`. Calls after completion return Pending.
+    pub fn poll<S: AsyncSlots>(
+        &mut self,
+        slots: &mut S,
+        now_ms: u64,
+    ) -> Poll<Result<Option<Checkpoint>, Failure<S::Error>>> {
+        let result = match self.phase {
+            LoadPhase::Start0 => slots
+                .begin(Request::Read(0), now_ms)
+                .map(|()| {
+                    self.phase = LoadPhase::Read0;
+                    None
+                })
+                .map_err(|e| Failure::Storage(Error::Io(e))),
+            LoadPhase::Start1 => slots
+                .begin(Request::Read(1), now_ms)
+                .map(|()| {
+                    self.phase = LoadPhase::Read1;
+                    None
+                })
+                .map_err(|e| Failure::Storage(Error::Io(e))),
+            LoadPhase::Read0 | LoadPhase::Read1 => match slots.poll(now_ms) {
+                Poll::Pending => Ok(None),
+                Poll::Ready(Err(e)) => Err(Failure::Storage(Error::Io(e))),
+                Poll::Ready(Ok(Response::Done)) => Err(Failure::Protocol),
+                Poll::Ready(Ok(Response::Read(data))) => {
+                    let decoded = decode(&data);
+                    if matches!(decoded, Decoded::Unsupported) {
+                        Err(Failure::Storage(Error::UnsupportedVersion))
+                    } else if matches!(self.phase, LoadPhase::Read0) {
+                        self.first = data;
+                        self.phase = LoadPhase::Start1;
+                        Ok(None)
+                    } else {
+                        select([decode(&self.first), decoded])
+                            .map(|result| Some(result.map(|(_, checkpoint)| checkpoint)))
+                            .map_err(Failure::Storage)
+                    }
+                }
+            },
+            LoadPhase::Finished => return Poll::Pending,
+        };
+        match result {
+            Ok(None) => Poll::Pending,
+            Ok(Some(checkpoint)) => {
+                self.phase = LoadPhase::Finished;
+                Poll::Ready(Ok(checkpoint))
+            }
+            Err(error) => {
+                self.phase = LoadPhase::Finished;
+                Poll::Ready(Err(error))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Phase {
     StartRead0,
     Read0,
@@ -323,6 +408,17 @@ mod tests {
         }
         panic!("cooperative write did not finish")
     }
+    fn finish_load(
+        loader: &mut Loader,
+        slots: &mut Device,
+    ) -> Result<Option<Checkpoint>, Failure<()>> {
+        for tick in 0..100 {
+            if let Poll::Ready(result) = loader.poll(slots, tick) {
+                return result;
+            }
+        }
+        panic!("cooperative load did not finish")
+    }
     fn state() -> TripState {
         TripState {
             elapsed_ms: 1_000,
@@ -391,6 +487,48 @@ mod tests {
         assert_eq!(
             writer.begin(state(), true),
             Err(BeginError::ProtocolDesynchronized)
+        );
+        assert_eq!(slots.writes, 0);
+    }
+
+    #[test]
+    fn cooperative_load_matches_sync_selection_and_stops_on_bad_response() {
+        let mut slots = Device::new();
+        assert_eq!(finish_load(&mut Loader::new(), &mut slots), Ok(None));
+        super::super::save(&mut slots, state()).unwrap();
+        let expected = load(&mut slots).unwrap();
+        assert_eq!(finish_load(&mut Loader::new(), &mut slots), Ok(expected));
+        slots.records[1][0] = 0;
+        let expected = load(&mut slots).unwrap();
+        assert!(expected.unwrap().recovered);
+        assert_eq!(finish_load(&mut Loader::new(), &mut slots), Ok(expected));
+        slots.wrong_response = true;
+        let mut loader = Loader::new();
+        assert_eq!(finish_load(&mut loader, &mut slots), Err(Failure::Protocol));
+        assert!(loader.poll(&mut slots, 100).is_pending());
+    }
+
+    #[test]
+    fn cooperative_load_rejects_unsupported_corrupt_and_ambiguous_records() {
+        let mut slots = Device::new();
+        slots.records[0][..4].copy_from_slice(b"AXTR");
+        slots.records[0][4] = 99;
+        assert_eq!(
+            finish_load(&mut Loader::new(), &mut slots),
+            Err(Failure::Storage(Error::UnsupportedVersion))
+        );
+        assert_eq!(slots.reads, 1);
+        slots.records = [[0; RECORD_SIZE]; 2];
+        assert_eq!(
+            finish_load(&mut Loader::new(), &mut slots),
+            Err(Failure::Storage(Error::Corrupt))
+        );
+        slots.records = [[0xff; RECORD_SIZE]; 2];
+        super::super::save(&mut slots, state()).unwrap();
+        slots.records[1] = slots.records[0];
+        assert_eq!(
+            finish_load(&mut Loader::new(), &mut slots),
+            Err(Failure::Storage(Error::AmbiguousGeneration))
         );
         assert_eq!(slots.writes, 0);
     }
