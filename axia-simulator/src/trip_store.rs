@@ -155,6 +155,66 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_policy_tracks_restart_uncertainty_and_explicit_reset() {
+        use axia_telemetry::trip::storage::{CheckpointWriter, Commit};
+        let directory = TestDirectory::new();
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        let mut writer = CheckpointWriter::new(storage::load(&mut store).unwrap());
+        let mut trip = Trip::new(60_000);
+        trip.observe(0, Reading::valid(60)).unwrap();
+        trip.observe(60_000, Reading::valid(60)).unwrap();
+        assert!(matches!(
+            writer.commit(&mut store, trip.snapshot()),
+            Ok(Commit::Saved(_))
+        ));
+        assert!(matches!(
+            writer.commit(&mut store, trip.snapshot()),
+            Ok(Commit::Saved(_))
+        ));
+        assert!(matches!(
+            writer.commit(&mut store, trip.snapshot()),
+            Ok(Commit::Unchanged)
+        ));
+        assert_eq!(storage::load(&mut store).unwrap().unwrap().generation, 2);
+        drop(store);
+
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        let checkpoint = storage::load(&mut store).unwrap().unwrap();
+        let mut writer = CheckpointWriter::new(Some(checkpoint));
+        trip = Trip::restore(checkpoint.state, 60_000, ResumePolicy::Unknown).unwrap();
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+        assert!(matches!(
+            writer.commit(&mut store, trip.snapshot()),
+            Ok(Commit::Saved(_))
+        ));
+        assert!(matches!(
+            writer.commit(&mut store, trip.snapshot()),
+            Ok(Commit::Unchanged)
+        ));
+        trip.reset();
+        assert_eq!(
+            writer
+                .force_commit(&mut store, trip.snapshot())
+                .unwrap()
+                .generation,
+            4
+        );
+        assert_eq!(
+            writer
+                .force_commit(&mut store, trip.snapshot())
+                .unwrap()
+                .generation,
+            5
+        );
+        drop(store);
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        assert_eq!(
+            storage::load(&mut store).unwrap().unwrap().state,
+            trip.snapshot()
+        );
+    }
+
+    #[test]
     fn truncated_file_is_reported_and_not_treated_as_empty() {
         let directory = TestDirectory::new();
         fs::write(directory.0.join("trip-0.axtr"), []).unwrap();

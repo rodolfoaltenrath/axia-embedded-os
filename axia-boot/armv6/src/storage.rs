@@ -189,22 +189,32 @@ extern "C" fn rust_main() -> ! {
     let mode = receive().expect("mode response");
     match mode {
         0 => {
-            assert!(storage::load(&mut slots).unwrap().is_none());
+            let loaded = storage::load(&mut slots).unwrap();
+            assert!(loaded.is_none());
+            let mut writer = storage::CheckpointWriter::new(loaded);
             let mut trip = Trip::new(60_000);
             trip.observe(0, Reading::valid(60)).unwrap();
             trip.observe(60_000, Reading::valid(60)).unwrap();
             assert_eq!(
-                storage::save(&mut slots, trip.snapshot())
+                writer
+                    .force_commit(&mut slots, trip.snapshot())
                     .unwrap()
                     .generation,
                 1
             );
+            assert!(writer.is_uncertain());
             trip.observe(120_000, Reading::valid(30)).unwrap();
             assert_eq!(
-                storage::save(&mut slots, trip.snapshot())
+                writer
+                    .force_commit(&mut slots, trip.snapshot())
                     .unwrap()
                     .generation,
                 2
+            );
+            assert!(!writer.is_uncertain());
+            assert_eq!(
+                writer.commit(&mut slots, trip.snapshot()),
+                Ok(storage::Commit::Unchanged)
             );
             write0(b"AXIA: QEMU storage checkpoints saved\n\0");
         }
@@ -226,15 +236,18 @@ extern "C" fn rust_main() -> ! {
                 (1, 1_000_000)
             );
             assert!(checkpoint.recovered);
+            assert!(storage::CheckpointWriter::new(Some(checkpoint)).is_uncertain());
             write0(b"AXIA: QEMU storage corrupt slot recovered\n\0");
         }
         3 => {
             let checkpoint = storage::load(&mut slots).unwrap().unwrap();
             assert_eq!(checkpoint.generation, 1);
+            let mut writer = storage::CheckpointWriter::new(Some(checkpoint));
             assert_eq!(
-                storage::save(&mut slots, checkpoint.state),
+                writer.force_commit(&mut slots, checkpoint.state),
                 Err(storage::Error::Io(TransportError::Remote))
             );
+            assert!(writer.is_uncertain());
             let recovered = storage::load(&mut slots).unwrap().unwrap();
             assert_eq!(recovered.generation, 1);
             assert!(recovered.recovered);
@@ -242,10 +255,12 @@ extern "C" fn rust_main() -> ! {
         }
         4 => {
             let checkpoint = storage::load(&mut slots).unwrap().unwrap();
+            let mut writer = storage::CheckpointWriter::new(Some(checkpoint));
             assert_eq!(
-                storage::save(&mut slots, checkpoint.state),
+                writer.force_commit(&mut slots, checkpoint.state),
                 Err(storage::Error::Io(TransportError::Remote))
             );
+            assert!(writer.is_uncertain());
             // A failed sync is uncertain. Reload instead of assuming rollback.
             let reloaded = storage::load(&mut slots).unwrap().unwrap();
             assert!((1..=2).contains(&reloaded.generation));
@@ -268,6 +283,25 @@ extern "C" fn rust_main() -> ! {
                 Err(storage::Error::Io(TransportError::InvalidData))
             );
             write0(b"AXIA: QEMU storage malformed stream rejected\n\0");
+        }
+        7 => {
+            let checkpoint = storage::load(&mut slots).unwrap().unwrap();
+            let mut writer = storage::CheckpointWriter::new(Some(checkpoint));
+            assert_eq!(
+                writer.force_commit(&mut slots, checkpoint.state),
+                Err(storage::Error::Io(TransportError::Remote))
+            );
+            assert!(writer.is_uncertain());
+            assert!(matches!(
+                writer.commit(&mut slots, checkpoint.state),
+                Ok(storage::Commit::Saved(_))
+            ));
+            assert!(!writer.is_uncertain());
+            assert_eq!(
+                writer.commit(&mut slots, checkpoint.state),
+                Ok(storage::Commit::Unchanged)
+            );
+            write0(b"AXIA: QEMU storage retry and no-op policy OK\n\0");
         }
         _ => panic!("unknown test mode"),
     }

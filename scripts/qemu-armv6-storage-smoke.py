@@ -16,6 +16,7 @@ MARKERS = [
     b"AXIA: QEMU storage sync failure reloaded",
     b"AXIA: QEMU storage read failure propagated",
     b"AXIA: QEMU storage malformed stream rejected",
+    b"AXIA: QEMU storage retry and no-op policy OK",
 ]
 
 
@@ -103,7 +104,7 @@ def run_guest(qemu, image, directory, mode):
                             path = os.path.join(directory, f"slot-{slot}.bin")
                             try:
                                 pending = open(path, "wb")
-                                if mode == 3:
+                                if mode == 3 or (mode == 7 and stats[b"W"] == 1):
                                     if pending.write(data[:12]) != 12:
                                         raise OSError("short injected write")
                                     pending.flush()
@@ -196,6 +197,9 @@ def main():
         malformed = run_guest(args.qemu, args.image, directory, 6)
         if malformed[b"R"] != 1 or malformed[b"W"] or malformed[b"S"]:
             raise RuntimeError("transporte inválido deve impedir novas operações")
+        retry = run_guest(args.qemu, args.image, directory, 7)
+        if retry[b"W"] != 2 or retry[b"S"] != 1:
+            raise RuntimeError("repetição ou supressão de escrita não foi exercitada")
     print("AXIA: QEMU storage restart and fault tests OK")
 
 

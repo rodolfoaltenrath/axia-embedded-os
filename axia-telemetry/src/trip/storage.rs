@@ -34,6 +34,72 @@ pub struct Checkpoint {
     pub generation: u64,
     /// The other slot contained a corrupt record, so redundancy was lost.
     pub recovered: bool,
+    /// Both slots contain valid records with distinct generations.
+    pub redundant: bool,
+}
+
+/// Result of a checkpoint request. Unchanged state avoids another slot write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Commit {
+    Unchanged,
+    Saved(Checkpoint),
+}
+
+/// Avoid redundant writes while keeping failed commits explicitly uncertain.
+///
+/// Construct from the result of `load`, and use with that same exclusively
+/// owned store. If a backend or another writer changes the slots independently,
+/// discard this object and load again. A single valid slot requires a write to
+/// establish redundancy even when the state itself has not changed.
+pub struct CheckpointWriter {
+    last_synced: Option<TripState>,
+    uncertain: bool,
+}
+impl CheckpointWriter {
+    pub fn new(checkpoint: Option<Checkpoint>) -> Self {
+        Self {
+            last_synced: checkpoint.map(|item| item.state),
+            uncertain: checkpoint.is_some_and(|item| !item.redundant),
+        }
+    }
+
+    /// An error or missing redundancy requires a successful write and sync
+    /// before unchanged states can be skipped again. This is not a durability probe.
+    pub fn is_uncertain(&self) -> bool {
+        self.uncertain
+    }
+
+    pub fn commit<S: Slots>(
+        &mut self,
+        slots: &mut S,
+        state: TripState,
+    ) -> Result<Commit, Error<S::Error>> {
+        if !self.uncertain && self.last_synced == Some(state) {
+            return Ok(Commit::Unchanged);
+        }
+        self.force_commit(slots, state).map(Commit::Saved)
+    }
+
+    /// Explicitly write even an unchanged state, for example on user reset.
+    pub fn force_commit<S: Slots>(
+        &mut self,
+        slots: &mut S,
+        state: TripState,
+    ) -> Result<Checkpoint, Error<S::Error>> {
+        match save(slots, state) {
+            Ok(checkpoint) => {
+                self.last_synced = Some(state);
+                self.uncertain = !checkpoint.redundant;
+                Ok(checkpoint)
+            }
+            Err(error) => {
+                // A failed write/sync might have reached storage. save() will
+                // re-read both slots on the next attempt and sync a new record.
+                self.uncertain = true;
+                Err(error)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -145,6 +211,7 @@ fn select<E>(records: [Decoded; 2]) -> Result<Option<(usize, Checkpoint)>, Error
                     state,
                     generation,
                     recovered: false,
+                    redundant: true,
                 },
             )))
         }
@@ -161,6 +228,7 @@ fn select<E>(records: [Decoded; 2]) -> Result<Option<(usize, Checkpoint)>, Error
                     state,
                     generation,
                     recovered: matches!(other, Decoded::Corrupt),
+                    redundant: false,
                 },
             )))
         }
@@ -180,6 +248,7 @@ pub fn save<S: Slots>(slots: &mut S, state: TripState) -> Result<Checkpoint, Err
         return Err(Error::InvalidState);
     }
     let selected = select(inspect(slots)?)?;
+    let redundant = selected.is_some();
     let (target, generation) = match selected {
         Some((slot, checkpoint)) => (
             1 - slot,
@@ -198,6 +267,7 @@ pub fn save<S: Slots>(slots: &mut S, state: TripState) -> Result<Checkpoint, Err
         state,
         generation,
         recovered: false,
+        redundant,
     })
 }
 
@@ -256,6 +326,81 @@ mod tests {
             complete: true,
             elapsed_complete: true,
         }
+    }
+
+    #[test]
+    fn checkpoint_writer_skips_unchanged_but_forces_and_recovers_uncertain_commits() {
+        let mut store = Memory::default();
+        let mut writer = CheckpointWriter::new(load(&mut store).unwrap());
+        let value = state(10);
+        assert!(matches!(
+            writer.commit(&mut store, value),
+            Ok(Commit::Saved(Checkpoint { generation: 1, .. }))
+        ));
+        let single = load(&mut store).unwrap().unwrap();
+        assert_eq!(single.generation, 1);
+        assert!(!single.redundant && !single.recovered);
+        assert!(writer.is_uncertain());
+        assert!(CheckpointWriter::new(Some(single)).is_uncertain());
+        assert!(matches!(
+            writer.commit(&mut store, value),
+            Ok(Commit::Saved(Checkpoint {
+                generation: 2,
+                redundant: true,
+                ..
+            }))
+        ));
+        assert!(!writer.is_uncertain());
+        assert_eq!(writer.commit(&mut store, value), Ok(Commit::Unchanged));
+        assert_eq!(
+            writer.force_commit(&mut store, value).unwrap().generation,
+            3
+        );
+
+        store.fail_after = Some(12);
+        assert_eq!(writer.force_commit(&mut store, value), Err(Error::Io(())));
+        assert!(writer.is_uncertain());
+        store.fail_after = None;
+        assert!(matches!(
+            writer.commit(&mut store, value),
+            Ok(Commit::Saved(Checkpoint { generation: 4, .. }))
+        ));
+        assert!(!writer.is_uncertain());
+        assert_eq!(writer.commit(&mut store, value), Ok(Commit::Unchanged));
+
+        store.fail_sync = true;
+        assert_eq!(writer.force_commit(&mut store, value), Err(Error::Io(())));
+        assert!(writer.is_uncertain());
+        store.fail_sync = false;
+        // The failed sync left a valid newer record visible, but it must not be
+        // assumed durable: another successful write and sync are required.
+        assert!(matches!(
+            writer.commit(&mut store, value),
+            Ok(Commit::Saved(Checkpoint { generation: 6, .. }))
+        ));
+        assert!(!writer.is_uncertain());
+    }
+
+    #[test]
+    fn checkpoint_writer_repairs_a_recovered_slot_even_when_state_is_unchanged() {
+        let mut store = Memory::default();
+        save(&mut store, state(10)).unwrap();
+        store.slots[1][0] = 0;
+        let recovered = load(&mut store).unwrap().unwrap();
+        assert!(recovered.recovered);
+        assert!(!recovered.redundant);
+        let mut writer = CheckpointWriter::new(Some(recovered));
+        assert!(writer.is_uncertain());
+        assert!(matches!(
+            writer.commit(&mut store, recovered.state),
+            Ok(Commit::Saved(Checkpoint { generation: 2, .. }))
+        ));
+        assert!(!load(&mut store).unwrap().unwrap().recovered);
+        assert!(load(&mut store).unwrap().unwrap().redundant);
+        assert_eq!(
+            writer.commit(&mut store, recovered.state),
+            Ok(Commit::Unchanged)
+        );
     }
 
     #[test]

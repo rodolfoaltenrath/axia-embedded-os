@@ -202,17 +202,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut simulation = Simulation::new();
     let mut store = store_path.as_deref().map(FileSlots::open).transpose()?;
-    if let Some(store) = &mut store {
-        if let Some(checkpoint) =
-            storage::load(store).map_err(|error| format!("falha ao carregar viagem: {error:?}"))?
-        {
-            if checkpoint.recovered {
-                eprintln!("Viagem recuperada de um checkpoint anterior; um dos registros está corrompido.");
-            }
-            simulation.trip = Trip::restore(checkpoint.state, 3_000, ResumePolicy::Unknown)
-                .map_err(|error| format!("estado de viagem inválido: {error:?}"))?;
-            eprintln!("Viagem restaurada; distância, tempo e média estão desatualizados porque o intervalo desligado é desconhecido.");
+    let checkpoint = if let Some(store) = &mut store {
+        storage::load(store).map_err(|error| format!("falha ao carregar viagem: {error:?}"))?
+    } else {
+        None
+    };
+    let mut checkpoint_writer = storage::CheckpointWriter::new(checkpoint);
+    if let Some(checkpoint) = checkpoint {
+        if checkpoint.recovered {
+            eprintln!(
+                "Viagem recuperada de um checkpoint anterior; um dos registros está corrompido."
+            );
         }
+        simulation.trip = Trip::restore(checkpoint.state, 3_000, ResumePolicy::Unknown)
+            .map_err(|error| format!("estado de viagem inválido: {error:?}"))?;
+        eprintln!("Viagem restaurada; distância, tempo e média estão desatualizados porque o intervalo desligado é desconhecido.");
     }
     let mut window = Window::new(
         "Axia — simulador de telemetria",
@@ -282,9 +286,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Key::R => {
                     simulation.reset_trip();
                     if let Some(store) = &mut store {
-                        storage::save(store, simulation.trip.snapshot()).map_err(|error| {
-                            format!("falha ao salvar reinício da viagem: {error:?}")
-                        })?;
+                        checkpoint_writer
+                            .force_commit(store, simulation.trip.snapshot())
+                            .map_err(|error| {
+                                format!("falha ao salvar reinício da viagem: {error:?}")
+                            })?;
                         let deadline = platform
                             .now_ms()
                             .checked_add(10_000)
@@ -334,7 +340,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 CHECKPOINT => {
                     if let Some(store) = &mut store {
-                        storage::save(store, simulation.trip.snapshot())
+                        checkpoint_writer
+                            .commit(store, simulation.trip.snapshot())
                             .map_err(|error| format!("falha ao salvar viagem: {error:?}"))?;
                     }
                 }
@@ -353,7 +360,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if let Some(store) = &mut store {
-        storage::save(store, simulation.trip.snapshot())
+        checkpoint_writer
+            .commit(store, simulation.trip.snapshot())
             .map_err(|error| format!("falha ao salvar viagem ao fechar: {error:?}"))?;
     }
     Ok(())

@@ -30,7 +30,7 @@ No Windows com QEMU no WSL, execute `powershell -NoProfile -ExecutionPolicy Bypa
 
 ## Bancada de checkpoints
 
-Outra imagem executa o protocolo de viagem `no_std` e se comunica por serial com um serviço de teste no Linux. O serviço cria dois arquivos em um diretório temporário e só responde com sucesso à sincronização após `fsync` no arquivo e no diretório. O teste reinicia o QEMU e verifica restauração conservadora, corrupção de um slot, escrita parcial e falhas de leitura e sincronização. O diretório de teste é removido ao final.
+Outra imagem executa o protocolo de viagem `no_std` e se comunica por serial com um serviço de teste no Linux. O serviço cria dois arquivos em um diretório temporário e só responde com sucesso à sincronização após `fsync` no arquivo e no diretório. O teste reinicia o QEMU e verifica restauração conservadora, corrupção de um slot, escrita parcial e falhas de leitura e sincronização. Também verifica que uma gravação incerta é repetida e que checkpoints iguais não geram novas escritas. O diretório de teste é removido ao final.
 
 ```sh
 cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-storage --bin axia-qemu-raspi-storage --target armv6-none-eabi --release
