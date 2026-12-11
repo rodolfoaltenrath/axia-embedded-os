@@ -7,14 +7,31 @@ use axia_telemetry::trip::storage::{Slots, RECORD_SIZE};
 
 pub struct FileSlots {
     directory: PathBuf,
+    // Keep the OS lock alive until the backend is dropped. The lock file is
+    // deliberately retained on disk so it cannot be replaced between users.
+    _lock: File,
     pending: Option<File>,
 }
 
 impl FileSlots {
     pub fn open(directory: &Path) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("trip.lock"))?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "diretório de viagem já está em uso por outra instância",
+            ),
+            std::fs::TryLockError::Error(error) => error,
+        })?;
         Ok(Self {
             directory: directory.to_owned(),
+            _lock: lock,
             pending: None,
         })
     }
@@ -50,9 +67,11 @@ impl Slots for FileSlots {
             }
             count += n;
         }
-        if count == RECORD_SIZE {
+        if count == RECORD_SIZE && !bytes[..RECORD_SIZE].iter().all(|&byte| byte == 0xff) {
             data.copy_from_slice(&bytes[..RECORD_SIZE]);
         } else {
+            // Only a missing file represents an empty slot on this backend.
+            // A present erased-looking file is damaged evidence, not absence.
             *data = [0; RECORD_SIZE];
         }
         Ok(())
@@ -102,7 +121,7 @@ mod tests {
     }
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            for name in ["trip-0.axtr", "trip-1.axtr"] {
+            for name in ["trip-0.axtr", "trip-1.axtr", "trip.lock"] {
                 let _ = fs::remove_file(self.0.join(name));
             }
             let _ = fs::remove_dir(&self.0);
@@ -152,5 +171,85 @@ mod tests {
             fs::metadata(directory.0.join("trip-0.axtr")).unwrap().len(),
             0
         );
+    }
+
+    #[test]
+    fn erased_looking_file_is_corrupt_and_never_overwritten_as_empty() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("trip-0.axtr");
+        let original = [0xff; RECORD_SIZE];
+        fs::write(&path, original).unwrap();
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        assert!(matches!(
+            storage::load(&mut store),
+            Err(storage::Error::Corrupt)
+        ));
+        assert!(matches!(
+            storage::save(&mut store, Trip::new(1_000).snapshot()),
+            Err(storage::Error::Corrupt)
+        ));
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn erased_looking_slot_reports_recovery_when_other_record_is_valid() {
+        let directory = TestDirectory::new();
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        let state = Trip::new(1_000).snapshot();
+        storage::save(&mut store, state).unwrap();
+        fs::write(directory.0.join("trip-1.axtr"), [0xff; RECORD_SIZE]).unwrap();
+        let checkpoint = storage::load(&mut store).unwrap().unwrap();
+        assert_eq!(checkpoint.state, state);
+        assert!(checkpoint.recovered);
+    }
+
+    #[test]
+    fn lock_probe_child() {
+        let Some(path) = std::env::var_os("AXIA_TRIP_LOCK_PROBE_DIR") else {
+            return;
+        };
+        let result = FileSlots::open(Path::new(&path));
+        if std::env::var_os("AXIA_TRIP_LOCK_EXPECT_BLOCKED").is_some() {
+            assert!(matches!(result, Err(ref error) if error.kind() == io::ErrorKind::WouldBlock));
+        } else if std::env::var_os("AXIA_TRIP_LOCK_EXIT_WITHOUT_DROP").is_some() {
+            assert!(result.is_ok());
+            // Termination bypasses Rust destructors; the OS must release the lock.
+            std::process::exit(0);
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn lock_prevents_concurrent_processes_and_releases_on_drop() {
+        use std::process::Command;
+        let directory = TestDirectory::new();
+        let store = FileSlots::open(&directory.0).unwrap();
+        let probe = |blocked: bool| {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .arg("--exact")
+                .arg("trip_store::tests::lock_probe_child")
+                .env("AXIA_TRIP_LOCK_PROBE_DIR", &directory.0);
+            if blocked {
+                child.env("AXIA_TRIP_LOCK_EXPECT_BLOCKED", "1");
+            } else {
+                child.env_remove("AXIA_TRIP_LOCK_EXPECT_BLOCKED");
+            }
+            assert!(child.status().unwrap().success());
+        };
+        probe(true);
+        drop(store);
+        probe(false);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("trip_store::tests::lock_probe_child")
+            .env("AXIA_TRIP_LOCK_PROBE_DIR", &directory.0)
+            .env_remove("AXIA_TRIP_LOCK_EXPECT_BLOCKED")
+            .env("AXIA_TRIP_LOCK_EXIT_WITHOUT_DROP", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(FileSlots::open(&directory.0).is_ok());
     }
 }

@@ -61,6 +61,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** protocolo `no_std` de checkpoints da viagem com duas áreas, versionamento, CRC e testes de interrupção simulada; contrato de armazenamento separado do hardware.
 - **Entregue:** qualidade independente para tempo e distância, incluindo migração conservadora dos checkpoints anteriores quando a continuidade é desconhecida.
 - **Entregue:** backend opcional de arquivos para experimentar checkpoints no simulador, com restauração conservadora, reinício persistido e teste de arquivos truncados.
+- **Entregue:** bloqueio do diretório entre processos do simulador e tratamento de arquivo existente preenchido com `0xff` como corrompido; testes verificam liberação do bloqueio após encerramento sem destrutores e recuperação pelo outro slot.
 - **Em andamento:** integrar um backend de armazenamento no dispositivo e validar durabilidade, recuperação após perda de energia e política de gravação no hardware identificado.
 - **Dependente do hardware:** integração do GPS, sensores e diagnóstico conforme documentação e medições; não presumir OBD-II.
 
