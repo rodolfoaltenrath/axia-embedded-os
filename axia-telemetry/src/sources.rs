@@ -44,9 +44,25 @@ impl<const N: usize> SourceTimeouts<N> {
 /// Source updates require an earlier reevaluation, regardless of this deadline.
 pub struct Evaluation {
     pub sample: Sample,
+    /// Selected source index per field, or None if no source is eligible.
+    pub sources: SourceIndices,
     pub next_deadline_ms: Option<u64>,
     /// The clock is absent or went backwards. Every field is unavailable.
     pub clock_error: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceIndices {
+    pub speed: Option<usize>,
+    pub rpm: Option<usize>,
+    pub engine_temp: Option<usize>,
+    pub voltage_tenths: Option<usize>,
+    pub outside_temp: Option<usize>,
+    pub distance_tenths: Option<usize>,
+    pub elapsed_seconds: Option<usize>,
+    pub average_tenths: Option<usize>,
+    pub clock: Option<usize>,
+    pub status: Option<usize>,
 }
 
 /// Each field is selected independently; lower source indexes have priority.
@@ -149,14 +165,17 @@ impl<const N: usize> Sources<N> {
         };
         let mut deadline: Option<u64> = None;
         let mut clock_error = false;
+        let mut sources = SourceIndices::default();
         macro_rules! select {
             ($selector:ident, $apply:expr) => {
                 match self.$selector.select(now_ms) {
                     Ok(Selection::Reading {
+                        source,
                         reading,
                         deadline_ms,
                         ..
                     }) => {
+                        sources.$selector = Some(source);
                         $apply(&mut sample, reading);
                         if let Some(next) = deadline_ms {
                             deadline = Some(deadline.map_or(next, |old| old.min(next)));
@@ -214,12 +233,14 @@ impl<const N: usize> Sources<N> {
                     data: Telemetry::default(),
                     captured_at_ms: CaptureTimes::default(),
                 },
+                sources: SourceIndices::default(),
                 next_deadline_ms: None,
                 clock_error: true,
             };
         }
         Evaluation {
             sample,
+            sources,
             next_deadline_ms: deadline,
             clock_error: false,
         }
@@ -275,10 +296,15 @@ mod tests {
         sources.observe(1, speed(62, 50), Some(50)).unwrap();
         let first = sources.evaluate(Some(50));
         assert_eq!(first.sample.data.speed, Reading::valid(60));
+        assert_eq!(first.sources.speed, Some(0));
+        assert_eq!(first.sources.rpm, Some(0));
         assert_eq!(first.sample.data.rpm, Reading::valid(2_000));
         assert_eq!(first.next_deadline_ms, Some(110));
         let fallback = sources.evaluate(Some(110));
         assert_eq!(fallback.sample.data.speed, Reading::valid(62));
+        assert_eq!(fallback.sources.speed, Some(1));
+        assert_eq!(fallback.sources.rpm, Some(0));
+        assert_eq!(fallback.sources.status, None);
         assert_eq!(fallback.sample.captured_at_ms.speed, Some(50));
         assert_eq!(fallback.sample.captured_at_ms.rpm, Some(10));
         assert_eq!(fallback.sample.data.status, Status::Unavailable);
@@ -427,6 +453,7 @@ mod tests {
             .unwrap();
         let invalid = sources.evaluate(Some(15));
         assert!(invalid.clock_error);
+        assert_eq!(invalid.sources, SourceIndices::default());
         assert_eq!(invalid.sample.data.speed.quality, Quality::Unavailable);
         assert_eq!(invalid.sample.data.rpm.quality, Quality::Unavailable);
         assert_eq!(invalid.next_deadline_ms, None);

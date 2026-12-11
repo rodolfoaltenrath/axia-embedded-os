@@ -201,6 +201,9 @@ struct DisplayPlatform<'a> {
     live: bool,
     paused: bool,
     reset_trip: bool,
+    primary_speed: bool,
+    backup_speed: bool,
+    source_change: bool,
     control_pending: bool,
     #[cfg(feature = "qemu-display-probe")]
     force_pending: bool,
@@ -241,6 +244,16 @@ impl Platform for DisplayPlatform<'_> {
                 }
                 b'r' | b'R' => {
                     self.reset_trip = true;
+                    self.control_pending = true;
+                }
+                b'f' | b'F' => {
+                    self.primary_speed = !self.primary_speed;
+                    self.source_change = true;
+                    self.control_pending = true;
+                }
+                b'b' | b'B' => {
+                    self.backup_speed = !self.backup_speed;
+                    self.source_change = true;
                     self.control_pending = true;
                 }
                 #[cfg(feature = "qemu-display-probe")]
@@ -359,9 +372,9 @@ impl WaitPlatform for DisplayPlatform<'_> {
     }
 }
 
-// This image has one synthetic source. Each field retains its own capture
-// time through the same bounded selector used for multiple sources.
-fn publish(sources: &mut Sources<1>, data: Telemetry, now: u64) {
+// Other simulated fields come from source 0; speed is published separately
+// so trip integration consumes the actual selected source.
+fn publish(sources: &mut Sources<2>, data: Telemetry, now: u64) {
     let at = |value| {
         Some(Timed {
             value,
@@ -372,7 +385,7 @@ fn publish(sources: &mut Sources<1>, data: Telemetry, now: u64) {
         .observe(
             0,
             Update {
-                speed: at(data.speed),
+                speed: None,
                 rpm: at(data.rpm),
                 engine_temp: Some(Timed {
                     value: data.engine_temp,
@@ -411,8 +424,34 @@ fn publish(sources: &mut Sources<1>, data: Telemetry, now: u64) {
             Some(now),
         )
         .expect("source");
-    if result.accepted != 10 {
+    if result.accepted != 9 {
         panic!("source update");
+    }
+}
+
+fn publish_speeds(sources: &mut Sources<2>, value: u16, now: u64, primary: bool, backup: bool) {
+    for (source, enabled, speed) in [(0, primary, value), (1, backup, value + 3)] {
+        let reading = if enabled {
+            Reading::valid(speed)
+        } else {
+            Reading::unavailable(speed)
+        };
+        let result = sources
+            .observe(
+                source,
+                Update {
+                    speed: Some(Timed {
+                        value: reading,
+                        captured_at_ms: now,
+                    }),
+                    ..Update::default()
+                },
+                Some(now),
+            )
+            .expect("speed source");
+        if result.accepted != 1 {
+            panic!("speed update");
+        }
     }
 }
 
@@ -459,7 +498,8 @@ extern "C" fn rust_main() -> ! {
         sample.elapsed_seconds = metrics.elapsed_seconds;
         sample.average_tenths = metrics.average_tenths;
     }
-    let mut sources = Sources::new(SourceTimeouts::uniform([5_000]));
+    let mut sources = Sources::new(SourceTimeouts::uniform([5_000, 5_000]));
+    publish_speeds(&mut sources, sample.speed.value, now, true, true);
     publish(&mut sources, sample, now);
     let initial = sources.evaluate(Some(now));
     if initial.clock_error {
@@ -477,6 +517,9 @@ extern "C" fn rust_main() -> ! {
         live: !cfg!(feature = "qemu-display-probe"),
         paused: false,
         reset_trip: false,
+        primary_speed: true,
+        backup_speed: true,
+        source_change: false,
         control_pending: false,
         #[cfg(feature = "qemu-display-probe")]
         force_pending: false,
@@ -491,6 +534,8 @@ extern "C" fn rust_main() -> ! {
     }
     write0(b"AXIA: QEMU raspi0 display ready\n\0");
     let mut sampling = true;
+    #[cfg(feature = "qemu-display-probe")]
+    let mut previous_speed_source = Some(0);
     loop {
         let now = platform.clock.sample().expect("QEMU clock").1;
         if sampling == platform.paused {
@@ -512,6 +557,11 @@ extern "C" fn rust_main() -> ! {
             }
             write0(b"AXIA: QEMU trip reset\n\0");
         }
+        if core::mem::take(&mut platform.source_change) && sampling {
+            timers
+                .arm(0, now.checked_add(1).expect("deadline"), Some(1_000))
+                .unwrap();
+        }
         if let Some(expiration) = timers.poll(now).expect("timer clock") {
             if !expiration.rescheduled {
                 panic!("timer overflow");
@@ -521,7 +571,22 @@ extern "C" fn rust_main() -> ! {
                 next.speed = Reading::valid(65 + ((now / 1_000) % 20) as u16);
                 next.rpm = Reading::valid(2_380 + ((now / 1_000) % 20) as u16 * 20);
             }
-            trip.observe(now, next.speed).expect("trip sample");
+            publish_speeds(
+                &mut sources,
+                next.speed.value,
+                now,
+                platform.primary_speed,
+                platform.backup_speed,
+            );
+            let speed = sources.evaluate(Some(now));
+            if speed.clock_error {
+                panic!("source clock");
+            }
+            trip.observe(now, speed.sample.data.speed)
+                .expect("trip sample");
+            if !platform.primary_speed || !platform.backup_speed {
+                next.status = Status::Warning;
+            }
             if platform.live {
                 let metrics = trip.metrics();
                 next.distance_tenths = metrics.distance_tenths;
@@ -547,6 +612,15 @@ extern "C" fn rust_main() -> ! {
         let selected = sources.evaluate(Some(now));
         if selected.clock_error {
             panic!("source clock");
+        }
+        #[cfg(feature = "qemu-display-probe")]
+        if selected.sources.speed != previous_speed_source {
+            previous_speed_source = selected.sources.speed;
+            match previous_speed_source {
+                Some(0) => write0(b"AXIA: QEMU speed source primary\n\0"),
+                Some(1) => write0(b"AXIA: QEMU speed source backup\n\0"),
+                _ => write0(b"AXIA: QEMU speed source unavailable\n\0"),
+            }
         }
         platform.sample = Some(selected.sample);
         let deadline = match (timers.next_deadline(), selected.next_deadline_ms) {

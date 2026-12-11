@@ -201,6 +201,24 @@ def main():
                         trip_running = capture_pixels()
                         wait_for_pixels(trip_running, False)
                         wait_for_screen(b"1", "home")
+                        with open(log_path, "rb") as reader:
+                            prior_incomplete = reader.read().count(b"AXIA: QEMU trip distance incomplete")
+                        input_conn.sendall(b"f")
+                        backups = wait_for_marker(b"AXIA: QEMU speed source backup")
+                        with open(log_path, "rb") as reader:
+                            ticks = reader.read().count(b"AXIA: QEMU telemetry update")
+                        wait_for_marker(b"AXIA: QEMU telemetry update", ticks + 1)
+                        with open(log_path, "rb") as reader:
+                            if reader.read().count(b"AXIA: QEMU trip distance incomplete") != prior_incomplete:
+                                raise RuntimeError("troca para reserva válida interrompeu a viagem")
+                        input_conn.sendall(b"b")
+                        wait_for_marker(b"AXIA: QEMU speed source unavailable")
+                        wait_for_marker(b"AXIA: QEMU trip distance incomplete", prior_incomplete)
+                        input_conn.sendall(b"b")
+                        wait_for_marker(b"AXIA: QEMU speed source backup", backups)
+                        input_conn.sendall(b"f")
+                        wait_for_marker(b"AXIA: QEMU speed source primary")
+                        print("AXIA: QEMU speed source failover and recovery OK")
                         input_conn.sendall(b"s")
                         wait_for_marker(b"AXIA: QEMU telemetry paused")
                         # Allow an in-flight sample to finish, then let its own
@@ -211,9 +229,11 @@ def main():
                         stale = speed_region(capture_pixels())
                         if stale == before:
                             raise RuntimeError("velocidade não expirou durante a interrupção")
+                        with open(log_path, "rb") as reader:
+                            incomplete_before_resume = reader.read().count(b"AXIA: QEMU trip distance incomplete")
                         input_conn.sendall(b"s")
                         wait_for_marker(b"AXIA: QEMU telemetry resumed")
-                        wait_for_marker(b"AXIA: QEMU trip distance incomplete")
+                        wait_for_marker(b"AXIA: QEMU trip distance incomplete", incomplete_before_resume)
                         deadline = time.monotonic() + 10
                         while time.monotonic() < deadline:
                             if speed_region(capture_pixels()) != stale:
