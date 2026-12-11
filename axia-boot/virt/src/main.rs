@@ -14,6 +14,10 @@ use core::{
     panic::PanicInfo,
 };
 
+#[cfg(feature = "smoke")]
+#[path = "../../stack_probe.rs"]
+mod stack_probe;
+
 // QEMU loads this ELF into RAM and enters in A32 state. This initializes only
 // the test image's stack and BSS; it is not a boot sequence for the GP-430.
 global_asm!(
@@ -25,6 +29,15 @@ global_asm!(
     .type _start, %function
 _start:
     cpsid if
+    .if {probe}
+    ldr r0, =__stack_bottom
+    ldr r1, =__stack_top
+    ldr r2, =0xa5a5a5a5
+3:
+    cmp r0, r1
+    strlo r2, [r0], #4
+    blo 3b
+    .endif
     ldr sp, =__stack_top
     ldr r0, =__bss_start
     ldr r1, =__bss_end
@@ -57,10 +70,10 @@ extern "C" {
 }
 
 // Semihosting is exclusively for QEMU test output, not a hardware driver.
-fn write0(message: &'static [u8]) {
+fn write0(message: &[u8]) {
     debug_assert_eq!(message.last(), Some(&0));
     // SAFETY: QEMU semihosting uses SVC with r0=SYS_WRITE0 and r1 pointing to
-    // a static NUL-terminated string. This image is only run with semihosting enabled.
+    // a NUL-terminated buffer, read synchronously by the test host.
     unsafe {
         asm!("svc #0x123456", inout("r0") 4u32 => _, in("r1") message.as_ptr(), options(nostack));
     }
@@ -174,6 +187,9 @@ extern "C" fn rust_main() -> ! {
             panic!("trip integration");
         }
         write0(b"AXIA: trip integration OK\n\0");
+        // SAFETY: this test painted the dedicated stack before Rust and left
+        // IRQ/FIQ masked for the whole single-core execution.
+        unsafe { stack_probe::report(low, high, b"AXIA: ARMv7-A observed stack: \0") };
     }
     write0(b"AXIA: ARMv7-A boot OK; BSS OK; render OK; navigation OK\n\0");
     #[cfg(feature = "smoke")]

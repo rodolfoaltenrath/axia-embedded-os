@@ -14,6 +14,9 @@ use core::{
     panic::PanicInfo,
 };
 
+#[path = "../../stack_probe.rs"]
+mod stack_probe;
+
 // QEMU Raspberry Pi Zero RAM test, unrelated to the GP-430 boot chain.
 global_asm!(
     r#"
@@ -24,6 +27,13 @@ global_asm!(
     .type _start, %function
 _start:
     cpsid if
+    ldr r0, =__stack_bottom
+    ldr r1, =__stack_top
+    ldr r2, =0xa5a5a5a5
+3:
+    cmp r0, r1
+    strlo r2, [r0], #4
+    blo 3b
     ldr sp, =__stack_top
     ldr r0, =__bss_start
     ldr r1, =__bss_end
@@ -50,8 +60,9 @@ extern "C" {
     static __stack_top: u8;
 }
 
-fn write0(message: &'static [u8]) {
-    // SAFETY: QEMU semihosting accepts SYS_WRITE0 and a static NUL-terminated string.
+fn write0(message: &[u8]) {
+    debug_assert_eq!(message.last(), Some(&0));
+    // SAFETY: QEMU semihosting reads the NUL-terminated buffer synchronously.
     unsafe {
         asm!("svc #0x123456", inout("r0") 4u32 => _, in("r1") message.as_ptr(), options(nostack));
     }
@@ -317,6 +328,8 @@ extern "C" fn rust_main() -> ! {
     }
     write0(b"AXIA: ARMv6 bounded timers OK\n\0");
     write0(b"AXIA: ARMv6 QEMU timer expiry OK\n\0");
+    // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
+    unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
     exit(true)
 }

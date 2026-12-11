@@ -4,6 +4,8 @@ Este programa `no_std` é uma imagem ELF para a máquina virtual QEMU `virt`, pr
 
 O carregador ELF do QEMU coloca a imagem na RAM. O ponto de entrada em assembly A32 desabilita interrupções, define a pilha e limpa `.bss`, antes de chamar o Rust. O núcleo renderiza em RGB565 para memória, permanece ocioso e processa um comando de navegação. O teste valida um campo `.bss` deliberadamente preenchido antes da limpeza e verifica a alteração do framebuffer. As seções `.text`, `.data`, `.bss` e pilha são definidas em `virt.ld` somente para essa máquina virtual.
 
+Com `smoke`, a inicialização também marca a pilha e a saída inclui `AXIA: ARMv7-A observed stack: ... bytes`. Essa profundidade reflete apenas os caminhos executados até a leitura; regiões reservadas sem escrita, marcas iguais ao padrão e trabalho posterior podem não aparecer. Não é limite máximo nem detecção completa de estouro. A imagem sem `smoke` não executa a marcação.
+
 ```sh
 rustup target add armv7a-none-eabi
 cargo build -p axia-boot-virt --features smoke --target armv7a-none-eabi --release

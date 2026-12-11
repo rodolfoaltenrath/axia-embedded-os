@@ -11,6 +11,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Em andamento:** ampliar a cobertura das plataformas bare metal e automatizar as verificações de todos os alvos suportados.
 - **Em andamento:** workflow de CI para Windows e bancadas ARM no QEMU; falta validar a primeira execução no GitHub.
 - **Entregue:** relatório reproduzível de seções ELF das três bancadas e verificações de alinhamento e limites das imagens ARMv6 e ARMv7-A.
+- **Entregue:** observação da profundidade de pilha nas bancadas QEMU ARMv6 e ARMv7-A por preenchimento e leitura do ponteiro; valores limitados aos cenários executados.
 - **Planejado:** versões mínimas de ferramentas, builds reproduzíveis, medição de uso máximo de pilha e consumo de memória no dispositivo.
 
 ## 2. Núcleo e inicialização
