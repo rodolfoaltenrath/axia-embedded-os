@@ -239,6 +239,28 @@ extern "C" fn rust_main() -> ! {
         panic!("counter backwards");
     }
     write0(b"AXIA: ARMv6 counter wrap and expiry OK\n\0");
+    let mut sources = axia_telemetry::arbitrate::Selector::<u16, 2>::new([10, 100]);
+    let reading = |value, captured_at_ms| axia_telemetry::aggregate::Timed {
+        value: axia_telemetry::Reading::valid(value),
+        captured_at_ms,
+    };
+    sources.observe(1, reading(30, 1), Some(1)).unwrap();
+    sources.observe(0, reading(40, 2), Some(2)).unwrap();
+    if !matches!(
+        sources.select(Some(2)),
+        Ok(axia_telemetry::arbitrate::Selection::Reading { source: 0, .. })
+    ) || sources.select(Some(12)) != Ok(axia_telemetry::arbitrate::Selection::Unavailable)
+    {
+        panic!("source selection");
+    }
+    sources.observe(1, reading(31, 13), Some(13)).unwrap();
+    if !matches!(
+        sources.select(Some(13)),
+        Ok(axia_telemetry::arbitrate::Selection::Reading { source: 1, .. })
+    ) {
+        panic!("source recovery");
+    }
+    write0(b"AXIA: ARMv6 source selection OK\n\0");
     // QEMU's virtual timer advances even with the startup's IRQ/FIQ mask.
     // The external smoke test timeout bounds this experiment; this polling
     // loop is not a general solution for missed counter wraps or CPU sleep.

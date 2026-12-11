@@ -51,7 +51,8 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** validação de data e hora civil, incluindo anos bissextos, antes da exibição; amostras corrigidas precisam de um novo horário de aquisição.
 - **Entregue:** manutenção do maior horário observado após regressão ou ausência de relógio e rejeição de valores conflitantes que reutilizem o mesmo instante de captura, com verificação até a renderização.
 - **Entregue:** agregação `no_std` de atualizações parciais, preservando horários por campo e rejeitando horários duplicados, antigos, futuros ou com relógio indisponível/regressivo; integração testada com expiração no núcleo.
-- **Planejado:** arbitragem entre fontes concorrentes, tratamento de falhas de dispositivos e limites plausíveis baseados em especificações verificadas.
+- **Entregue:** seletor `no_std` por campo, com prioridade configurável, idade por fonte e transição conservadora para uma reserva; integração com o núcleo verificada em testes e lógica exercitada na bancada ARMv6.
+- **Em andamento:** integrar o seletor às fontes reais e à composição de todos os campos; definir prioridade, tratamento de falhas e limites plausíveis com base em evidências dos dispositivos.
 - **Entregue:** modelo de viagem `no_std` com cálculo de distância, tempo e média, reinício no simulador, detecção de lacunas e captura/restauração tipada do estado.
 - **Entregue:** leituras conflitantes de velocidade no mesmo instante invalidam a continuidade da distância e impedem integrar o intervalo ambíguo; a marcação de qualidade é preservada no estado de viagem.
 - **Em andamento:** validar o modelo em cenários adicionais e definir a política de continuidade com fontes reais.

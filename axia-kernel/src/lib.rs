@@ -564,6 +564,73 @@ mod tests {
         assert_eq!(fresh_checksum, restored);
     }
     #[test]
+    fn source_handoff_never_revalidates_an_older_speed() {
+        use axia_telemetry::{
+            aggregate::Timed,
+            arbitrate::{Selection, Selector},
+            CaptureTimes, Sample,
+        };
+        let mut selector = Selector::<u16, 2>::new([100, 1_000]);
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 1_000);
+        let timed = |value, captured_at_ms| Timed {
+            value: Reading::valid(value),
+            captured_at_ms,
+        };
+        selector.observe(1, timed(30, 1), Some(1)).unwrap();
+        selector.observe(0, timed(40, 10), Some(10)).unwrap();
+        let make_sample = |selection| {
+            let (speed, time) = match selection {
+                Selection::Reading { reading, .. } => (reading.value, Some(reading.captured_at_ms)),
+                Selection::Unavailable => (Reading::unavailable(0), None),
+            };
+            Sample {
+                data: Telemetry {
+                    speed,
+                    ..Telemetry::default()
+                },
+                captured_at_ms: CaptureTimes {
+                    speed: time,
+                    ..CaptureTimes::default()
+                },
+            }
+        };
+        platform.inner.now = Some(10);
+        let selected = selector.select(Some(10)).unwrap();
+        let deadline = match selected {
+            Selection::Reading { deadline_ms, .. } => deadline_ms,
+            Selection::Unavailable => panic!("expected preferred source"),
+        };
+        assert_eq!(deadline, Some(110));
+        platform.inner.sample = Some(make_sample(selected));
+        let initial = kernel
+            .drive_once_until(&mut platform, deadline)
+            .unwrap()
+            .iteration;
+        assert_eq!(initial.next_telemetry_deadline_ms, Some(1_010));
+        assert_eq!(platform.deadline, Some(110));
+        let initial_pixels = platform.inner.pixels;
+
+        // The preferred source expires at 110. The backup is still within its
+        // own age limit, but is older than the value already published.
+        platform.inner.now = Some(110);
+        let unavailable = selector.select(Some(110)).unwrap();
+        assert_eq!(unavailable, Selection::Unavailable);
+        platform.inner.sample = Some(make_sample(unavailable));
+        let expired = kernel.run_once(&mut platform).unwrap();
+        assert!(expired.rendered && expired.presented);
+        assert_eq!(expired.next_telemetry_deadline_ms, None);
+        assert_ne!(platform.inner.pixels, initial_pixels);
+
+        selector.observe(1, timed(31, 111), Some(111)).unwrap();
+        platform.inner.now = Some(111);
+        platform.inner.sample = Some(make_sample(selector.select(Some(111)).unwrap()));
+        let recovered = kernel.run_once(&mut platform).unwrap();
+        assert!(recovered.rendered && recovered.presented);
+        assert_eq!(recovered.next_telemetry_deadline_ms, Some(1_111));
+    }
+
+    #[test]
     fn platform_delivers_independent_sensor_deadlines() {
         use axia_telemetry::{CaptureTimes, Sample, Status};
         let data = Telemetry {

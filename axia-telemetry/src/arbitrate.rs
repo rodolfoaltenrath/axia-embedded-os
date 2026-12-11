@@ -1,0 +1,234 @@
+//! Select one reading from independently timestamped sources of the same field.
+//!
+//! Slot order is priority order; this module does not decide which physical
+//! sensors are trustworthy, compare plausibility, or synchronize producers.
+//! All times must share the receiving platform's monotonic epoch.
+use crate::{aggregate::Timed, Quality, Reading};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidSource,
+    ClockUnavailable,
+    ClockWentBackwards,
+    FutureCapture,
+    OldOrDuplicateCapture,
+}
+
+/// The caller must propagate `Unavailable` or a clock error as an unavailable
+/// field; retaining the previously selected value would hide a source failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection<T: Copy> {
+    Reading {
+        source: usize,
+        reading: Timed<Reading<T>>,
+        /// Re-evaluate at this time, or earlier on a source update.
+        deadline_ms: Option<u64>,
+    },
+    Unavailable,
+}
+
+/// Bounded selector for a single field. Lower slot numbers have priority.
+/// A fallback must have a strictly newer capture than the last published value;
+/// otherwise it waits for another sample instead of moving time backwards.
+pub struct Selector<T: Copy + PartialEq, const N: usize> {
+    sources: [Option<Timed<Reading<T>>>; N],
+    max_age_ms: [u64; N],
+    last_now_ms: Option<u64>,
+    published_at_ms: Option<u64>,
+    selected: Option<(usize, Timed<Reading<T>>)>,
+}
+
+impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
+    pub const fn new(max_age_ms: [u64; N]) -> Self {
+        Self {
+            sources: [None; N],
+            max_age_ms,
+            last_now_ms: None,
+            published_at_ms: None,
+            selected: None,
+        }
+    }
+
+    fn check_clock(&mut self, now_ms: Option<u64>) -> Result<u64, Error> {
+        let Some(now) = now_ms else {
+            self.selected = None;
+            return Err(Error::ClockUnavailable);
+        };
+        if self.last_now_ms.is_some_and(|last| now < last) {
+            self.selected = None;
+            return Err(Error::ClockWentBackwards);
+        }
+        self.last_now_ms = Some(now);
+        Ok(now)
+    }
+
+    /// Store a source update, including explicit unavailable or invalid data.
+    /// Rejected captures never replace that source's latest accepted capture.
+    pub fn observe(
+        &mut self,
+        source: usize,
+        reading: Timed<Reading<T>>,
+        now_ms: Option<u64>,
+    ) -> Result<(), Error> {
+        if source >= N {
+            return Err(Error::InvalidSource);
+        }
+        let now = self.check_clock(now_ms)?;
+        if reading.captured_at_ms > now {
+            return Err(Error::FutureCapture);
+        }
+        let slot = &mut self.sources[source];
+        if slot.is_some_and(|old| reading.captured_at_ms <= old.captured_at_ms) {
+            return Err(Error::OldOrDuplicateCapture);
+        }
+        *slot = Some(reading);
+        Ok(())
+    }
+
+    /// Select the highest-priority valid, unexpired, publishable capture.
+    /// An unchanged selection may be returned again with its original time.
+    /// Call on every source update and by the returned deadline. On an error,
+    /// propagate unavailable and require a newer capture before recovery.
+    pub fn select(&mut self, now_ms: Option<u64>) -> Result<Selection<T>, Error> {
+        let now = self.check_clock(now_ms)?;
+        for (source, item) in self.sources.iter().enumerate() {
+            let Some(reading) = *item else { continue };
+            if reading.value.quality != Quality::Valid
+                || now - reading.captured_at_ms >= self.max_age_ms[source]
+            {
+                continue;
+            }
+            let unchanged = self.selected == Some((source, reading));
+            if self.published_at_ms.is_some_and(|old| {
+                reading.captured_at_ms < old || (reading.captured_at_ms == old && !unchanged)
+            }) {
+                continue;
+            }
+            self.published_at_ms = Some(reading.captured_at_ms);
+            self.selected = Some((source, reading));
+            return Ok(Selection::Reading {
+                source,
+                reading,
+                deadline_ms: reading.captured_at_ms.checked_add(self.max_age_ms[source]),
+            });
+        }
+        self.selected = None;
+        Ok(Selection::Unavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reading(value: u16, time: u64) -> Timed<Reading<u16>> {
+        Timed {
+            value: Reading::valid(value),
+            captured_at_ms: time,
+        }
+    }
+
+    #[test]
+    fn priority_failover_and_recovery_preserve_capture_times() {
+        let mut selector = Selector::<u16, 2>::new([100, 200]);
+        selector.observe(0, reading(40, 10), Some(10)).unwrap();
+        assert!(matches!(
+            selector.select(Some(10)),
+            Ok(Selection::Reading {
+                source: 0,
+                deadline_ms: Some(110),
+                ..
+            })
+        ));
+        selector.observe(1, reading(42, 50), Some(50)).unwrap();
+        assert!(matches!(
+            selector.select(Some(50)),
+            Ok(Selection::Reading { source: 0, .. })
+        ));
+        assert_eq!(
+            selector.select(Some(110)),
+            Ok(Selection::Reading {
+                source: 1,
+                reading: reading(42, 50),
+                deadline_ms: Some(250)
+            })
+        );
+        selector.observe(0, reading(41, 120), Some(120)).unwrap();
+        assert!(matches!(
+            selector.select(Some(120)),
+            Ok(Selection::Reading { source: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn old_fallback_and_clock_recovery_require_fresh_capture() {
+        let mut selector = Selector::<u16, 2>::new([100, 1000]);
+        selector.observe(1, reading(10, 1), Some(1)).unwrap();
+        selector.observe(0, reading(20, 5), Some(5)).unwrap();
+        assert!(matches!(
+            selector.select(Some(5)),
+            Ok(Selection::Reading { source: 0, .. })
+        ));
+        selector
+            .observe(
+                0,
+                Timed {
+                    value: Reading::unavailable(0),
+                    captured_at_ms: 6,
+                },
+                Some(6),
+            )
+            .unwrap();
+        assert_eq!(selector.select(Some(6)), Ok(Selection::Unavailable));
+        selector.observe(1, reading(11, 7), Some(7)).unwrap();
+        assert!(matches!(
+            selector.select(Some(7)),
+            Ok(Selection::Reading { source: 1, .. })
+        ));
+        assert_eq!(selector.select(None), Err(Error::ClockUnavailable));
+        assert_eq!(selector.select(Some(6)), Err(Error::ClockWentBackwards));
+        assert_eq!(selector.select(Some(7)), Ok(Selection::Unavailable));
+        selector.observe(1, reading(12, 8), Some(8)).unwrap();
+        assert!(matches!(
+            selector.select(Some(8)),
+            Ok(Selection::Reading { source: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_updates_without_poisoning_sources() {
+        let mut selector = Selector::<u16, 1>::new([10]);
+        assert_eq!(
+            selector.observe(1, reading(1, 0), Some(0)),
+            Err(Error::InvalidSource)
+        );
+        assert_eq!(
+            selector.observe(0, reading(1, 10), Some(9)),
+            Err(Error::FutureCapture)
+        );
+        selector.observe(0, reading(2, 9), Some(9)).unwrap();
+        assert_eq!(
+            selector.observe(0, reading(3, 9), Some(9)),
+            Err(Error::OldOrDuplicateCapture)
+        );
+        assert_eq!(
+            selector.observe(0, reading(3, 8), Some(9)),
+            Err(Error::OldOrDuplicateCapture)
+        );
+        assert!(matches!(
+            selector.select(Some(9)),
+            Ok(Selection::Reading {
+                reading: Timed {
+                    value: Reading { value: 2, .. },
+                    ..
+                },
+                ..
+            })
+        ));
+        assert_eq!(selector.select(Some(19)), Ok(Selection::Unavailable));
+        assert_eq!(
+            Selector::<u8, 0>::new([]).select(Some(0)),
+            Ok(Selection::Unavailable)
+        );
+    }
+}
