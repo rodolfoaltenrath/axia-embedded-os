@@ -56,6 +56,45 @@ pub enum PixelFormat {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Color(pub u8, pub u8, pub u8);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskError {
+    InvalidStride,
+    DimensionsOverflow,
+    BufferTooSmall,
+}
+
+// Pixel-center coverage of a rectangle whose quarter-circle corners have the
+// same radius. Coordinates and extents use i64 to accommodate extreme inputs.
+fn rounded_contains(x: i64, y: i64, bounds: (i64, i64, i64, i64), radius: u32) -> bool {
+    let (left, top, right, bottom) = bounds;
+    if x < left || x >= right || y < top || y >= bottom {
+        return false;
+    }
+    if radius == 0 {
+        return true;
+    }
+    let r = i64::from(radius);
+    let px = x * 2 + 1;
+    let py = y * 2 + 1;
+    let dx = if px < (left + r) * 2 {
+        (left + r) * 2 - px
+    } else if px > (right - r) * 2 {
+        px - (right - r) * 2
+    } else {
+        0
+    } as u64;
+    let dy = if py < (top + r) * 2 {
+        (top + r) * 2 - py
+    } else if py > (bottom - r) * 2 {
+        py - (bottom - r) * 2
+    } else {
+        0
+    } as u64;
+    let diameter = u64::from(radius) * 2;
+    // Each square fits u64; subtracting avoids overflow in the sum.
+    dy <= diameter && dx <= diameter && dx * dx <= diameter * diameter - dy * dy
+}
+
 pub struct Framebuffer<'a> {
     data: &'a mut [u8],
     width: u32,
@@ -195,6 +234,90 @@ impl<'a> Framebuffer<'a> {
             }
         }
     }
+    /// Fill a rectangle with circular corners. Radius is clamped to half the
+    /// width and height. Pixel centers define the corner coverage.
+    pub fn fill_rounded(&mut self, rect: Rect, radius: u32, color: Color) {
+        self.rounded(rect, radius, None, color);
+    }
+
+    /// Draw the inside border of a rounded rectangle. A thickness of zero is
+    /// a no-op; a thickness covering the interior fills the entire shape.
+    pub fn stroke_rounded(&mut self, rect: Rect, radius: u32, thickness: u32, color: Color) {
+        if thickness != 0 {
+            self.rounded(rect, radius, Some(thickness), color);
+        }
+    }
+
+    fn rounded(&mut self, rect: Rect, radius: u32, thickness: Option<u32>, color: Color) {
+        let clipped = self.clip.intersect(rect);
+        let left = i64::from(rect.x);
+        let top = i64::from(rect.y);
+        let right = left + i64::from(rect.w);
+        let bottom = top + i64::from(rect.h);
+        let outer = (left, top, right, bottom);
+        let radius = radius.min(rect.w / 2).min(rect.h / 2);
+        let inner = thickness.and_then(|thickness| {
+            let inset = i64::from(thickness);
+            let inner = (left + inset, top + inset, right - inset, bottom - inset);
+            if inner.0 >= inner.2 || inner.1 >= inner.3 {
+                None
+            } else {
+                Some((inner, radius.saturating_sub(thickness)))
+            }
+        });
+        let end_y = i64::from(clipped.y) + i64::from(clipped.h);
+        let end_x = i64::from(clipped.x) + i64::from(clipped.w);
+        for y in i64::from(clipped.y)..end_y {
+            for x in i64::from(clipped.x)..end_x {
+                if rounded_contains(x, y, outer, radius)
+                    && !inner.is_some_and(|(bounds, radius)| rounded_contains(x, y, bounds, radius))
+                {
+                    self.pixel(x as i32, y as i32, color);
+                }
+            }
+        }
+    }
+
+    /// Composite an 8-bit alpha mask (for example, an icon) at `(x, y)`.
+    /// `stride` is measured in bytes. Validates the entire mask before any
+    /// pixel is changed, including when the destination is clipped away.
+    pub fn blit_mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: (u32, u32),
+        stride: usize,
+        mask: &[u8],
+        color: Color,
+    ) -> Result<(), MaskError> {
+        let (width, height) = size;
+        let width_usize = usize::try_from(width).map_err(|_| MaskError::DimensionsOverflow)?;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if stride < width_usize {
+            return Err(MaskError::InvalidStride);
+        }
+        let rows = usize::try_from(height - 1).map_err(|_| MaskError::DimensionsOverflow)?;
+        let needed = rows
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(width_usize))
+            .ok_or(MaskError::DimensionsOverflow)?;
+        if mask.len() < needed {
+            return Err(MaskError::BufferTooSmall);
+        }
+        let region = self.clip.intersect(Rect::new(x, y, width, height));
+        let start_x = i64::from(region.x);
+        let start_y = i64::from(region.y);
+        for py in start_y..start_y + i64::from(region.h) {
+            let row = (py - i64::from(y)) as usize * stride;
+            for px in start_x..start_x + i64::from(region.w) {
+                let alpha = mask[row + (px - i64::from(x)) as usize];
+                self.blend_pixel(px as i32, py as i32, color, alpha);
+            }
+        }
+        Ok(())
+    }
     /// Draw a clipped Bresenham line. Work is bounded by the clip's extent,
     /// even when endpoints are far outside the framebuffer.
     pub fn line(&mut self, x: i32, y: i32, x1: i32, y1: i32, c: Color) {
@@ -273,6 +396,125 @@ impl<'a> Framebuffer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_fill_and_border_match_reference_pixels() {
+        let mut filled = [0u8; 6 * 6 * 2];
+        let mut border = [0u8; 6 * 6 * 2];
+        Framebuffer::new(&mut filled, 6, 6, 12, PixelFormat::Rgb565)
+            .unwrap()
+            .fill_rounded(Rect::new(0, 0, 6, 6), 2, Color(255, 255, 255));
+        Framebuffer::new(&mut border, 6, 6, 12, PixelFormat::Rgb565)
+            .unwrap()
+            .stroke_rounded(Rect::new(0, 0, 6, 6), 2, 1, Color(255, 255, 255));
+        let expected_fill = [".####.", "######", "######", "######", "######", ".####."];
+        let expected_border = [".####.", "#....#", "#....#", "#....#", "#....#", ".####."];
+        for y in 0..6 {
+            for x in 0..6 {
+                let index = (y * 6 + x) * 2;
+                assert_eq!(filled[index] == 255, expected_fill[y].as_bytes()[x] == b'#');
+                assert_eq!(
+                    border[index] == 255,
+                    expected_border[y].as_bytes()[x] == b'#'
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_shapes_clip_and_handle_degenerate_and_extreme_sizes() {
+        let mut bytes = [0u8; 5 * 5 * 2];
+        let mut fb = Framebuffer::new(&mut bytes, 5, 5, 10, PixelFormat::Rgb565).unwrap();
+        fb.set_clip(Rect::new(1, 1, 3, 3));
+        fb.fill_rounded(Rect::new(0, 0, 5, 5), u32::MAX, Color(255, 0, 0));
+        fb.stroke_rounded(
+            Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX),
+            u32::MAX,
+            u32::MAX,
+            Color(255, 255, 255),
+        );
+        fb.stroke_rounded(Rect::new(0, 0, 5, 5), 2, 0, Color(255, 255, 255));
+        fb.fill_rounded(
+            Rect::new(i32::MAX, i32::MAX, u32::MAX, u32::MAX),
+            u32::MAX,
+            Color(255, 255, 255),
+        );
+        assert_eq!(&bytes[..2], &[0, 0]);
+        assert_eq!(&bytes[(2 * 5 + 2) * 2..(2 * 5 + 2) * 2 + 2], &[255, 255]);
+    }
+
+    #[test]
+    fn clipped_rounded_shapes_match_unclipped_rasters() {
+        let color = Color(255, 255, 255);
+        for width in 1..=7 {
+            for height in 1..=7 {
+                for radius in 0..=5 {
+                    for thickness in [0, 1, 3, 10] {
+                        let mut full = [0u8; 7 * 7 * 2];
+                        let mut clipped = full;
+                        let rect = Rect::new(-1, 1, width, height);
+                        let mut a =
+                            Framebuffer::new(&mut full, 7, 7, 14, PixelFormat::Rgb565).unwrap();
+                        let mut b =
+                            Framebuffer::new(&mut clipped, 7, 7, 14, PixelFormat::Rgb565).unwrap();
+                        b.set_clip(Rect::new(2, 2, 3, 3));
+                        if thickness == 0 {
+                            a.fill_rounded(rect, radius, color);
+                            b.fill_rounded(rect, radius, color);
+                        } else {
+                            a.stroke_rounded(rect, radius, thickness, color);
+                            b.stroke_rounded(rect, radius, thickness, color);
+                        }
+                        for y in 0..7 {
+                            for x in 0..7 {
+                                let index = (y * 7 + x) * 2;
+                                let expected = if (2..5).contains(&x) && (2..5).contains(&y) {
+                                    full[index]
+                                } else {
+                                    0
+                                };
+                                assert_eq!(
+                                    clipped[index], expected,
+                                    "{width}x{height} r={radius} t={thickness} ({x},{y})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_mask_clips_blends_and_rejects_invalid_sources_before_drawing() {
+        let mut bytes = [0u8; 3 * 2 * 4];
+        let mut fb = Framebuffer::new(&mut bytes, 3, 2, 12, PixelFormat::Xrgb8888).unwrap();
+        fb.fill(Rect::new(0, 0, 3, 2), Color(0, 0, 255));
+        fb.set_clip(Rect::new(0, 0, 2, 2));
+        let mask = [0, 128, 255, 9, 9, 255, 0, 128];
+        fb.blit_mask(-1, 0, (3, 2), 5, &mask, Color(255, 0, 0))
+            .unwrap();
+        assert_eq!(&fb.data[0..4], &[127, 0, 128, 0]);
+        assert_eq!(&fb.data[4..8], &[0, 0, 255, 0]);
+        assert_eq!(&fb.data[8..12], &[255, 0, 0, 0]);
+        assert_eq!(&fb.data[12..16], &[255, 0, 0, 0]);
+        assert_eq!(&fb.data[16..20], &[127, 0, 128, 0]);
+        let before = fb.data.to_vec();
+        assert_eq!(
+            fb.blit_mask(0, 0, (3, 2), 2, &mask, Color(1, 2, 3)),
+            Err(MaskError::InvalidStride)
+        );
+        assert_eq!(
+            fb.blit_mask(100, 100, (3, 2), 5, &mask[..7], Color(1, 2, 3)),
+            Err(MaskError::BufferTooSmall)
+        );
+        assert_eq!(
+            fb.blit_mask(0, 0, (1, 2), usize::MAX, &mask, Color(1, 2, 3)),
+            Err(MaskError::DimensionsOverflow)
+        );
+        assert_eq!(fb.blit_mask(0, 0, (3, 0), 0, &[], Color(1, 2, 3)), Ok(()));
+        assert_eq!(fb.data, before);
+    }
     #[test]
     fn clipping_and_stride() {
         let mut bytes = [0xaa; 32];

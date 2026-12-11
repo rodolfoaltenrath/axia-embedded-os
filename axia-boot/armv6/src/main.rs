@@ -199,6 +199,18 @@ extern "C" fn rust_main() -> ! {
         panic!("clipped primitives");
     }
     write0(b"AXIA: ARMv6 clipped primitives OK\n\0");
+    let mut shape = [0u8; 4 * 4 * 2];
+    {
+        let mut fb = Framebuffer::new(&mut shape, 4, 4, 8, PixelFormat::Rgb565).unwrap();
+        fb.fill_rounded(Rect::new(0, 0, 4, 4), 2, axia_render::Color(255, 255, 255));
+        fb.stroke_rounded(Rect::new(0, 0, 4, 4), 2, 1, axia_render::Color(255, 0, 0));
+        fb.blit_mask(0, 0, (1, 1), 1, &[255], axia_render::Color(0, 255, 0))
+            .unwrap();
+    }
+    if shape[..2] != [0xe0, 0x07] || shape[2..4] != [0, 0xf8] || shape[10..12] != [0xff, 0xff] {
+        panic!("rounded primitives or alpha mask");
+    }
+    write0(b"AXIA: ARMv6 rounded primitives and mask OK\n\0");
     let touch = axia_hal::touch::TouchMapper::new(
         axia_hal::touch::Axis {
             start: 4000,

@@ -137,7 +137,7 @@ pub fn render_recovery(fb: &mut Framebuffer<'_>, viewport: Rect, retry_available
         p.gray,
     );
     p.rect(14, 158, 452, 1, p.dim);
-    p.rect(16, 171, 6, 6, p.red);
+    p.rounded_rect(16, 171, 6, 6, 2, p.red);
     p.text(30, 170, "SISTEMA EM ALERTA", 10, p.gray);
     fb.set_clip(previous);
 }
@@ -400,6 +400,12 @@ impl<'a, 'b> Painter<'a, 'b> {
     }
     fn rect(&mut self, x: i32, y: i32, w: u32, h: u32, c: Color) {
         self.fb.fill(self.mapped_rect(x, y, w, h), c);
+    }
+    fn rounded_rect(&mut self, x: i32, y: i32, w: u32, h: u32, radius: u32, c: Color) {
+        let bounds = self.mapped_rect(x, y, w, h);
+        let scaled_radius =
+            (u64::from(radius) * self.layout.scale as u64 / 1024).min(u64::from(u32::MAX)) as u32;
+        self.fb.fill_rounded(bounds, scaled_radius, c);
     }
     fn text(&mut self, x: i32, y: i32, text: &str, size: u32, c: Color) {
         let mut pen = x * 64;
