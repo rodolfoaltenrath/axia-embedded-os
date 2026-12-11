@@ -4,7 +4,7 @@
 #[cfg(not(axia_qemu_armv6))]
 compile_error!("axia-qemu-armv6 requires --target armv6-none-eabi");
 
-use axia_hal::{Input, Platform};
+use axia_hal::{clock::CounterClock, Input, Platform};
 use axia_kernel::Kernel;
 use axia_render::{Framebuffer, PixelFormat, Rect};
 use axia_telemetry::Sample;
@@ -70,6 +70,8 @@ fn exit(success: bool) -> ! {
 struct MemoryPlatform<'a> {
     pixels: &'a mut [u8],
     input: Option<Input>,
+    telemetry: Option<Sample>,
+    clock: Option<CounterClock>,
 }
 impl Platform for MemoryPlatform<'_> {
     type PresentError = Infallible;
@@ -77,10 +79,14 @@ impl Platform for MemoryPlatform<'_> {
         self.input.take()
     }
     fn take_telemetry(&mut self) -> Option<Sample> {
-        None
+        self.telemetry.take()
     }
     fn monotonic_ms(&mut self) -> Option<u64> {
-        None
+        let clock = self.clock.as_mut()?;
+        // SAFETY: this image only runs on QEMU raspi0, whose emulated system
+        // timer exposes a 32-bit, read-only counter at this address.
+        let raw = unsafe { core::ptr::read_volatile(0x2000_3004 as *const u32) };
+        clock.sample(raw).ok()
     }
     fn framebuffer(&mut self) -> Framebuffer<'_> {
         Framebuffer::new(
@@ -108,6 +114,8 @@ extern "C" fn rust_main() -> ! {
     let mut platform = MemoryPlatform {
         pixels,
         input: None,
+        telemetry: None,
+        clock: None,
     };
     let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
     let first = kernel.run_once(&mut platform).unwrap();
@@ -231,6 +239,48 @@ extern "C" fn rust_main() -> ! {
         panic!("counter backwards");
     }
     write0(b"AXIA: ARMv6 counter wrap and expiry OK\n\0");
+    // QEMU's virtual timer advances even with the startup's IRQ/FIQ mask.
+    // The external smoke test timeout bounds this experiment; this polling
+    // loop is not a general solution for missed counter wraps or CPU sleep.
+    platform.clock = Some(CounterClock::new(32, 1_000_000, 10_000_000).unwrap());
+    let captured = platform.monotonic_ms().unwrap();
+    platform.telemetry = Some(Sample::uniform(
+        axia_telemetry::Telemetry {
+            speed: axia_telemetry::Reading::valid(42),
+            ..axia_telemetry::Telemetry::default()
+        },
+        Some(captured),
+    ));
+    let mut timed_kernel =
+        Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 250);
+    let fresh = timed_kernel.run_once(&mut platform).unwrap();
+    if !fresh.received_telemetry || !fresh.rendered || !fresh.presented {
+        panic!("timer initial render");
+    }
+    let deadline = fresh.next_telemetry_deadline_ms.unwrap();
+    if deadline != captured + 250 {
+        panic!("timer deadline");
+    }
+    let fresh_pixels = checksum(platform.pixels);
+    let mut reached = false;
+    for _ in 0..10_000_000 {
+        if platform.monotonic_ms().unwrap() >= deadline {
+            reached = true;
+            break;
+        }
+    }
+    if !reached {
+        panic!("timer did not advance");
+    }
+    let expired = timed_kernel.run_once(&mut platform).unwrap();
+    if !expired.rendered
+        || !expired.presented
+        || expired.next_telemetry_deadline_ms.is_some()
+        || checksum(platform.pixels) == fresh_pixels
+    {
+        panic!("timer expiry");
+    }
+    write0(b"AXIA: ARMv6 QEMU timer expiry OK\n\0");
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
     exit(true)
 }

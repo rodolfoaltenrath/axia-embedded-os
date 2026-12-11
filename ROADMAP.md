@@ -22,6 +22,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** contrato de espera por trabalho e prazo de telemetria, laço de execução por iteração e testes de despertar e expiração com SysTick periódico na bancada Cortex-M3; a espera atômica é responsabilidade da plataforma e o contador de interrupções é apenas experimental.
 - **Entregue:** contadores limitados de iterações, entradas, telemetria, renderização, apresentação e espera, incluindo falhas; consulta no simulador e teste na bancada ARMv6.
 - **Entregue:** extensão aritmética `no_std` de contador crescente com retorno ao zero, conversão fracionária para milissegundos e falhas explícitas; testada com telemetria no QEMU ARMv6 e no laço de espera Cortex-M3.
+- **Entregue:** bancada ARMv6 lê o contador livre emulado do QEMU e verifica prazo, expiração e redesenho da telemetria com interrupções desativadas; a espera é por consulta ativa e não constitui driver ou validação para o aparelho real.
 - **Planejado:** inicialização e interrupções por plataforma, relógio monotônico e temporizadores gerais, além de validação de condições de corrida em cada implementação real.
 - **Planejado:** definir tratamento de falhas, limites de pilha/memória, diagnósticos persistentes, watchdog e política de recuperação conforme requisitos reais; avaliar necessidade de escalonador antes de implementá-lo.
 - **Dependente do hardware:** boot real, mapa de memória, MMU/cache e adaptação específica ao processador, somente após identificação documentada.
