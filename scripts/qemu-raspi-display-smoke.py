@@ -94,6 +94,18 @@ def main():
                             time.sleep(0.05)
                         raise TimeoutError("tela não atualizou após o comando")
 
+                    def wait_for_marker(marker, previous=0):
+                        deadline = time.monotonic() + 10
+                        while time.monotonic() < deadline:
+                            with open(log_path, "rb") as reader:
+                                count = reader.read().count(marker)
+                            if count > previous:
+                                return count
+                            if process.poll() is not None:
+                                raise RuntimeError("QEMU encerrou durante o teste")
+                            time.sleep(0.02)
+                        raise TimeoutError(f"mensagem não recebida: {marker!r}")
+
                     # QEMU may not have refreshed its display surface at the
                     # instant the guest finishes writing; retry boundedly.
                     deadline = time.monotonic() + 10
@@ -170,7 +182,12 @@ def main():
                         wait_for_screen(b"1", "home")
                         static_home = wait_for_pixels(home, True)
                         input_conn.sendall(b"l")
+                        wait_for_marker(b"AXIA: QEMU live telemetry enabled")
+                        wait_for_marker(b"AXIA: QEMU telemetry update")
                         first = wait_for_pixels(static_home, False)
+                        with open(log_path, "rb") as reader:
+                            updates = reader.read().count(b"AXIA: QEMU telemetry update")
+                        wait_for_marker(b"AXIA: QEMU telemetry update", updates)
                         second = wait_for_pixels(first, False)
                         with open(log_path, "rb") as reader:
                             output = reader.read()
@@ -180,18 +197,6 @@ def main():
                         if second == static_home:
                             raise RuntimeError("telemetria retornou inesperadamente ao início")
                         print("AXIA: QEMU timer-driven telemetry updates OK")
-                        def wait_for_marker(marker, previous=0):
-                            deadline = time.monotonic() + 10
-                            while time.monotonic() < deadline:
-                                with open(log_path, "rb") as reader:
-                                    count = reader.read().count(marker)
-                                if count > previous:
-                                    return count
-                                if process.poll() is not None:
-                                    raise RuntimeError("QEMU encerrou durante o teste")
-                                time.sleep(0.02)
-                            raise TimeoutError(f"mensagem não recebida: {marker!r}")
-
                         def speed_region(pixels):
                             return b"".join(pixels[(y * 480 + 14) * 3:(y * 480 + 192) * 3]
                                             for y in range(102, 185))
@@ -201,6 +206,20 @@ def main():
                         trip_running = capture_pixels()
                         wait_for_pixels(trip_running, False)
                         wait_for_screen(b"1", "home")
+                        input_conn.sendall(b"d")
+                        wait_for_marker(b"AXIA: QEMU UART and timer handlers OK")
+                        with open(log_path, "rb") as reader:
+                            output = reader.read()
+                        previous_trip = output.count(b"AXIA: QEMU screen trip\n")
+                        previous_home = output.count(b"AXIA: QEMU screen home\n")
+                        input_conn.sendall(b"q")
+                        wait_for_marker(b"AXIA: QEMU queued input probe")
+                        wait_for_marker(b"AXIA: QEMU screen trip\n", previous_trip)
+                        wait_for_marker(b"AXIA: QEMU screen home\n", previous_home)
+                        print("AXIA: QEMU IRQ handlers and queued input backlog OK")
+                        input_conn.sendall(b"o")
+                        wait_for_marker(b"AXIA: QEMU UART input lost")
+                        print("AXIA: QEMU IRQ input overflow reported OK")
                         with open(log_path, "rb") as reader:
                             prior_incomplete = reader.read().count(b"AXIA: QEMU trip distance incomplete")
                         input_conn.sendall(b"f")

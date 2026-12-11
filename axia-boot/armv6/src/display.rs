@@ -4,7 +4,7 @@
 #[cfg(not(axia_qemu_armv6))]
 compile_error!("axia-qemu-raspi-display requires --target armv6-none-eabi");
 
-use axia_hal::{Input, Platform, WaitPlatform};
+use axia_hal::{Input, Platform, Queue, WaitPlatform};
 use axia_kernel::{timers::Timers, Kernel};
 use axia_render::{Framebuffer, PixelFormat, Rect};
 use axia_telemetry::{
@@ -28,6 +28,9 @@ global_asm!(
     .global _start
 _start:
     cpsid if
+    cps #0x12
+    ldr sp, =display_irq_stack_top
+    cps #0x13
     ldr sp, =__stack_top
     ldr r0, =__bss_start
     ldr r1, =__bss_end
@@ -35,9 +38,41 @@ _start:
 1:  cmp r0, r1
     strlo r2, [r0], #4
     blo 1b
+    ldr r0, =display_irq_vectors
+    mrc p15, 0, r1, c1, c0, 0
+    bic r1, r1, #0x2000
+    mcr p15, 0, r1, c1, c0, 0
+    mcr p15, 0, r0, c12, c0, 0
+    mov r0, #0
+    mcr p15, 0, r0, c7, c5, 4
     bl rust_main
 2:  wfi
     b 2b
+
+    .section .text.display_irq_vectors, "ax"
+    .balign 32
+display_irq_vectors:
+    b display_unexpected
+    b display_unexpected
+    b display_unexpected
+    b display_unexpected
+    b display_unexpected
+    b display_unexpected
+    b display_irq_entry
+    b display_unexpected
+display_unexpected:
+    b display_unexpected
+display_irq_entry:
+    stmdb sp!, {{r0-r3, r12, lr}}
+    bl irq_dispatch
+    ldmia sp!, {{r0-r3, r12, lr}}
+    subs pc, lr, #4
+
+    .section .bss.display_irq_stack, "aw", %nobits
+    .balign 8
+display_irq_stack:
+    .space 4096
+display_irq_stack_top:
 "#
 );
 
@@ -64,9 +99,7 @@ const TIMER_LOW: usize = 0x2000_3004;
 const TIMER_HIGH: usize = 0x2000_3008;
 const TIMER_COMPARE_1: usize = 0x2000_3010;
 const TIMER_IRQ: u32 = 1 << 1;
-#[cfg(feature = "qemu-display-probe")]
 const IRQ_PENDING_1: usize = 0x2000_b204;
-#[cfg(feature = "qemu-display-probe")]
 const IRQ_PENDING_2: usize = 0x2000_b208;
 const UART_RX_EMPTY: u32 = 1 << 4;
 const UART_RX_ERROR: u32 = 0x0f00;
@@ -76,6 +109,61 @@ const UART_RX_ERROR: u32 = 0x0f00;
 struct Request([u32; 10]);
 static mut REQUEST: Request = Request([480, 272, 480, 272, 0, 16, 0, 0, 0, 0]);
 static mut PIXELS: [u8; BYTES] = [0; BYTES];
+static mut UART_EVENTS: Queue<u8, 64> = Queue::new();
+static mut UART_DROPPED: u32 = 0;
+static mut UART_IRQS: u32 = 0;
+static mut TIMER_IRQS: u32 = 0;
+static mut TIMER_FIRED: bool = false;
+
+/// Single-core critical section. Preserve the caller's IRQ mask.
+fn with_irq_masked<T>(f: impl FnOnce() -> T) -> T {
+    let cpsr: u32;
+    // SAFETY: this QEMU-only image runs in privileged ARM mode.
+    unsafe {
+        asm!("mrs {state}, cpsr", "cpsid i", state = out(reg) cpsr, options(nostack));
+    }
+    let result = f();
+    if cpsr & 0x80 == 0 {
+        // SAFETY: restore the previous IRQ mask after the protected access.
+        unsafe {
+            asm!("cpsie i", options(nostack));
+        }
+    }
+    result
+}
+
+// IRQ entry already masks IRQ. Main accesses shared state only inside the
+// single-core critical section. No allocation or semihosting occurs here.
+#[no_mangle]
+extern "C" fn irq_dispatch() {
+    // SAFETY: QEMU raspi0 MMIO and statics are owned by this CPU/IRQ pair.
+    unsafe {
+        if core::ptr::read_volatile(IRQ_PENDING_1 as *const u32) & TIMER_IRQ != 0 {
+            core::ptr::write_volatile(TIMER_STATUS as *mut u32, TIMER_IRQ);
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(TIMER_FIRED), true);
+            let n = core::ptr::read_volatile(core::ptr::addr_of!(TIMER_IRQS));
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(TIMER_IRQS), n.saturating_add(1));
+        }
+        if core::ptr::read_volatile(IRQ_PENDING_2 as *const u32) & (1 << (57 - 32)) != 0 {
+            let n = core::ptr::read_volatile(core::ptr::addr_of!(UART_IRQS));
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(UART_IRQS), n.saturating_add(1));
+            let queue = &mut *core::ptr::addr_of_mut!(UART_EVENTS);
+            for _ in 0..16 {
+                if core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0 {
+                    break;
+                }
+                let data = core::ptr::read_volatile(UART_DATA as *const u32);
+                if data & UART_RX_ERROR != 0 || queue.push(data as u8).is_err() {
+                    let n = core::ptr::read_volatile(core::ptr::addr_of!(UART_DROPPED));
+                    core::ptr::write_volatile(
+                        core::ptr::addr_of_mut!(UART_DROPPED),
+                        n.saturating_add(1),
+                    );
+                }
+            }
+        }
+    }
+}
 
 fn write0(message: &'static [u8]) {
     // SAFETY: QEMU's semihosting SYS_WRITE0 reads this static NUL-terminated string.
@@ -91,7 +179,7 @@ fn framebuffer_address() -> Option<usize> {
         return None;
     }
     // SAFETY: these registers and the DMA-visible request are specific to the
-    // QEMU raspi0 model. Caches and interrupts remain disabled in this image.
+    // QEMU raspi0 model. Caches and IRQ are disabled during initialization.
     unsafe {
         let mut ready = false;
         for _ in 0..1_000_000 {
@@ -216,17 +304,10 @@ impl Platform for DisplayPlatform<'_> {
         // Bound unknown or malformed input per poll. The kernel also bounds
         // the number of commands processed by each iteration.
         for _ in 0..16 {
-            // SAFETY: only the QEMU raspi0 PL011 registers are accessed here.
-            let flags = unsafe { core::ptr::read_volatile(UART_FLAGS as *const u32) };
-            if flags & UART_RX_EMPTY != 0 {
-                return None;
-            }
-            // SAFETY: the preceding flags read reports data in the RX FIFO.
-            let data = unsafe { core::ptr::read_volatile(UART_DATA as *const u32) };
-            if data & UART_RX_ERROR != 0 {
-                continue;
-            }
-            match data as u8 {
+            // SAFETY: IRQ is masked for the entire queue operation.
+            let data =
+                with_irq_masked(|| unsafe { (&mut *core::ptr::addr_of_mut!(UART_EVENTS)).pop() })?;
+            match data {
                 b'1' => return Some(Input::Home),
                 b'2' => return Some(Input::Engine),
                 b'3' => return Some(Input::Trip),
@@ -264,6 +345,55 @@ impl Platform for DisplayPlatform<'_> {
                 b'l' => {
                     self.live = true;
                     write0(b"AXIA: QEMU live telemetry enabled\n\0");
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'd' => {
+                    let (uart, timer, dropped) = with_irq_masked(|| unsafe {
+                        (
+                            core::ptr::read_volatile(core::ptr::addr_of!(UART_IRQS)),
+                            core::ptr::read_volatile(core::ptr::addr_of!(TIMER_IRQS)),
+                            core::ptr::read_volatile(core::ptr::addr_of!(UART_DROPPED)),
+                        )
+                    });
+                    if uart == 0 || timer == 0 || dropped != 0 {
+                        panic!("IRQ diagnostics");
+                    }
+                    write0(b"AXIA: QEMU UART and timer handlers OK\n\0");
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'q' => {
+                    // Test only: create more queued commands than one kernel
+                    // iteration can drain, with IRQ masked as for a producer.
+                    with_irq_masked(|| unsafe {
+                        let queue = &mut *core::ptr::addr_of_mut!(UART_EVENTS);
+                        for _ in 0..33 {
+                            if queue.push(b']').is_err() {
+                                panic!("probe queue capacity");
+                            }
+                        }
+                    });
+                    write0(b"AXIA: QEMU queued input probe\n\0");
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'o' => {
+                    // Fill the software FIFO, then make an RX interrupt pending
+                    // before restoring IRQ delivery. Its byte must be reported lost.
+                    with_irq_masked(|| unsafe {
+                        let queue = &mut *core::ptr::addr_of_mut!(UART_EVENTS);
+                        for _ in 0..64 {
+                            if queue.push(b'x').is_err() {
+                                panic!("overflow probe capacity");
+                            }
+                        }
+                        core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x381);
+                        core::ptr::write_volatile(UART_DATA as *mut u32, u32::from(b'2'));
+                        core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
+                        if core::ptr::read_volatile(IRQ_PENDING_2 as *const u32) & (1 << (57 - 32))
+                            == 0
+                        {
+                            panic!("overflow probe IRQ");
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -305,70 +435,83 @@ impl WaitPlatform for DisplayPlatform<'_> {
         if core::mem::take(&mut self.control_pending) {
             return Ok(());
         }
-        // Clear the old level before arming a new compare, never afterwards.
-        // SAFETY: these registers belong to QEMU's raspi0 model. Pending UART
-        // and timer levels wake its WFI while exception delivery remains masked.
-        unsafe {
-            core::ptr::write_volatile(TIMER_STATUS as *mut u32, TIMER_IRQ);
-            if let Some(deadline) = deadline_ms {
-                let (now, now_ms) = self.clock.sample().ok_or("clock")?;
-                if deadline <= now_ms {
+        // Mask IRQ from the final queue/timer check through WFI. A pending IRQ
+        // wakes QEMU even while masked and is dispatched when the mask is restored.
+        with_irq_masked(|| {
+            // SAFETY: IRQ is masked and these are QEMU raspi0 registers/statics.
+            unsafe {
+                if core::ptr::read_volatile(core::ptr::addr_of!(TIMER_FIRED)) {
+                    core::ptr::write_volatile(core::ptr::addr_of_mut!(TIMER_FIRED), false);
                     return Ok(());
                 }
-                let horizon = now.checked_add(500_000).ok_or("clock overflow")?;
-                let target = deadline
-                    .checked_mul(1_000)
-                    .and_then(|offset| self.clock.origin.checked_add(offset))
-                    .map_or(horizon, |absolute| absolute.min(horizon));
-                core::ptr::write_volatile(TIMER_COMPARE_1 as *mut u32, target as u32);
-                core::ptr::write_volatile(IRQ_ENABLE_1 as *mut u32, TIMER_IRQ);
-                // A late compare would otherwise wait for a 32-bit wrap.
-                if self.clock.sample().ok_or("clock")?.0 >= target {
+                if !(&*core::ptr::addr_of!(UART_EVENTS)).is_empty() {
                     return Ok(());
                 }
-            } else {
-                core::ptr::write_volatile(IRQ_DISABLE_1 as *mut u32, TIMER_IRQ);
-            }
-            if self.sample.is_none()
-                && core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
-            {
-                #[cfg(feature = "qemu-display-probe")]
-                if core::mem::take(&mut self.force_timer_pending) {
-                    let target = self.clock.sample().ok_or("clock")?.0 + 2_000;
-                    core::ptr::write_volatile(TIMER_STATUS as *mut u32, TIMER_IRQ);
+                // Clear the old level before arming a new compare, never afterwards.
+                core::ptr::write_volatile(TIMER_STATUS as *mut u32, TIMER_IRQ);
+                if let Some(deadline) = deadline_ms {
+                    let (now, now_ms) = self.clock.sample().ok_or("clock")?;
+                    if deadline <= now_ms {
+                        return Ok(());
+                    }
+                    let horizon = now.checked_add(500_000).ok_or("clock overflow")?;
+                    let target = deadline
+                        .checked_mul(1_000)
+                        .and_then(|offset| self.clock.origin.checked_add(offset))
+                        .map_or(horizon, |absolute| absolute.min(horizon));
                     core::ptr::write_volatile(TIMER_COMPARE_1 as *mut u32, target as u32);
                     core::ptr::write_volatile(IRQ_ENABLE_1 as *mut u32, TIMER_IRQ);
-                    let mut pending = false;
-                    for _ in 0..2_000_000 {
-                        if core::ptr::read_volatile(IRQ_PENDING_1 as *const u32) & TIMER_IRQ != 0 {
-                            pending = true;
-                            break;
+                    // A late compare would otherwise wait for a 32-bit wrap.
+                    if self.clock.sample().ok_or("clock")?.0 >= target {
+                        return Ok(());
+                    }
+                } else {
+                    core::ptr::write_volatile(IRQ_DISABLE_1 as *mut u32, TIMER_IRQ);
+                }
+                if self.sample.is_none()
+                    && core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
+                {
+                    #[cfg(feature = "qemu-display-probe")]
+                    if core::mem::take(&mut self.force_timer_pending) {
+                        let target = self.clock.sample().ok_or("clock")?.0 + 2_000;
+                        core::ptr::write_volatile(TIMER_STATUS as *mut u32, TIMER_IRQ);
+                        core::ptr::write_volatile(TIMER_COMPARE_1 as *mut u32, target as u32);
+                        core::ptr::write_volatile(IRQ_ENABLE_1 as *mut u32, TIMER_IRQ);
+                        let mut pending = false;
+                        for _ in 0..2_000_000 {
+                            if core::ptr::read_volatile(IRQ_PENDING_1 as *const u32) & TIMER_IRQ
+                                != 0
+                            {
+                                pending = true;
+                                break;
+                            }
                         }
+                        if !pending {
+                            panic!("forced pending timer interrupt");
+                        }
+                        write0(b"AXIA: QEMU pending timer IRQ before WFI\n\0");
                     }
-                    if !pending {
-                        panic!("forced pending timer interrupt");
+                    #[cfg(feature = "qemu-display-probe")]
+                    if core::mem::take(&mut self.force_pending) {
+                        // Inject a byte through QEMU's PL011 loopback after the final
+                        // empty check and before WFI. The pending IRQ must wake WFI.
+                        core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x381);
+                        core::ptr::write_volatile(UART_DATA as *mut u32, u32::from(b'2'));
+                        core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
+                        if core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
+                            || core::ptr::read_volatile(IRQ_PENDING_2 as *const u32)
+                                & (1 << (57 - 32))
+                                == 0
+                        {
+                            panic!("forced pending UART interrupt");
+                        }
+                        write0(b"AXIA: QEMU pending UART IRQ before WFI\n\0");
                     }
-                    write0(b"AXIA: QEMU pending timer IRQ before WFI\n\0");
+                    asm!("wfi", options(nostack));
                 }
-                #[cfg(feature = "qemu-display-probe")]
-                if core::mem::take(&mut self.force_pending) {
-                    // Inject a byte through QEMU's PL011 loopback after the final
-                    // empty check and before WFI. The pending IRQ must wake WFI.
-                    core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x381);
-                    core::ptr::write_volatile(UART_DATA as *mut u32, u32::from(b'2'));
-                    core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
-                    if core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
-                        || core::ptr::read_volatile(IRQ_PENDING_2 as *const u32) & (1 << (57 - 32))
-                            == 0
-                    {
-                        panic!("forced pending UART interrupt");
-                    }
-                    write0(b"AXIA: QEMU pending UART IRQ before WFI\n\0");
-                }
-                asm!("wfi", options(nostack));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -467,6 +610,7 @@ extern "C" fn rust_main() -> ! {
         core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
         core::ptr::write_volatile(UART_INTERRUPT_MASK as *mut u32, 1 << 4);
         core::ptr::write_volatile(IRQ_ENABLE_2 as *mut u32, 1 << (57 - 32));
+        asm!("cpsie i", options(nostack));
     }
     // SAFETY: this single-core image enters once, and owns the staging buffer.
     let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PIXELS) };
@@ -534,9 +678,18 @@ extern "C" fn rust_main() -> ! {
     }
     write0(b"AXIA: QEMU raspi0 display ready\n\0");
     let mut sampling = true;
+    let mut reported_drops = 0;
     #[cfg(feature = "qemu-display-probe")]
     let mut previous_speed_source = Some(0);
     loop {
+        // The IRQ handler never logs; report new loss in the main loop.
+        let dropped = with_irq_masked(|| unsafe {
+            core::ptr::read_volatile(core::ptr::addr_of!(UART_DROPPED))
+        });
+        if dropped != reported_drops {
+            reported_drops = dropped;
+            write0(b"AXIA: QEMU UART input lost\n\0");
+        }
         let now = platform.clock.sample().expect("QEMU clock").1;
         if sampling == platform.paused {
             sampling = !platform.paused;
