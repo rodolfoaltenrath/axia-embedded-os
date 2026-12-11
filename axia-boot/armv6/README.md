@@ -16,3 +16,14 @@ O teste também exercita seleção de fontes e espera a mensagem `AXIA: ARMv6 so
 O alvo e a construção de `core` são experimentais: atualizações do compilador podem exigir adaptações. O teste não valida o boot, a MMU, os periféricos ou o comportamento elétrico do aparelho real.
 
 A saída inclui `AXIA: ARMv6 observed stack: ... bytes`, obtida por marcação da pilha e leitura do ponteiro ao fim do teste. É uma observação dos caminhos executados, sujeita a marcas iguais ao padrão, regiões reservadas sem escrita e trabalho posterior à leitura; não é limite máximo nem detecção completa de estouro.
+
+## Demonstração gráfica no QEMU
+
+Uma imagem separada usa o framebuffer emulado de `raspi0` para apresentar a tela inicial com dados fixos. Ela não implementa entrada ou navegação e não é firmware para o GP-430. O dispositivo e o protocolo usados são os do [modelo de framebuffer do QEMU](https://github.com/qemu/qemu/blob/master/hw/display/bcm2835_fb.c) e da [máquina Raspberry Pi emulada](https://www.qemu.org/docs/master/system/arm/raspi.html).
+
+```sh
+cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-display --bin axia-qemu-raspi-display --target armv6-none-eabi --release
+qemu-system-arm -M raspi0 -display gtk -serial none -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-raspi-display
+```
+
+A janela exige QEMU compilado com o backend gráfico escolhido e um ambiente gráfico disponível. Para verificar sem janela, execute `python3 scripts/qemu-raspi-display-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display`; o teste solicita uma captura ao monitor do QEMU e confere dimensões e elementos do painel. Passe `--save arquivo.ppm` para guardar a imagem sem sobrescrever outro arquivo. No Windows com QEMU e Python no WSL, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-raspi-display-smoke.ps1 -Distribution FedoraLinux-44`; omita `-Distribution` para usar a distribuição padrão.

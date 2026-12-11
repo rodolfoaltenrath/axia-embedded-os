@@ -5,6 +5,7 @@ edition = "2021"
 
 [features]
 qemu-armv6 = []
+qemu-display = ["qemu-armv6"]
 
 [[bin]]
 name = "axia-qemu-armv6"
@@ -12,6 +13,13 @@ path = "src/main.rs"
 test = false
 bench = false
 required-features = ["qemu-armv6"]
+
+[[bin]]
+name = "axia-qemu-raspi-display"
+path = "src/display.rs"
+test = false
+bench = false
+required-features = ["qemu-display"]
 
 [dependencies]
 axia-hal = { path = "../../axia-hal" }

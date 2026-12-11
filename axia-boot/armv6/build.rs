@@ -10,5 +10,9 @@ fn main() {
             "cargo:rustc-link-arg-bin=axia-qemu-armv6=-T{}",
             script.display()
         );
+        println!(
+            "cargo:rustc-link-arg-bin=axia-qemu-raspi-display=-T{}",
+            script.display()
+        );
     }
 }
