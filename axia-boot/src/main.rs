@@ -84,6 +84,10 @@ struct MemoryPlatform<'a> {
     now_ms: Option<u64>,
     #[cfg(feature = "smoke")]
     test_clock: Option<axia_hal::clock::CounterClock>,
+    #[cfg(feature = "smoke")]
+    last_wait_deadline: Option<u64>,
+    #[cfg(feature = "smoke")]
+    wfi_count: u32,
 }
 impl Platform for MemoryPlatform<'_> {
     type PresentError = Infallible;
@@ -132,6 +136,7 @@ impl Platform for MemoryPlatform<'_> {
 impl axia_hal::WaitPlatform for MemoryPlatform<'_> {
     type WaitError = &'static str;
     fn wait_for_work(&mut self, deadline_ms: Option<u64>) -> Result<(), Self::WaitError> {
+        self.last_wait_deadline = deadline_ms;
         if self.sample.is_some() {
             return Ok(());
         }
@@ -146,6 +151,7 @@ impl axia_hal::WaitPlatform for MemoryPlatform<'_> {
                 // A pending SysTick wakes WFI even while its handler is masked;
                 // the handler runs after this critical section exits.
                 cortex_m::asm::dsb();
+                self.wfi_count = self.wfi_count.saturating_add(1);
                 cortex_m::asm::wfi();
                 Ok(())
             });
@@ -168,6 +174,10 @@ fn main() -> ! {
         now_ms: None,
         #[cfg(feature = "smoke")]
         test_clock: None,
+        #[cfg(feature = "smoke")]
+        last_wait_deadline: None,
+        #[cfg(feature = "smoke")]
+        wfi_count: 0,
     };
     let mut kernel = Kernel::with_telemetry_timeout(
         Rect::new(0, 0, WIDTH as u32, HEIGHT as u32),
@@ -350,12 +360,92 @@ fn main() -> ! {
                 break;
             }
         }
-        peripherals.SYST.disable_counter();
-        peripherals.SYST.disable_interrupt();
-        TEST_CLOCK_MODE.store(false, Ordering::Release);
         if !expired {
             panic!("periodic deadline never expired");
         }
+
+        // Exercise the same WFI path with both kernel freshness and external
+        // task deadlines. SysTick is still only a logical, interrupt-counted
+        // clock; this verifies coordination, not real-time accuracy.
+        let start = platform.monotonic_ms().expect("task clock");
+        let mut tasks = axia_kernel::timers::Timers::<2>::new();
+        tasks.arm(0, start + 20, Some(20)).unwrap();
+        tasks.arm(1, start + 60, None).unwrap();
+        platform.sample = Some(Sample::uniform(sample, Some(start)));
+        let mut task_kernel =
+            Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 200);
+        let previous_wfi = platform.wfi_count;
+        let mut periodic_fired = false;
+        let mut one_shot_fired = false;
+        let mut telemetry_expired = false;
+        let mut task_input_delivered = false;
+        for _ in 0..2000 {
+            let external = tasks.next_deadline();
+            let step = task_kernel
+                .drive_once_until(&mut platform, external)
+                .expect("task wait");
+            let expected = match (step.iteration.next_telemetry_deadline_ms, external) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if !step.waited || platform.last_wait_deadline != expected {
+                panic!("task deadline was not passed to wait");
+            }
+            if step.iteration.inputs != 0 {
+                if step.iteration.inputs != 1 || task_kernel.screen() != axia_ui::Screen::Engine {
+                    panic!("task input was not delivered");
+                }
+                task_input_delivered = true;
+            }
+            let now = platform.monotonic_ms().expect("task clock after wake");
+            while let Some(task) = tasks.poll(now).expect("task timers") {
+                match task.slot {
+                    0 => {
+                        if !task.rescheduled {
+                            panic!("periodic task unexpectedly stopped");
+                        }
+                        if !periodic_fired {
+                            cortex_m::interrupt::free(|cs| {
+                                TEST_INPUTS
+                                    .borrow(cs)
+                                    .borrow_mut()
+                                    .push(Input::Next)
+                                    .unwrap();
+                            });
+                        }
+                        periodic_fired = true;
+                    }
+                    1 => {
+                        if task.rescheduled || one_shot_fired {
+                            panic!("one-shot task fired more than once");
+                        }
+                        one_shot_fired = true;
+                    }
+                    _ => panic!("unknown task"),
+                }
+            }
+            if !telemetry_expired && step.iteration.next_telemetry_deadline_ms.is_none() {
+                if !step.iteration.rendered || !step.iteration.presented {
+                    panic!("task wait did not expire telemetry");
+                }
+                telemetry_expired = true;
+            }
+            if periodic_fired && one_shot_fired && telemetry_expired && task_input_delivered {
+                break;
+            }
+        }
+        if !periodic_fired
+            || !one_shot_fired
+            || !telemetry_expired
+            || !task_input_delivered
+            || platform.wfi_count <= previous_wfi
+        {
+            panic!("task deadlines did not complete across WFI");
+        }
+        hprintln!("AXIA: task and telemetry deadlines across WFI OK");
+        peripherals.SYST.disable_counter();
+        peripherals.SYST.disable_interrupt();
+        TEST_CLOCK_MODE.store(false, Ordering::Release);
         if TEST_CLOCK_TICKS.load(Ordering::Acquire) > 1000 {
             panic!("periodic counter did not wrap");
         }
