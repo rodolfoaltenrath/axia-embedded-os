@@ -210,6 +210,27 @@ extern "C" fn rust_main() -> ! {
         panic!("invalid calendar");
     }
     write0(b"AXIA: ARMv6 invalid calendar rejected\n\0");
+    let mut counter = axia_hal::clock::CounterClock::new(8, 1000, 100).unwrap();
+    let captured = counter.sample(250).unwrap();
+    let mut freshness = axia_telemetry::Freshness::new(8);
+    freshness.observe(Sample::uniform(
+        axia_telemetry::Telemetry {
+            speed: axia_telemetry::Reading::valid(42),
+            ..axia_telemetry::Telemetry::default()
+        },
+        Some(captured),
+    ));
+    if freshness.update(Some(captured)).speed.quality != axia_telemetry::Quality::Valid {
+        panic!("counter initial sample");
+    }
+    let now = counter.sample(2).unwrap();
+    if now != 8 || freshness.update(Some(now)).speed.quality != axia_telemetry::Quality::Stale {
+        panic!("counter wrap or expiry");
+    }
+    if counter.sample(1) != Err(axia_hal::clock::ClockError::StepTooLarge) {
+        panic!("counter backwards");
+    }
+    write0(b"AXIA: ARMv6 counter wrap and expiry OK\n\0");
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
     exit(true)
 }

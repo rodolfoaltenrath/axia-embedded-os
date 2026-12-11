@@ -1,0 +1,133 @@
+//! Extend a wrapping, increasing hardware counter into monotonic milliseconds.
+//!
+//! The platform must sample often enough to prove no more than `max_step`
+//! ticks elapsed between reads. A complete missed wrap can look like a small
+//! or zero delta and cannot be detected by this type. Counter frequency and
+//! uninterrupted operation must also be established by the platform.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockError {
+    InvalidCounter,
+    StepTooLarge,
+    Overflow,
+    Faulted,
+}
+
+/// Pure arithmetic only: no timer registers, interrupts or synchronization.
+/// After an error, the clock remains faulted. Creating a replacement starts a
+/// new epoch; consumers must be reset or otherwise explicitly resynchronized.
+pub struct CounterClock {
+    mask: u32,
+    frequency_hz: u32,
+    max_step: u32,
+    previous: Option<u32>,
+    millis: u64,
+    remainder: u64,
+    faulted: bool,
+}
+impl CounterClock {
+    /// `bits` is 2..=32. `max_step` must be positive and strictly less than
+    /// half a counter period; the first accepted read defines time zero.
+    pub fn new(bits: u8, frequency_hz: u32, max_step: u32) -> Option<Self> {
+        if !(2..=32).contains(&bits)
+            || frequency_hz == 0
+            || max_step == 0
+            || u64::from(max_step) >= (1u64 << (bits - 1))
+        {
+            return None;
+        }
+        Some(Self {
+            mask: u32::MAX >> (32 - bits),
+            frequency_hz,
+            max_step,
+            previous: None,
+            millis: 0,
+            remainder: 0,
+            faulted: false,
+        })
+    }
+
+    /// Read a raw counter sample. Repeated samples are allowed. Conversion
+    /// carries fractional milliseconds so frequent polls do not lose time.
+    pub fn sample(&mut self, raw: u32) -> Result<u64, ClockError> {
+        if self.faulted {
+            return Err(ClockError::Faulted);
+        }
+        if raw & !self.mask != 0 {
+            self.faulted = true;
+            return Err(ClockError::InvalidCounter);
+        }
+        let Some(previous) = self.previous else {
+            self.previous = Some(raw);
+            return Ok(0);
+        };
+        let delta = raw.wrapping_sub(previous) & self.mask;
+        if delta > self.max_step {
+            self.faulted = true;
+            return Err(ClockError::StepTooLarge);
+        }
+        // delta <= u32::MAX and remainder < u32::MAX, so this fits in u64.
+        let scaled = u64::from(delta) * 1000 + self.remainder;
+        let increment = scaled / u64::from(self.frequency_hz);
+        let Some(millis) = self.millis.checked_add(increment) else {
+            self.faulted = true;
+            return Err(ClockError::Overflow);
+        };
+        self.millis = millis;
+        self.remainder = scaled % u64::from(self.frequency_hz);
+        self.previous = Some(raw);
+        Ok(millis)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extends_wraps_and_preserves_fractional_milliseconds() {
+        let mut clock = CounterClock::new(8, 3000, 100).unwrap();
+        assert_eq!(clock.sample(250), Ok(0));
+        assert_eq!(clock.sample(251), Ok(0));
+        assert_eq!(clock.sample(252), Ok(0));
+        assert_eq!(clock.sample(253), Ok(1));
+        assert_eq!(clock.sample(2), Ok(2));
+        assert_eq!(clock.sample(2), Ok(2));
+        assert_eq!(clock.sample(5), Ok(3));
+    }
+
+    #[test]
+    fn supports_32_bit_wrap_and_large_frequencies() {
+        let mut clock = CounterClock::new(32, 1000, 100).unwrap();
+        assert_eq!(clock.sample(u32::MAX - 3), Ok(0));
+        assert_eq!(clock.sample(4), Ok(8));
+        let mut fast = CounterClock::new(32, u32::MAX, 2_000_000_000).unwrap();
+        assert_eq!(fast.sample(0), Ok(0));
+        assert_eq!(fast.sample(2_000_000_000), Ok(465));
+    }
+
+    #[test]
+    fn rejects_invalid_configuration_and_latches_counter_faults() {
+        assert!(CounterClock::new(1, 1000, 1).is_none());
+        assert!(CounterClock::new(33, 1000, 1).is_none());
+        assert!(CounterClock::new(8, 0, 1).is_none());
+        assert!(CounterClock::new(8, 1000, 0).is_none());
+        assert!(CounterClock::new(8, 1000, 128).is_none());
+        let mut invalid = CounterClock::new(8, 1000, 100).unwrap();
+        assert_eq!(invalid.sample(256), Err(ClockError::InvalidCounter));
+        assert_eq!(invalid.sample(0), Err(ClockError::Faulted));
+        let mut backwards = CounterClock::new(8, 1000, 100).unwrap();
+        assert_eq!(backwards.sample(100), Ok(0));
+        assert_eq!(backwards.sample(99), Err(ClockError::StepTooLarge));
+        assert_eq!(backwards.sample(101), Err(ClockError::Faulted));
+    }
+
+    #[test]
+    fn detects_accumulation_overflow_without_wrapping() {
+        let mut clock = CounterClock::new(8, 1, 100).unwrap();
+        assert_eq!(clock.sample(0), Ok(0));
+        clock.millis = u64::MAX - 1;
+        assert_eq!(clock.sample(1), Err(ClockError::Overflow));
+        assert_eq!(clock.sample(2), Err(ClockError::Faulted));
+    }
+}
