@@ -57,8 +57,9 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** manutenção do maior horário observado após regressão ou ausência de relógio e rejeição de valores conflitantes que reutilizem o mesmo instante de captura, com verificação até a renderização.
 - **Entregue:** agregação `no_std` de atualizações parciais, preservando horários por campo e rejeitando horários duplicados, antigos, futuros ou com relógio indisponível/regressivo; integração testada com expiração no núcleo.
 - **Entregue:** seletor `no_std` por campo, com prioridade configurável, idade por fonte e transição conservadora para uma reserva; integração com o núcleo verificada em testes e lógica exercitada na bancada ARMv6.
+- **Entregue:** composição `no_std` de seleção por fonte para todos os campos da telemetria, com prazos por campo e fonte, snapshot e menor prazo de reavaliação; erros de relógio invalidam o snapshot inteiro. Usada com uma fonte sintética na demonstração gráfica e testada com múltiplas fontes e o núcleo.
 - **Entregue:** simulador exercita seleção entre fonte principal e reserva de velocidade, com falhas e recuperação controladas por teclado; a reserva é sintética e não representa um sensor identificado.
-- **Em andamento:** integrar o seletor às fontes reais e à composição de todos os campos; definir prioridade, tratamento de falhas e limites plausíveis com base em evidências dos dispositivos.
+- **Em andamento:** integrar a composição às fontes reais e definir prioridade, tratamento de falhas e limites plausíveis com base em evidências dos dispositivos.
 - **Entregue:** modelo de viagem `no_std` com cálculo de distância, tempo e média, reinício no simulador, detecção de lacunas e captura/restauração tipada do estado.
 - **Entregue:** leituras conflitantes de velocidade no mesmo instante invalidam a continuidade da distância e impedem integrar o intervalo ambíguo; a marcação de qualidade é preservada no estado de viagem.
 - **Em andamento:** validar o modelo em cenários adicionais e definir a política de continuidade com fontes reais.

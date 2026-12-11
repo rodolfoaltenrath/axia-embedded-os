@@ -7,7 +7,12 @@ compile_error!("axia-qemu-raspi-display requires --target armv6-none-eabi");
 use axia_hal::{Input, Platform, WaitPlatform};
 use axia_kernel::{timers::Timers, Kernel};
 use axia_render::{Framebuffer, PixelFormat, Rect};
-use axia_telemetry::{trip::Trip, Quality, Reading, Sample, Status, Telemetry};
+use axia_telemetry::{
+    aggregate::{Clock, Timed, Update},
+    sources::{SourceTimeouts, Sources},
+    trip::Trip,
+    Quality, Reading, Sample, Status, Telemetry,
+};
 use core::{
     arch::{asm, global_asm},
     convert::Infallible,
@@ -354,6 +359,63 @@ impl WaitPlatform for DisplayPlatform<'_> {
     }
 }
 
+// This image has one synthetic source. Each field retains its own capture
+// time through the same bounded selector used for multiple sources.
+fn publish(sources: &mut Sources<1>, data: Telemetry, now: u64) {
+    let at = |value| {
+        Some(Timed {
+            value,
+            captured_at_ms: now,
+        })
+    };
+    let result = sources
+        .observe(
+            0,
+            Update {
+                speed: at(data.speed),
+                rpm: at(data.rpm),
+                engine_temp: Some(Timed {
+                    value: data.engine_temp,
+                    captured_at_ms: now,
+                }),
+                voltage_tenths: at(data.voltage_tenths),
+                outside_temp: Some(Timed {
+                    value: data.outside_temp,
+                    captured_at_ms: now,
+                }),
+                distance_tenths: Some(Timed {
+                    value: data.distance_tenths,
+                    captured_at_ms: now,
+                }),
+                elapsed_seconds: Some(Timed {
+                    value: data.elapsed_seconds,
+                    captured_at_ms: now,
+                }),
+                average_tenths: at(data.average_tenths),
+                clock: Some(Timed {
+                    value: Clock {
+                        day: data.day,
+                        month: data.month,
+                        year: data.year,
+                        hour: data.hour,
+                        minute: data.minute,
+                        quality: data.clock_quality,
+                    },
+                    captured_at_ms: now,
+                }),
+                status: Some(Timed {
+                    value: data.status,
+                    captured_at_ms: now,
+                }),
+            },
+            Some(now),
+        )
+        .expect("source");
+    if result.accepted != 10 {
+        panic!("source update");
+    }
+}
+
 #[no_mangle]
 extern "C" fn rust_main() -> ! {
     let Some(video) = framebuffer_address() else {
@@ -397,6 +459,12 @@ extern "C" fn rust_main() -> ! {
         sample.elapsed_seconds = metrics.elapsed_seconds;
         sample.average_tenths = metrics.average_tenths;
     }
+    let mut sources = Sources::new(SourceTimeouts::uniform([5_000]));
+    publish(&mut sources, sample, now);
+    let initial = sources.evaluate(Some(now));
+    if initial.clock_error {
+        panic!("source clock");
+    }
     let mut timers = Timers::<1>::new();
     timers
         .arm(0, now.checked_add(1_000).expect("deadline"), Some(1_000))
@@ -404,7 +472,7 @@ extern "C" fn rust_main() -> ! {
     let mut platform = DisplayPlatform {
         pixels,
         video,
-        sample: Some(Sample::uniform(sample, Some(now))),
+        sample: Some(initial.sample),
         clock,
         live: !cfg!(feature = "qemu-display-probe"),
         paused: false,
@@ -428,7 +496,9 @@ extern "C" fn rust_main() -> ! {
         if sampling == platform.paused {
             sampling = !platform.paused;
             if sampling {
-                timers.arm(0, now, Some(1_000)).unwrap();
+                timers
+                    .arm(0, now.checked_add(1).expect("deadline"), Some(1_000))
+                    .unwrap();
             } else {
                 timers.cancel(0).unwrap();
             }
@@ -436,7 +506,9 @@ extern "C" fn rust_main() -> ! {
         if core::mem::take(&mut platform.reset_trip) {
             trip.reset();
             if sampling {
-                timers.arm(0, now, Some(1_000)).unwrap();
+                timers
+                    .arm(0, now.checked_add(1).expect("deadline"), Some(1_000))
+                    .unwrap();
             }
             write0(b"AXIA: QEMU trip reset\n\0");
         }
@@ -464,7 +536,7 @@ extern "C" fn rust_main() -> ! {
                     write0(b"AXIA: QEMU trip accumulated\n\0");
                 }
             }
-            platform.sample = Some(Sample::uniform(next, Some(now)));
+            publish(&mut sources, next, now);
             #[cfg(feature = "qemu-display-probe")]
             write0(b"AXIA: QEMU timer tick\n\0");
             #[cfg(feature = "qemu-display-probe")]
@@ -472,9 +544,16 @@ extern "C" fn rust_main() -> ! {
                 write0(b"AXIA: QEMU telemetry update\n\0");
             }
         }
-        let result = kernel
-            .drive_once_until(&mut platform, timers.next_deadline())
-            .unwrap();
+        let selected = sources.evaluate(Some(now));
+        if selected.clock_error {
+            panic!("source clock");
+        }
+        platform.sample = Some(selected.sample);
+        let deadline = match (timers.next_deadline(), selected.next_deadline_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let result = kernel.drive_once_until(&mut platform, deadline).unwrap();
         if result.iteration.presented && result.iteration.inputs > 0 {
             match kernel.screen() {
                 axia_ui::Screen::Home => write0(b"AXIA: QEMU screen home\n\0"),

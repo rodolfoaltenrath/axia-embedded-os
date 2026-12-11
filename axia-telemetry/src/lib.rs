@@ -2,6 +2,7 @@
 
 pub mod aggregate;
 pub mod arbitrate;
+pub mod sources;
 pub mod trip;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
