@@ -46,7 +46,7 @@ jobs:
       - run: timeout 60s python3 scripts/qemu-mps2-recovery-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog
       - run: cargo build -p axia-boot-virt --features smoke --target armv7a-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/armv7a-none-eabi/release/axia-qemu-virt
-      - run: timeout 60s qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
+      - run: timeout 60s qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
 
   armv6-experimental:
     runs-on: ubuntu-latest

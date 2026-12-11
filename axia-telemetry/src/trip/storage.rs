@@ -473,9 +473,9 @@ mod tests {
         );
         writer.commit_reset(&mut store).unwrap();
         assert!(!writer.is_uncertain());
-        for slot in 0..2 {
+        for slot in &store.inner.slots {
             assert!(
-                matches!(decode(&store.inner.slots[slot]), Decoded::Valid { state, .. } if state == TripState::default())
+                matches!(decode(slot), Decoded::Valid { state, .. } if state == TripState::default())
             );
         }
     }

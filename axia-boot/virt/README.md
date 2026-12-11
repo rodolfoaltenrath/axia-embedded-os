@@ -9,7 +9,7 @@ Com `smoke`, a inicialização também marca a pilha e a saída inclui `AXIA: AR
 ```sh
 rustup target add armv7a-none-eabi
 cargo build -p axia-boot-virt --features smoke --target armv7a-none-eabi --release
-qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
+qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
 ```
 
 A saída esperada é `AXIA: ARMv7-A boot OK; BSS OK; render OK; navigation OK`, seguida de código zero. No Windows com QEMU no WSL, execute `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-virt-smoke.ps1 -Distribution FedoraLinux-44` ou omita o parâmetro para a distribuição padrão.
