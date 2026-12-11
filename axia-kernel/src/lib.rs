@@ -4,6 +4,8 @@
 //! supply input and telemetry, present the framebuffer and arrange idle/wakeup.
 #![no_std]
 
+pub mod timers;
+
 use axia_hal::{Input, Platform, WaitPlatform};
 use axia_render::{Framebuffer, Rect};
 use axia_telemetry::{Freshness, Telemetry, Timeouts};
@@ -150,11 +152,27 @@ impl Kernel {
         &mut self,
         platform: &mut P,
     ) -> Result<DriveResult, DriveError<P::PresentError, P::WaitError>> {
+        self.drive_once_until(platform, None)
+    }
+
+    /// Include an external deadline, such as `Timers::next_deadline`, in the
+    /// platform wait. The caller must handle expired timers and use the same
+    /// clock domain. Concurrent changes to the external deadline must wake
+    /// the platform or be synchronized with its final pending-work check.
+    pub fn drive_once_until<P: WaitPlatform>(
+        &mut self,
+        platform: &mut P,
+        external_deadline_ms: Option<u64>,
+    ) -> Result<DriveResult, DriveError<P::PresentError, P::WaitError>> {
         let iteration = self.run_once(platform).map_err(DriveError::Present)?;
         let waited = !iteration.more_input_possible;
         if waited {
             self.diagnostics.wait_calls = self.diagnostics.wait_calls.saturating_add(1);
-            if let Err(error) = platform.wait_for_work(iteration.next_telemetry_deadline_ms) {
+            let deadline = match (iteration.next_telemetry_deadline_ms, external_deadline_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Err(error) = platform.wait_for_work(deadline) {
                 self.diagnostics.wait_errors = self.diagnostics.wait_errors.saturating_add(1);
                 return Err(DriveError::Wait(error));
             }
@@ -356,6 +374,51 @@ mod tests {
             kernel.drive_once(&mut platform),
             Err(DriveError::Wait("timer unavailable"))
         );
+    }
+
+    #[test]
+    fn drive_waits_for_earliest_external_or_telemetry_deadline() {
+        use axia_telemetry::Sample;
+        let mut platform = wait_platform();
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                speed: Reading::valid(42),
+                ..Telemetry::default()
+            },
+            Some(0),
+        ));
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 1000);
+        let mut timers = timers::Timers::<1>::new();
+        timers.arm(0, 500, None).unwrap();
+        kernel
+            .drive_once_until(&mut platform, timers.next_deadline())
+            .unwrap();
+        assert_eq!(platform.deadline, Some(500));
+        platform.inner.now = Some(500);
+        assert_eq!(timers.poll(500).unwrap().unwrap().slot, 0);
+        kernel
+            .drive_once_until(&mut platform, timers.next_deadline())
+            .unwrap();
+        assert_eq!(platform.deadline, Some(1000));
+        timers.arm(0, 1500, None).unwrap();
+        kernel
+            .drive_once_until(&mut platform, timers.next_deadline())
+            .unwrap();
+        assert_eq!(platform.deadline, Some(1000));
+        platform.inner.now = Some(1000);
+        kernel
+            .drive_once_until(&mut platform, timers.next_deadline())
+            .unwrap();
+        assert_eq!(platform.deadline, Some(1500));
+        platform.inner.remaining = 32;
+        let calls = platform.calls;
+        assert!(
+            !kernel
+                .drive_once_until(&mut platform, Some(1000))
+                .unwrap()
+                .waited
+        );
+        assert_eq!(platform.calls, calls);
     }
 
     #[test]

@@ -262,9 +262,22 @@ extern "C" fn rust_main() -> ! {
         panic!("timer deadline");
     }
     let fresh_pixels = checksum(platform.pixels);
+    let mut timers = axia_kernel::timers::Timers::<2>::new();
+    timers.arm(0, deadline, Some(25)).unwrap();
+    timers.arm(1, deadline, None).unwrap();
     let mut reached = false;
     for _ in 0..10_000_000 {
-        if platform.monotonic_ms().unwrap() >= deadline {
+        let now = platform.monotonic_ms().unwrap();
+        if let Some(expired) = timers.poll(now).unwrap() {
+            if expired.slot != 0 || !expired.rescheduled || timers.next_deadline() != Some(deadline)
+            {
+                panic!("periodic timer");
+            }
+            if timers.poll(now).unwrap().map(|timer| timer.slot) != Some(1)
+                || timers.next_deadline().unwrap() <= now
+            {
+                panic!("one-shot timer");
+            }
             reached = true;
             break;
         }
@@ -280,6 +293,7 @@ extern "C" fn rust_main() -> ! {
     {
         panic!("timer expiry");
     }
+    write0(b"AXIA: ARMv6 bounded timers OK\n\0");
     write0(b"AXIA: ARMv6 QEMU timer expiry OK\n\0");
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
     exit(true)
