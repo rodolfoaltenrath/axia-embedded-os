@@ -328,6 +328,38 @@ extern "C" fn rust_main() -> ! {
     }
     write0(b"AXIA: ARMv6 bounded timers OK\n\0");
     write0(b"AXIA: ARMv6 QEMU timer expiry OK\n\0");
+
+    // Exercise the policy against QEMU's monotonic clock; no hardware
+    // watchdog is configured or fed by this benchmark.
+    use axia_kernel::watchdog::{Fault, Status, Supervisor};
+    let start = platform.monotonic_ms().unwrap();
+    let mut supervisor = Supervisor::new(start, [500, 5000]).unwrap();
+    supervisor.report(0, platform.monotonic_ms()).unwrap();
+    if supervisor.take_permit(platform.monotonic_ms()) != Ok(false) {
+        panic!("watchdog partial progress");
+    }
+    supervisor.report(1, platform.monotonic_ms()).unwrap();
+    if supervisor.take_permit(platform.monotonic_ms()) != Ok(true)
+        || supervisor.status(platform.monotonic_ms()) != Ok(Status::Waiting)
+    {
+        panic!("watchdog permit");
+    }
+    supervisor.report(1, platform.monotonic_ms()).unwrap();
+    let mut fault_seen = false;
+    for _ in 0..10_000_000 {
+        match supervisor.take_permit(platform.monotonic_ms()) {
+            Ok(false) => {}
+            Err(Fault::Expired { participant: 0 }) => {
+                fault_seen = true;
+                break;
+            }
+            _ => panic!("watchdog supervision"),
+        }
+    }
+    if !fault_seen || supervisor.report(0, platform.monotonic_ms()).is_ok() {
+        panic!("watchdog did not latch");
+    }
+    write0(b"AXIA: ARMv6 watchdog policy OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");

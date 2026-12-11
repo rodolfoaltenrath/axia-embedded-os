@@ -5,6 +5,7 @@
 #![no_std]
 
 pub mod timers;
+pub mod watchdog;
 
 use axia_hal::{Input, Platform, WaitPlatform};
 use axia_render::{Framebuffer, Rect};
@@ -506,6 +507,32 @@ mod tests {
                 .waited
         );
         assert_eq!(platform.calls, calls);
+    }
+
+    #[test]
+    fn supervisor_deadline_wakes_idle_kernel_and_expiry_prevents_feed() {
+        use watchdog::{Fault, Supervisor};
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut supervisor = Supervisor::new(0, [100, 200]).unwrap();
+        supervisor.report(0, Some(0)).unwrap();
+        supervisor.report(1, Some(0)).unwrap();
+        assert_eq!(supervisor.take_permit(Some(0)), Ok(true));
+        supervisor.report(1, Some(50)).unwrap();
+        platform.inner.now = Some(50);
+        kernel
+            .drive_once_until(&mut platform, supervisor.next_deadline())
+            .unwrap();
+        assert_eq!(platform.deadline, Some(100));
+        platform.inner.now = Some(100);
+        assert_eq!(
+            supervisor.take_permit(platform.monotonic_ms()),
+            Err(Fault::Expired { participant: 0 })
+        );
+        assert_eq!(
+            supervisor.report(0, Some(100)),
+            Err(watchdog::Error::Fault(Fault::Expired { participant: 0 }))
+        );
     }
 
     #[test]
