@@ -91,8 +91,10 @@ pub trait Platform {
 ///
 /// `wait_for_work` must atomically coordinate its final pending-work check with
 /// entering sleep, so events arriving during that transition cannot be lost.
-/// For `Some(deadline)`, it must return no later than that deadline in the
-/// `Platform::monotonic_ms` clock domain, or return an error if it cannot.
+/// For `Some(deadline)`, it must arrange a wakeup no later than that deadline
+/// in the `Platform::monotonic_ms` clock domain, or return an error if it cannot.
+/// Actual execution after wakeup may be delayed by the platform or host; this
+/// contract does not itself guarantee a hard real-time response.
 /// `None` permits waiting indefinitely for input or telemetry. Spurious wakeups
 /// are permitted. A platform must not rely on this method for synchronization
 /// between producers and queues: that remains platform-specific.

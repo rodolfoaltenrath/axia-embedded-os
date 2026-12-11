@@ -126,15 +126,16 @@ def main():
                     if trip == home:
                         raise RuntimeError("a tela de viagem coincide com a tela inicial")
                     wait_for_screen(b"1", "home")
-                    wait_for_pixels(home, True)
+                    wait_for_pixels(home if args.probe else trip, args.probe)
                     wait_for_screen(b"]", "engine")
-                    wait_for_pixels(engine, True)
+                    wait_for_pixels(engine if args.probe else home, args.probe)
                     wait_for_screen(b"[", "home")
-                    wait_for_pixels(home, True)
+                    wait_for_pixels(home if args.probe else engine, args.probe)
                     wait_for_screen(b"n", "home")
                     wait_for_pixels(home, False)
                     wait_for_screen(b"n", "home")
-                    wait_for_pixels(home, True)
+                    if args.probe:
+                        wait_for_pixels(home, True)
                     # Probe feature injects UART data after its empty check,
                     # before WFI, with the IRQ already pending and masked.
                     print("AXIA: QEMU serial navigation and theme OK")
@@ -145,6 +146,40 @@ def main():
                             if b"AXIA: QEMU pending UART IRQ before WFI" not in reader.read():
                                 raise RuntimeError("a prova de IRQ pendente não foi executada")
                         print("AXIA: QEMU pending IRQ before WFI OK")
+                        input_conn.sendall(b"u")
+                        deadline = time.monotonic() + 10
+                        marker = b"AXIA: QEMU pending timer IRQ before WFI"
+                        while time.monotonic() < deadline:
+                            with open(log_path, "rb") as reader:
+                                output = reader.read()
+                            if marker in output:
+                                break
+                            time.sleep(0.02)
+                        else:
+                            raise TimeoutError("prova de IRQ do temporizador não foi executada")
+                        ticks = output.count(b"AXIA: QEMU timer tick")
+                        deadline = time.monotonic() + 10
+                        while time.monotonic() < deadline:
+                            with open(log_path, "rb") as reader:
+                                if reader.read().count(b"AXIA: QEMU timer tick") > ticks:
+                                    break
+                            time.sleep(0.02)
+                        else:
+                            raise TimeoutError("WFI não acordou para o temporizador pendente")
+                        print("AXIA: QEMU pending timer IRQ before WFI OK")
+                        wait_for_screen(b"1", "home")
+                        static_home = wait_for_pixels(home, True)
+                        input_conn.sendall(b"l")
+                        first = wait_for_pixels(static_home, False)
+                        second = wait_for_pixels(first, False)
+                        with open(log_path, "rb") as reader:
+                            output = reader.read()
+                        if (b"AXIA: QEMU live telemetry enabled" not in output
+                                or output.count(b"AXIA: QEMU telemetry update") < 2):
+                            raise RuntimeError("atualizações periódicas não foram observadas")
+                        if second == static_home:
+                            raise RuntimeError("telemetria retornou inesperadamente ao início")
+                        print("AXIA: QEMU timer-driven telemetry updates OK")
             finally:
                 process.terminate()
                 try:

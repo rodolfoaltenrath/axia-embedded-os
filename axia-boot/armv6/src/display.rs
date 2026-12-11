@@ -4,8 +4,8 @@
 #[cfg(not(axia_qemu_armv6))]
 compile_error!("axia-qemu-raspi-display requires --target armv6-none-eabi");
 
-use axia_hal::{Input, Platform};
-use axia_kernel::Kernel;
+use axia_hal::{Input, Platform, WaitPlatform};
+use axia_kernel::{timers::Timers, Kernel};
 use axia_render::{Framebuffer, PixelFormat, Rect};
 use axia_telemetry::{Quality, Reading, Sample, Status, Telemetry};
 use core::{
@@ -51,7 +51,16 @@ const UART_FLAGS: usize = 0x2020_1018;
 const UART_LINE: usize = 0x2020_102c;
 const UART_CONTROL: usize = 0x2020_1030;
 const UART_INTERRUPT_MASK: usize = 0x2020_1038;
+const IRQ_ENABLE_1: usize = 0x2000_b210;
 const IRQ_ENABLE_2: usize = 0x2000_b214;
+const IRQ_DISABLE_1: usize = 0x2000_b21c;
+const TIMER_STATUS: usize = 0x2000_3000;
+const TIMER_LOW: usize = 0x2000_3004;
+const TIMER_HIGH: usize = 0x2000_3008;
+const TIMER_COMPARE_1: usize = 0x2000_3010;
+const TIMER_IRQ: u32 = 1 << 1;
+#[cfg(feature = "qemu-display-probe")]
+const IRQ_PENDING_1: usize = 0x2000_b204;
 #[cfg(feature = "qemu-display-probe")]
 const IRQ_PENDING_2: usize = 0x2000_b208;
 const UART_RX_EMPTY: u32 = 1 << 4;
@@ -130,12 +139,65 @@ fn framebuffer_address() -> Option<usize> {
     }
 }
 
+// A coherent 64-bit reading avoids ambiguity when the low word wraps. This is
+// the QEMU raspi0 virtual clock, not a hardware HAL.
+struct QemuClock {
+    origin: u64,
+    last: u64,
+    failed: bool,
+}
+impl QemuClock {
+    fn read_counter() -> Option<u64> {
+        for _ in 0..4 {
+            // SAFETY: registers belong to QEMU's emulated system timer.
+            let (high, low, high_again) = unsafe {
+                (
+                    core::ptr::read_volatile(TIMER_HIGH as *const u32),
+                    core::ptr::read_volatile(TIMER_LOW as *const u32),
+                    core::ptr::read_volatile(TIMER_HIGH as *const u32),
+                )
+            };
+            if high == high_again {
+                return Some((u64::from(high) << 32) | u64::from(low));
+            }
+        }
+        None
+    }
+    fn new() -> Option<Self> {
+        let origin = Self::read_counter()?;
+        Some(Self {
+            origin,
+            last: origin,
+            failed: false,
+        })
+    }
+    fn sample(&mut self) -> Option<(u64, u64)> {
+        if self.failed {
+            return None;
+        }
+        let Some(raw) = Self::read_counter() else {
+            self.failed = true;
+            return None;
+        };
+        if raw < self.last {
+            self.failed = true;
+            return None;
+        }
+        self.last = raw;
+        Some((raw, (raw - self.origin) / 1_000))
+    }
+}
+
 struct DisplayPlatform<'a> {
     pixels: &'a mut [u8],
     video: usize,
     sample: Option<Sample>,
+    clock: QemuClock,
+    live: bool,
     #[cfg(feature = "qemu-display-probe")]
     force_pending: bool,
+    #[cfg(feature = "qemu-display-probe")]
+    force_timer_pending: bool,
 }
 impl Platform for DisplayPlatform<'_> {
     type PresentError = Infallible;
@@ -162,6 +224,13 @@ impl Platform for DisplayPlatform<'_> {
                 b'n' | b'N' => return Some(Input::ToggleTheme),
                 #[cfg(feature = "qemu-display-probe")]
                 b't' => self.force_pending = true,
+                #[cfg(feature = "qemu-display-probe")]
+                b'u' => self.force_timer_pending = true,
+                #[cfg(feature = "qemu-display-probe")]
+                b'l' => {
+                    self.live = true;
+                    write0(b"AXIA: QEMU live telemetry enabled\n\0");
+                }
                 _ => {}
             }
         }
@@ -171,7 +240,7 @@ impl Platform for DisplayPlatform<'_> {
         self.sample.take()
     }
     fn monotonic_ms(&mut self) -> Option<u64> {
-        Some(0)
+        self.clock.sample().map(|(_, ms)| ms)
     }
     fn framebuffer(&mut self) -> Framebuffer<'_> {
         Framebuffer::new(
@@ -194,14 +263,54 @@ impl Platform for DisplayPlatform<'_> {
     }
 }
 
-impl DisplayPlatform<'_> {
-    fn wait_for_uart(&mut self) {
-        // The QEMU PL011 model asserts RX IRQ while its FIFO is nonempty. IRQ
-        // delivery stays masked from startup, so no exception handler is entered.
-        // If input arrives after this check, the pending level wakes QEMU's WFI.
-        // SAFETY: these are QEMU raspi0 registers and no other source is enabled.
+impl WaitPlatform for DisplayPlatform<'_> {
+    type WaitError = &'static str;
+    fn wait_for_work(&mut self, deadline_ms: Option<u64>) -> Result<(), Self::WaitError> {
+        // Clear the old level before arming a new compare, never afterwards.
+        // SAFETY: these registers belong to QEMU's raspi0 model. Pending UART
+        // and timer levels wake its WFI while exception delivery remains masked.
         unsafe {
-            if core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0 {
+            core::ptr::write_volatile(TIMER_STATUS as *mut u32, TIMER_IRQ);
+            if let Some(deadline) = deadline_ms {
+                let (now, now_ms) = self.clock.sample().ok_or("clock")?;
+                if deadline <= now_ms {
+                    return Ok(());
+                }
+                let horizon = now.checked_add(500_000).ok_or("clock overflow")?;
+                let target = deadline
+                    .checked_mul(1_000)
+                    .and_then(|offset| self.clock.origin.checked_add(offset))
+                    .map_or(horizon, |absolute| absolute.min(horizon));
+                core::ptr::write_volatile(TIMER_COMPARE_1 as *mut u32, target as u32);
+                core::ptr::write_volatile(IRQ_ENABLE_1 as *mut u32, TIMER_IRQ);
+                // A late compare would otherwise wait for a 32-bit wrap.
+                if self.clock.sample().ok_or("clock")?.0 >= target {
+                    return Ok(());
+                }
+            } else {
+                core::ptr::write_volatile(IRQ_DISABLE_1 as *mut u32, TIMER_IRQ);
+            }
+            if self.sample.is_none()
+                && core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
+            {
+                #[cfg(feature = "qemu-display-probe")]
+                if core::mem::take(&mut self.force_timer_pending) {
+                    let target = self.clock.sample().ok_or("clock")?.0 + 2_000;
+                    core::ptr::write_volatile(TIMER_STATUS as *mut u32, TIMER_IRQ);
+                    core::ptr::write_volatile(TIMER_COMPARE_1 as *mut u32, target as u32);
+                    core::ptr::write_volatile(IRQ_ENABLE_1 as *mut u32, TIMER_IRQ);
+                    let mut pending = false;
+                    for _ in 0..2_000_000 {
+                        if core::ptr::read_volatile(IRQ_PENDING_1 as *const u32) & TIMER_IRQ != 0 {
+                            pending = true;
+                            break;
+                        }
+                    }
+                    if !pending {
+                        panic!("forced pending timer interrupt");
+                    }
+                    write0(b"AXIA: QEMU pending timer IRQ before WFI\n\0");
+                }
                 #[cfg(feature = "qemu-display-probe")]
                 if core::mem::take(&mut self.force_pending) {
                     // Inject a byte through QEMU's PL011 loopback after the final
@@ -220,6 +329,7 @@ impl DisplayPlatform<'_> {
                 asm!("wfi", options(nostack));
             }
         }
+        Ok(())
     }
 }
 
@@ -255,30 +365,59 @@ extern "C" fn rust_main() -> ! {
         clock_quality: Quality::Valid,
         status: Status::Normal,
     };
+    let mut clock = QemuClock::new().expect("QEMU clock");
+    let now = clock.sample().expect("QEMU clock").1;
+    let mut timers = Timers::<1>::new();
+    timers
+        .arm(0, now.checked_add(1_000).expect("deadline"), Some(1_000))
+        .unwrap();
     let mut platform = DisplayPlatform {
         pixels,
         video,
-        sample: Some(Sample::uniform(sample, Some(0))),
+        sample: Some(Sample::uniform(sample, Some(now))),
+        clock,
+        live: !cfg!(feature = "qemu-display-probe"),
         #[cfg(feature = "qemu-display-probe")]
         force_pending: false,
+        #[cfg(feature = "qemu-display-probe")]
+        force_timer_pending: false,
     };
     let mut kernel =
-        Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), u64::MAX);
+        Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 5_000);
     let result = kernel.run_once(&mut platform).unwrap();
     if !result.rendered || !result.presented {
         panic!("render");
     }
     write0(b"AXIA: QEMU raspi0 display ready\n\0");
     loop {
-        let result = kernel.run_once(&mut platform).unwrap();
-        if result.presented {
+        let now = platform.clock.sample().expect("QEMU clock").1;
+        if let Some(expiration) = timers.poll(now).expect("timer clock") {
+            if !expiration.rescheduled {
+                panic!("timer overflow");
+            }
+            let mut next = sample;
+            if platform.live {
+                next.speed = Reading::valid(65 + ((now / 1_000) % 20) as u16);
+                next.rpm = Reading::valid(2_380 + ((now / 1_000) % 20) as u16 * 20);
+            }
+            platform.sample = Some(Sample::uniform(next, Some(now)));
+            #[cfg(feature = "qemu-display-probe")]
+            write0(b"AXIA: QEMU timer tick\n\0");
+            #[cfg(feature = "qemu-display-probe")]
+            if platform.live {
+                write0(b"AXIA: QEMU telemetry update\n\0");
+            }
+        }
+        let result = kernel
+            .drive_once_until(&mut platform, timers.next_deadline())
+            .unwrap();
+        if result.iteration.presented && result.iteration.inputs > 0 {
             match kernel.screen() {
                 axia_ui::Screen::Home => write0(b"AXIA: QEMU screen home\n\0"),
                 axia_ui::Screen::Engine => write0(b"AXIA: QEMU screen engine\n\0"),
                 axia_ui::Screen::Trip => write0(b"AXIA: QEMU screen trip\n\0"),
             }
         }
-        platform.wait_for_uart();
     }
 }
 
