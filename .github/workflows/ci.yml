@@ -57,6 +57,7 @@ jobs:
       - run: cargo build -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe --bin axia-qemu-raspi-display --target armv6-none-eabi --release
       - run: cargo clippy -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
       - run: timeout 60s python3 scripts/qemu-raspi-display-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display --probe
+      - run: timeout 90s python3 scripts/qemu-raspi-fault-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: cargo build -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi --release
       - run: cargo clippy -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
       - run: timeout 120s python3 scripts/qemu-raspi-persistent-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display

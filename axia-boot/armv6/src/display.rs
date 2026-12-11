@@ -72,16 +72,47 @@ _start:
     .section .text.display_irq_vectors, "ax"
     .balign 32
 display_irq_vectors:
-    b display_unexpected
-    b display_unexpected
-    b display_unexpected
-    b display_unexpected
-    b display_unexpected
-    b display_unexpected
+    b display_reset_fault
+    b display_undefined_fault
+    b display_svc_fault
+    b display_prefetch_fault
+    b display_data_fault
+    b display_reserved_fault
     b display_irq_entry
-    b display_unexpected
-display_unexpected:
-    b display_unexpected
+    b display_fiq_fault
+display_reset_fault:
+    mov r0, #0
+    mov r1, #0
+    mov r2, #0
+    b display_fault_entry
+display_undefined_fault:
+    mov r0, #1
+    b display_fault_with_context
+display_svc_fault:
+    mov r0, #2
+    b display_fault_with_context
+display_prefetch_fault:
+    mov r0, #3
+    b display_fault_with_context
+display_data_fault:
+    mov r0, #4
+    b display_fault_with_context
+display_reserved_fault:
+    mov r0, #5
+    mov r1, #0
+    mov r2, #0
+    b display_fault_entry
+display_fiq_fault:
+    mov r0, #6
+display_fault_with_context:
+    mov r1, lr
+    mrs r2, spsr
+display_fault_entry:
+    cpsid if
+    ldr sp, =display_fault_stack_top
+    bl display_fatal
+3:  wfi
+    b 3b
 display_irq_entry:
     stmdb sp!, {{r0-r3, r12, lr}}
     bl irq_dispatch
@@ -93,8 +124,47 @@ display_irq_entry:
 display_irq_stack:
     .space 4096
 display_irq_stack_top:
+
+    .section .bss.display_fault_stack, "aw", %nobits
+    .balign 8
+    .space 4096
+display_fault_stack_top:
 "#
 );
+
+#[cfg(feature = "qemu-display-probe")]
+global_asm!(
+    r#"
+    .syntax unified
+    .arm
+    .section .text.display_probes, "ax"
+    .global display_probe_undefined
+display_probe_undefined:
+    .global display_probe_undefined_instruction
+display_probe_undefined_instruction:
+    .word 0xe7f000f0
+    bx lr
+    .global display_probe_data
+display_probe_data:
+    mrc p15, 0, r1, c1, c0, 0
+    orr r1, r1, #2
+    mcr p15, 0, r1, c1, c0, 0
+    mov r1, #0
+    mcr p15, 0, r1, c7, c5, 4
+    .global display_probe_data_instruction
+display_probe_data_instruction:
+    ldr r2, [r0]
+    bx lr
+"#
+);
+
+#[cfg(feature = "qemu-display-probe")]
+extern "C" {
+    fn display_probe_undefined();
+    fn display_probe_data(address: *const u8);
+    static display_probe_undefined_instruction: u8;
+    static display_probe_data_instruction: u8;
+}
 
 const WIDTH: usize = 480;
 const HEIGHT: usize = 272;
@@ -190,6 +260,60 @@ fn write0(message: &'static [u8]) {
     unsafe {
         asm!("svc #0x123456", inout("r0") 4u32 => _, in("r1") message.as_ptr(), options(nostack))
     };
+}
+
+fn write_hex(value: u32) {
+    let mut digits = [0u8; 9];
+    for (index, digit) in digits[..8].iter_mut().enumerate() {
+        let nibble = ((value >> ((7 - index) * 4)) & 15) as u8;
+        *digit = if nibble < 10 {
+            b'0' + nibble
+        } else {
+            b'a' + nibble - 10
+        };
+    }
+    // SAFETY: the local NUL-terminated buffer lives for the semihosting call.
+    unsafe {
+        asm!("svc #0x123456", inout("r0") 4u32 => _, in("r1") digits.as_ptr(), options(nostack))
+    };
+}
+
+// Fatal paths are specific to QEMU semihosting; no recovery is attempted.
+#[no_mangle]
+extern "C" fn display_fatal(kind: u32, lr: u32, saved_cpsr: u32) -> ! {
+    write0(match kind {
+        0 => b"AXIA: QEMU fatal reset\n\0",
+        1 => b"AXIA: QEMU fatal undefined instruction\n\0",
+        2 => b"AXIA: QEMU fatal supervisor call\n\0",
+        3 => b"AXIA: QEMU fatal prefetch abort\n\0",
+        4 => b"AXIA: QEMU fatal data abort\n\0",
+        5 => b"AXIA: QEMU fatal reserved vector\n\0",
+        _ => b"AXIA: QEMU fatal FIQ\n\0",
+    });
+    if kind != 0 && kind != 5 {
+        write0(b"AXIA: exception LR=0x\0");
+        write_hex(lr);
+        write0(b"\nAXIA: saved CPSR=0x\0");
+        write_hex(saved_cpsr);
+        write0(b"\n\0");
+    }
+    if kind == 4 {
+        let status: u32;
+        let address: u32;
+        // SAFETY: ARM1176 fault registers are readable in this privileged QEMU image.
+        unsafe {
+            asm!("mrc p15, 0, {status}, c5, c0, 0", "mrc p15, 0, {address}, c6, c0, 0", status = out(reg) status, address = out(reg) address, options(nostack))
+        };
+        write0(b"AXIA: data fault status=0x\0");
+        write_hex(status);
+        write0(b"\nAXIA: data fault address=0x\0");
+        write_hex(address);
+        write0(b"\n\0");
+    }
+    write0(b"AXIA: QEMU halted\n\0");
+    loop {
+        unsafe { asm!("wfi", options(nostack)) }
+    }
 }
 
 fn framebuffer_address() -> Option<usize> {
@@ -358,6 +482,28 @@ impl Platform for DisplayPlatform<'_> {
                     self.backup_speed = !self.backup_speed;
                     self.source_change = true;
                     self.control_pending = true;
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'e' => {
+                    write0(b"AXIA: expected LR=0x\0");
+                    write_hex(core::ptr::addr_of!(display_probe_undefined_instruction) as u32 + 4);
+                    write0(b"\n\0");
+                    unsafe { display_probe_undefined() };
+                    panic!("undefined instruction did not fault");
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'a' => {
+                    // Pick an unaligned address even if the byte array itself is unaligned.
+                    let base = core::ptr::addr_of!(PIXELS).cast::<u8>();
+                    let offset = (4 - (base as usize & 3)) % 4 + 1;
+                    let address = base.wrapping_add(offset);
+                    write0(b"AXIA: expected LR=0x\0");
+                    write_hex(core::ptr::addr_of!(display_probe_data_instruction) as u32 + 8);
+                    write0(b"\nAXIA: expected fault address=0x\0");
+                    write_hex(address as u32);
+                    write0(b"\n\0");
+                    unsafe { display_probe_data(address) };
+                    panic!("unaligned access did not fault");
                 }
                 #[cfg(feature = "qemu-display-probe")]
                 b't' => self.force_pending = true,
