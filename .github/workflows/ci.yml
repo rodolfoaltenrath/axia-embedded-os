@@ -33,6 +33,12 @@ jobs:
       - run: cargo build -p axia-boot --features smoke --target thumbv7m-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/thumbv7m-none-eabi/release/axia-qemu-mps2
       - run: timeout 60s qemu-system-arm -M mps2-an385 -nographic -semihosting-config enable=on,target=native -kernel target/thumbv7m-none-eabi/release/axia-qemu-mps2
+      - run: cargo clippy -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
+      - run: cargo build -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
+      - run: timeout 45s python3 scripts/qemu-mps2-watchdog-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog
+      - run: cargo clippy -p axia-boot --features watchdog-hang --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
+      - run: cargo build -p axia-boot --features watchdog-hang --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
+      - run: timeout 45s python3 scripts/qemu-mps2-watchdog-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog --hang
       - run: cargo build -p axia-boot-virt --features smoke --target armv7a-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/armv7a-none-eabi/release/axia-qemu-virt
       - run: timeout 60s qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt

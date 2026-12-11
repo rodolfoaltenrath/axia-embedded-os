@@ -6,6 +6,8 @@ edition = "2021"
 [features]
 qemu-mps2 = []
 smoke = ["qemu-mps2"]
+watchdog-smoke = []
+watchdog-hang = ["watchdog-smoke"]
 
 [[bin]]
 name = "axia-qemu-mps2"
@@ -13,6 +15,13 @@ path = "src/main.rs"
 test = false
 bench = false
 required-features = ["qemu-mps2"]
+
+[[bin]]
+name = "axia-qemu-mps2-watchdog"
+path = "src/watchdog.rs"
+test = false
+bench = false
+required-features = ["watchdog-smoke"]
 
 [target.'cfg(target_arch = "arm")'.dependencies]
 axia-kernel = { path = "../axia-kernel" }

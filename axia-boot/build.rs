@@ -7,5 +7,6 @@ fn main() {
         fs::copy("memory.x", out.join("memory.x")).unwrap();
         println!("cargo:rustc-link-search={}", out.display());
         println!("cargo:rustc-link-arg-bin=axia-qemu-mps2=-Tlink.x");
+        println!("cargo:rustc-link-arg-bin=axia-qemu-mps2-watchdog=-Tlink.x");
     }
 }
