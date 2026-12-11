@@ -14,7 +14,7 @@ A tecla D imprime no terminal os contadores de diagnóstico do núcleo e a fonte
 
 Para gerar imagens fixas das três telas sem abrir uma janela, execute `cargo run -p axia-simulator -- --export-fixtures CAMINHO`. O diretório receberá `inicio.bmp`, `motor.bmp` e `viagem.bmp`, com dados simulados e relógio fixo. Use um diretório vazio: arquivos existentes não são substituídos e uma falha pode deixar uma exportação parcial.
 
-Há também uma [demonstração gráfica bare metal no QEMU ARMv6](axia-boot/armv6/README.md#demonstração-gráfica-no-qemu), com tela inicial e dados fixos; ela é independente do simulador desktop e não possui entrada interativa.
+Há também uma [demonstração gráfica bare metal no QEMU ARMv6](axia-boot/armv6/README.md#demonstração-gráfica-no-qemu), com dados fixos e navegação por comandos seriais; ela é independente do simulador desktop.
 
 Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador salva a cada dez segundos, ao reiniciar a viagem e ao fechar normalmente. Ao restaurar, distância, tempo e média ficam desatualizados porque o intervalo desligado é desconhecido; R inicia uma nova viagem. O arquivo `trip.lock` é mantido no diretório e impede a abertura simultânea por outra instância cooperante; não o remova enquanto estiver em uso. Sem essa opção, a viagem continua somente em memória.
 

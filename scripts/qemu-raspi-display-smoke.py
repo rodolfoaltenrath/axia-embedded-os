@@ -16,11 +16,13 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="axia-display-") as directory:
         monitor = os.path.join(directory, "monitor.sock")
+        serial = os.path.join(directory, "serial.sock")
         capture = os.path.join(directory, "screen.ppm")
         log_path = os.path.join(directory, "qemu.log")
         with open(log_path, "w+b") as log:
             process = subprocess.Popen(
-                [args.qemu, "-M", "raspi0", "-display", "none", "-serial", "none",
+                [args.qemu, "-M", "raspi0", "-display", "none",
+                 "-serial", f"unix:{serial},server=on,wait=off",
                  "-monitor", f"unix:{monitor},server=on,wait=off",
                  "-semihosting-config", "enable=on,target=native", "-kernel", args.image],
                 stdout=log, stderr=subprocess.STDOUT,
@@ -30,8 +32,8 @@ def main():
                 while time.monotonic() < deadline:
                     if process.poll() is not None:
                         raise RuntimeError("QEMU encerrou antes da captura")
-                    log.seek(0)
-                    output = log.read()
+                    with open(log_path, "rb") as reader:
+                        output = reader.read()
                     if b"AXIA: QEMU raspi0 display FAILED" in output:
                         raise RuntimeError("a imagem reportou falha")
                     if b"AXIA: QEMU raspi0 display ready" in output and os.path.exists(monitor):
@@ -40,9 +42,10 @@ def main():
                 else:
                     raise TimeoutError("imagem não apresentou o framebuffer em 30 segundos")
 
-                with socket.socket(socket.AF_UNIX) as conn:
+                with socket.socket(socket.AF_UNIX) as conn, socket.socket(socket.AF_UNIX) as input_conn:
                     conn.settimeout(5)
                     conn.connect(monitor)
+                    input_conn.connect(serial)
                     def read_prompt():
                         response = b""
                         while b"(qemu)" not in response:
@@ -53,10 +56,7 @@ def main():
                         return response
 
                     read_prompt()
-                    # QEMU may not have refreshed its display surface at the
-                    # instant the guest finishes writing; retry boundedly.
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
+                    def capture_pixels():
                         conn.sendall(f"screendump {capture}\n".encode())
                         response = read_prompt()
                         if not os.path.exists(capture):
@@ -67,6 +67,37 @@ def main():
                             raise RuntimeError("formato ou resolução inesperados")
                         if len(pixels) != 480 * 272 * 3:
                             raise RuntimeError("captura incompleta")
+                        return pixels
+
+                    def wait_for_screen(key, screen):
+                        marker = f"AXIA: QEMU screen {screen}\n".encode()
+                        with open(log_path, "rb") as reader:
+                            previous = reader.read().count(marker)
+                        input_conn.sendall(key)
+                        deadline = time.monotonic() + 10
+                        while time.monotonic() < deadline:
+                            if process.poll() is not None:
+                                raise RuntimeError("QEMU encerrou durante a navegação")
+                            with open(log_path, "rb") as reader:
+                                if reader.read().count(marker) > previous:
+                                    return
+                            time.sleep(0.02)
+                        raise TimeoutError(f"sem confirmação da tela {screen}")
+
+                    def wait_for_pixels(expected, equal):
+                        deadline = time.monotonic() + 10
+                        while time.monotonic() < deadline:
+                            pixels = capture_pixels()
+                            if (pixels == expected) == equal:
+                                return pixels
+                            time.sleep(0.05)
+                        raise TimeoutError("tela não atualizou após o comando")
+
+                    # QEMU may not have refreshed its display surface at the
+                    # instant the guest finishes writing; retry boundedly.
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        pixels = capture_pixels()
                         colors = set(zip(pixels[0::3], pixels[1::3], pixels[2::3]))
                         def pixel(x, y):
                             offset = (y * 480 + x) * 3
@@ -81,10 +112,29 @@ def main():
                                 with open(capture, "rb") as source, open(args.save, "xb") as destination:
                                     destination.write(source.read())
                             print(f"AXIA: QEMU display capture OK (480x272, {len(colors)} cores)")
+                            home = pixels
                             break
                         time.sleep(0.1)
                     else:
                         raise RuntimeError("o framebuffer capturado não contém o painel esperado")
+                    # The unknown byte is ignored before the valid command.
+                    wait_for_screen(b"x2", "engine")
+                    engine = wait_for_pixels(home, False)
+                    wait_for_screen(b"3", "trip")
+                    trip = wait_for_pixels(engine, False)
+                    if trip == home:
+                        raise RuntimeError("a tela de viagem coincide com a tela inicial")
+                    wait_for_screen(b"1", "home")
+                    wait_for_pixels(home, True)
+                    wait_for_screen(b"]", "engine")
+                    wait_for_pixels(engine, True)
+                    wait_for_screen(b"[", "home")
+                    wait_for_pixels(home, True)
+                    wait_for_screen(b"n", "home")
+                    wait_for_pixels(home, False)
+                    wait_for_screen(b"n", "home")
+                    wait_for_pixels(home, True)
+                    print("AXIA: QEMU serial navigation and theme OK")
             finally:
                 process.terminate()
                 try:

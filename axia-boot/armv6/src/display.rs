@@ -45,6 +45,13 @@ const MAIL_WRITE_STATUS: usize = 0x2000_b8b8;
 const MAIL_WRITE: usize = 0x2000_b8a0;
 const EMPTY: u32 = 0x4000_0000;
 const FULL: u32 = 0x8000_0000;
+// PL011 addresses are specific to QEMU's raspi0 model.
+const UART_DATA: usize = 0x2020_1000;
+const UART_FLAGS: usize = 0x2020_1018;
+const UART_LINE: usize = 0x2020_102c;
+const UART_CONTROL: usize = 0x2020_1030;
+const UART_RX_EMPTY: u32 = 1 << 4;
+const UART_RX_ERROR: u32 = 0x0f00;
 
 // QEMU's legacy framebuffer mailbox consumes this 16-byte-aligned buffer.
 #[repr(C, align(16))]
@@ -127,6 +134,29 @@ struct DisplayPlatform<'a> {
 impl Platform for DisplayPlatform<'_> {
     type PresentError = Infallible;
     fn poll_input(&mut self) -> Option<Input> {
+        // Bound unknown or malformed input per poll. The kernel also bounds
+        // the number of commands processed by each iteration.
+        for _ in 0..16 {
+            // SAFETY: only the QEMU raspi0 PL011 registers are accessed here.
+            let flags = unsafe { core::ptr::read_volatile(UART_FLAGS as *const u32) };
+            if flags & UART_RX_EMPTY != 0 {
+                return None;
+            }
+            // SAFETY: the preceding flags read reports data in the RX FIFO.
+            let data = unsafe { core::ptr::read_volatile(UART_DATA as *const u32) };
+            if data & UART_RX_ERROR != 0 {
+                continue;
+            }
+            match data as u8 {
+                b'1' => return Some(Input::Home),
+                b'2' => return Some(Input::Engine),
+                b'3' => return Some(Input::Trip),
+                b'[' => return Some(Input::Previous),
+                b']' => return Some(Input::Next),
+                b'n' | b'N' => return Some(Input::ToggleTheme),
+                _ => {}
+            }
+        }
         None
     }
     fn take_telemetry(&mut self) -> Option<Sample> {
@@ -161,6 +191,12 @@ extern "C" fn rust_main() -> ! {
     let Some(video) = framebuffer_address() else {
         panic!("QEMU framebuffer")
     };
+    // SAFETY: QEMU raspi0's emulated PL011 is configured with FIFO and RX/TX;
+    // the serial transport is synthetic and is not a GP-430 UART driver.
+    unsafe {
+        core::ptr::write_volatile(UART_LINE as *mut u32, 0x70);
+        core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
+    }
     // SAFETY: this single-core image enters once, and owns the staging buffer.
     let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PIXELS) };
     let sample = Telemetry {
@@ -193,10 +229,16 @@ extern "C" fn rust_main() -> ! {
     }
     write0(b"AXIA: QEMU raspi0 display ready\n\0");
     loop {
-        // This static demonstration has no configured input or wakeup source.
-        unsafe {
-            asm!("wfi", options(nomem, nostack));
+        let result = kernel.run_once(&mut platform).unwrap();
+        if result.presented {
+            match kernel.screen() {
+                axia_ui::Screen::Home => write0(b"AXIA: QEMU screen home\n\0"),
+                axia_ui::Screen::Engine => write0(b"AXIA: QEMU screen engine\n\0"),
+                axia_ui::Screen::Trip => write0(b"AXIA: QEMU screen trip\n\0"),
+            }
         }
+        // No interrupt-driven wakeup is configured in this QEMU-only image.
+        core::hint::spin_loop();
     }
 }
 

@@ -19,11 +19,13 @@ A saída inclui `AXIA: ARMv6 observed stack: ... bytes`, obtida por marcação d
 
 ## Demonstração gráfica no QEMU
 
-Uma imagem separada usa o framebuffer emulado de `raspi0` para apresentar a tela inicial com dados fixos. Ela não implementa entrada ou navegação e não é firmware para o GP-430. O dispositivo e o protocolo usados são os do [modelo de framebuffer do QEMU](https://github.com/qemu/qemu/blob/master/hw/display/bcm2835_fb.c) e da [máquina Raspberry Pi emulada](https://www.qemu.org/docs/master/system/arm/raspi.html).
+Uma imagem separada usa o framebuffer e a serial emulados de `raspi0` para apresentar as três telas com dados fixos. A entrada pela serial é consultada continuamente, consumindo CPU; esta imagem não implementa espera por interrupção nem é firmware para o GP-430. Os dispositivos e protocolos são os do [modelo de framebuffer do QEMU](https://github.com/qemu/qemu/blob/master/hw/display/bcm2835_fb.c) e da [máquina Raspberry Pi emulada](https://www.qemu.org/docs/master/system/arm/raspi.html).
 
 ```sh
 cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-display --bin axia-qemu-raspi-display --target armv6-none-eabi --release
-qemu-system-arm -M raspi0 -display gtk -serial none -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-raspi-display
+qemu-system-arm -M raspi0 -display gtk -serial stdio -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-raspi-display
 ```
 
-A janela exige QEMU compilado com o backend gráfico escolhido e um ambiente gráfico disponível. Para verificar sem janela, execute `python3 scripts/qemu-raspi-display-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display`; o teste solicita uma captura ao monitor do QEMU e confere dimensões e elementos do painel. Passe `--save arquivo.ppm` para guardar a imagem sem sobrescrever outro arquivo. No Windows com QEMU e Python no WSL, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-raspi-display-smoke.ps1 -Distribution FedoraLinux-44`; omita `-Distribution` para usar a distribuição padrão.
+A janela exige QEMU compilado com o backend gráfico escolhido e um ambiente gráfico disponível. No terminal que executa o QEMU, digite `1`, `2` ou `3` para selecionar uma tela, `[` e `]` para navegar, e `n` para alternar o tema. Essa entrada serial não simula toque.
+
+Para verificar sem janela, execute `python3 scripts/qemu-raspi-display-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display`; o teste envia comandos seriais e usa o monitor do QEMU para capturar e comparar as telas e os temas. Passe `--save arquivo.ppm` para guardar a tela inicial sem sobrescrever outro arquivo. No Windows com QEMU e Python no WSL, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-raspi-display-smoke.ps1 -Distribution FedoraLinux-44`; omita `-Distribution` para usar a distribuição padrão.
