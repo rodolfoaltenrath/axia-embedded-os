@@ -42,6 +42,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 ## 4. Telemetria e viagem
 
 - **Entregue:** leituras inicialmente indisponíveis; qualidade e expiração por campo; proteção contra horários ausentes, futuros e fora de ordem; simulação de dados.
+- **Entregue:** validação de data e hora civil, incluindo anos bissextos, antes da exibição; amostras corrigidas precisam de um novo horário de aquisição.
 - **Entregue:** manutenção do maior horário observado após regressão ou ausência de relógio e rejeição de valores conflitantes que reutilizem o mesmo instante de captura, com verificação até a renderização.
 - **Entregue:** agregação `no_std` de atualizações parciais, preservando horários por campo e rejeitando horários duplicados, antigos, futuros ou com relógio indisponível/regressivo; integração testada com expiração no núcleo.
 - **Planejado:** arbitragem entre fontes concorrentes, tratamento de falhas de dispositivos e limites plausíveis baseados em especificações verificadas.

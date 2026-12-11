@@ -74,6 +74,25 @@ impl Default for Telemetry {
         }
     }
 }
+impl Telemetry {
+    /// Calendar validity only; this does not establish clock accuracy,
+    /// timezone or whether the source has synchronized with a trusted clock.
+    fn valid_calendar(&self) -> bool {
+        if !(1..=9999).contains(&self.year) || self.hour > 23 || self.minute > 59 {
+            return false;
+        }
+        let leap = self.year.is_multiple_of(4)
+            && (!self.year.is_multiple_of(100) || self.year.is_multiple_of(400));
+        let days = match self.month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => return false,
+        };
+        (1..=days).contains(&self.day)
+    }
+}
 /// Capture times share the platform's monotonic clock domain. A missing time
 /// means the corresponding reading's age is unknown and cannot be trusted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -251,6 +270,9 @@ impl Freshness {
             regressed,
         ) {
             reject_quality(&mut sample.data.clock_quality);
+        }
+        if sample.data.clock_quality == Quality::Valid && !sample.data.valid_calendar() {
+            sample.data.clock_quality = Quality::Invalid;
         }
         if rejected(
             &mut self.high_water.status,
@@ -602,5 +624,67 @@ mod tests {
         assert_eq!(newer.speed, Reading::valid(99));
         assert_eq!(newer.clock_quality, Quality::Valid);
         assert_eq!(newer.status, Status::Warning);
+    }
+
+    #[test]
+    fn invalid_calendar_fields_fail_closed_without_affecting_other_readings() {
+        let cases = [
+            (2024, 2, 29, 23, 59, true),
+            (2000, 2, 29, 0, 0, true),
+            (1900, 2, 29, 0, 0, false),
+            (2023, 2, 29, 0, 0, false),
+            (2024, 4, 31, 0, 0, false),
+            (2024, 1, 0, 0, 0, false),
+            (2024, 0, 1, 0, 0, false),
+            (2024, 13, 1, 0, 0, false),
+            (2024, 1, 1, 24, 0, false),
+            (2024, 1, 1, 0, 60, false),
+            (0, 1, 1, 0, 0, false),
+            (10_000, 1, 1, 0, 0, false),
+        ];
+        for (year, month, day, hour, minute, valid) in cases {
+            let data = Telemetry {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                clock_quality: Quality::Valid,
+                speed: Reading::valid(42),
+                ..Telemetry::default()
+            };
+            let mut freshness = Freshness::new(1_000);
+            freshness.observe(Sample::uniform(data, Some(100)));
+            let result = freshness.update(Some(100));
+            assert_eq!(
+                result.clock_quality,
+                if valid {
+                    Quality::Valid
+                } else {
+                    Quality::Invalid
+                },
+                "{year}-{month}-{day} {hour}:{minute}"
+            );
+            assert_eq!(result.speed, Reading::valid(42));
+        }
+    }
+
+    #[test]
+    fn corrected_calendar_requires_a_new_capture_time() {
+        let mut freshness = Freshness::new(1_000);
+        let mut data = Telemetry {
+            year: 2023,
+            month: 2,
+            day: 29,
+            clock_quality: Quality::Valid,
+            ..Telemetry::default()
+        };
+        freshness.observe(Sample::uniform(data, Some(100)));
+        assert_eq!(freshness.update(Some(100)).clock_quality, Quality::Invalid);
+        data.day = 28;
+        freshness.observe(Sample::uniform(data, Some(100)));
+        assert_eq!(freshness.update(Some(101)).clock_quality, Quality::Stale);
+        freshness.observe(Sample::uniform(data, Some(102)));
+        assert_eq!(freshness.update(Some(102)).clock_quality, Quality::Valid);
     }
 }

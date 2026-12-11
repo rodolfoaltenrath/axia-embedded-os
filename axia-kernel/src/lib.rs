@@ -630,4 +630,43 @@ mod tests {
         assert!(kernel.run_once(&mut platform).unwrap().rendered);
         assert_eq!(checksum(&platform.pixels), fresh);
     }
+    #[test]
+    fn impossible_calendar_is_hidden_and_recovers_on_new_sample() {
+        use axia_telemetry::{Quality, Sample};
+        let mut data = Telemetry {
+            year: 2024,
+            month: 2,
+            day: 29,
+            hour: 12,
+            minute: 30,
+            clock_quality: Quality::Valid,
+            ..Telemetry::default()
+        };
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: Some(Sample::uniform(data, Some(100))),
+            now: Some(100),
+        };
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        let checksum = |pixels: &[u8]| {
+            pixels.iter().fold(0u64, |acc, &p| {
+                acc.wrapping_mul(31).wrapping_add(u64::from(p))
+            })
+        };
+        let valid = checksum(&platform.pixels);
+        data.year = 2023;
+        platform.now = Some(101);
+        platform.sample = Some(Sample::uniform(data, Some(101)));
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_ne!(checksum(&platform.pixels), valid);
+        data.year = 2024;
+        platform.now = Some(102);
+        platform.sample = Some(Sample::uniform(data, Some(102)));
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(checksum(&platform.pixels), valid);
+    }
 }

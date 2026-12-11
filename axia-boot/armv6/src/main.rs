@@ -197,6 +197,19 @@ extern "C" fn rust_main() -> ! {
         panic!("touch mapping");
     }
     write0(b"AXIA: ARMv6 touch mapping OK\n\0");
+    let mut freshness = axia_telemetry::Freshness::new(1000);
+    let clock = axia_telemetry::Telemetry {
+        year: 2023,
+        month: 2,
+        day: 29,
+        clock_quality: axia_telemetry::Quality::Valid,
+        ..axia_telemetry::Telemetry::default()
+    };
+    freshness.observe(Sample::uniform(clock, Some(1)));
+    if freshness.update(Some(1)).clock_quality != axia_telemetry::Quality::Invalid {
+        panic!("invalid calendar");
+    }
+    write0(b"AXIA: ARMv6 invalid calendar rejected\n\0");
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
     exit(true)
 }
