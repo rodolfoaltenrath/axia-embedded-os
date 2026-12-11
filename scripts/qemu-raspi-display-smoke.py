@@ -12,6 +12,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("image")
     parser.add_argument("--qemu", default="qemu-system-arm")
+    parser.add_argument("--probe", action="store_true", help="exercise the test-only pending IRQ probe")
     parser.add_argument("--save", help="save the captured PPM without overwriting")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="axia-display-") as directory:
@@ -134,7 +135,16 @@ def main():
                     wait_for_pixels(home, False)
                     wait_for_screen(b"n", "home")
                     wait_for_pixels(home, True)
+                    # Probe feature injects UART data after its empty check,
+                    # before WFI, with the IRQ already pending and masked.
                     print("AXIA: QEMU serial navigation and theme OK")
+                    if args.probe:
+                        wait_for_screen(b"t", "engine")
+                        wait_for_pixels(engine, True)
+                        with open(log_path, "rb") as reader:
+                            if b"AXIA: QEMU pending UART IRQ before WFI" not in reader.read():
+                                raise RuntimeError("a prova de IRQ pendente não foi executada")
+                        print("AXIA: QEMU pending IRQ before WFI OK")
             finally:
                 process.terminate()
                 try:

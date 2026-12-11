@@ -6,6 +6,7 @@ edition = "2021"
 [features]
 qemu-armv6 = []
 qemu-display = ["qemu-armv6"]
+qemu-display-probe = ["qemu-display"]
 
 [[bin]]
 name = "axia-qemu-armv6"

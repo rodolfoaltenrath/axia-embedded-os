@@ -50,6 +50,10 @@ const UART_DATA: usize = 0x2020_1000;
 const UART_FLAGS: usize = 0x2020_1018;
 const UART_LINE: usize = 0x2020_102c;
 const UART_CONTROL: usize = 0x2020_1030;
+const UART_INTERRUPT_MASK: usize = 0x2020_1038;
+const IRQ_ENABLE_2: usize = 0x2000_b214;
+#[cfg(feature = "qemu-display-probe")]
+const IRQ_PENDING_2: usize = 0x2000_b208;
 const UART_RX_EMPTY: u32 = 1 << 4;
 const UART_RX_ERROR: u32 = 0x0f00;
 
@@ -130,6 +134,8 @@ struct DisplayPlatform<'a> {
     pixels: &'a mut [u8],
     video: usize,
     sample: Option<Sample>,
+    #[cfg(feature = "qemu-display-probe")]
+    force_pending: bool,
 }
 impl Platform for DisplayPlatform<'_> {
     type PresentError = Infallible;
@@ -154,6 +160,8 @@ impl Platform for DisplayPlatform<'_> {
                 b'[' => return Some(Input::Previous),
                 b']' => return Some(Input::Next),
                 b'n' | b'N' => return Some(Input::ToggleTheme),
+                #[cfg(feature = "qemu-display-probe")]
+                b't' => self.force_pending = true,
                 _ => {}
             }
         }
@@ -186,6 +194,35 @@ impl Platform for DisplayPlatform<'_> {
     }
 }
 
+impl DisplayPlatform<'_> {
+    fn wait_for_uart(&mut self) {
+        // The QEMU PL011 model asserts RX IRQ while its FIFO is nonempty. IRQ
+        // delivery stays masked from startup, so no exception handler is entered.
+        // If input arrives after this check, the pending level wakes QEMU's WFI.
+        // SAFETY: these are QEMU raspi0 registers and no other source is enabled.
+        unsafe {
+            if core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0 {
+                #[cfg(feature = "qemu-display-probe")]
+                if core::mem::take(&mut self.force_pending) {
+                    // Inject a byte through QEMU's PL011 loopback after the final
+                    // empty check and before WFI. The pending IRQ must wake WFI.
+                    core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x381);
+                    core::ptr::write_volatile(UART_DATA as *mut u32, u32::from(b'2'));
+                    core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
+                    if core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
+                        || core::ptr::read_volatile(IRQ_PENDING_2 as *const u32) & (1 << (57 - 32))
+                            == 0
+                    {
+                        panic!("forced pending UART interrupt");
+                    }
+                    write0(b"AXIA: QEMU pending UART IRQ before WFI\n\0");
+                }
+                asm!("wfi", options(nostack));
+            }
+        }
+    }
+}
+
 #[no_mangle]
 extern "C" fn rust_main() -> ! {
     let Some(video) = framebuffer_address() else {
@@ -196,6 +233,8 @@ extern "C" fn rust_main() -> ! {
     unsafe {
         core::ptr::write_volatile(UART_LINE as *mut u32, 0x70);
         core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
+        core::ptr::write_volatile(UART_INTERRUPT_MASK as *mut u32, 1 << 4);
+        core::ptr::write_volatile(IRQ_ENABLE_2 as *mut u32, 1 << (57 - 32));
     }
     // SAFETY: this single-core image enters once, and owns the staging buffer.
     let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PIXELS) };
@@ -220,6 +259,8 @@ extern "C" fn rust_main() -> ! {
         pixels,
         video,
         sample: Some(Sample::uniform(sample, Some(0))),
+        #[cfg(feature = "qemu-display-probe")]
+        force_pending: false,
     };
     let mut kernel =
         Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), u64::MAX);
@@ -237,8 +278,7 @@ extern "C" fn rust_main() -> ! {
                 axia_ui::Screen::Trip => write0(b"AXIA: QEMU screen trip\n\0"),
             }
         }
-        // No interrupt-driven wakeup is configured in this QEMU-only image.
-        core::hint::spin_loop();
+        platform.wait_for_uart();
     }
 }
 
