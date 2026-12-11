@@ -56,7 +56,8 @@ impl Aggregator {
     }
 
     /// Reject missing/regressing clocks, future times and duplicate or older
-    /// captures. Rejected fields never replace the last accepted value.
+    /// captures. A conflicting duplicate invalidates the affected field until
+    /// a newer capture; older or identical duplicates leave it unchanged.
     pub fn merge(&mut self, update: Update, now_ms: Option<u64>) -> MergeResult {
         let usable_now = match (self.last_now_ms, now_ms) {
             (_, None) => None,
@@ -71,6 +72,16 @@ impl Aggregator {
             matches!(now, Some(now) if item.captured_at_ms <= now)
                 && old.is_none_or(|old| item.captured_at_ms > old)
         }
+        fn duplicate_conflict<T: PartialEq>(
+            item: &Timed<T>,
+            old: Option<u64>,
+            now: Option<u64>,
+            value: &T,
+        ) -> bool {
+            matches!(now, Some(now) if item.captured_at_ms <= now)
+                && old == Some(item.captured_at_ms)
+                && item.value != *value
+        }
         macro_rules! field {
             ($field:ident) => {
                 if let Some(item) = update.$field {
@@ -79,6 +90,14 @@ impl Aggregator {
                         self.captured_at_ms.$field = Some(item.captured_at_ms);
                         result.accepted += 1;
                     } else {
+                        if duplicate_conflict(
+                            &item,
+                            self.captured_at_ms.$field,
+                            usable_now,
+                            &self.data.$field,
+                        ) {
+                            self.data.$field.quality = Quality::Invalid;
+                        }
                         result.rejected += 1;
                     }
                 }
@@ -92,7 +111,23 @@ impl Aggregator {
         field!(distance_tenths);
         field!(elapsed_seconds);
         field!(average_tenths);
-        field!(status);
+        if let Some(item) = update.status {
+            if accept(&item, self.captured_at_ms.status, usable_now) {
+                self.data.status = item.value;
+                self.captured_at_ms.status = Some(item.captured_at_ms);
+                result.accepted += 1;
+            } else {
+                if duplicate_conflict(
+                    &item,
+                    self.captured_at_ms.status,
+                    usable_now,
+                    &self.data.status,
+                ) {
+                    self.data.status = Status::Unavailable;
+                }
+                result.rejected += 1;
+            }
+        }
         if let Some(item) = update.clock {
             if accept(&item, self.captured_at_ms.clock, usable_now) {
                 self.data.day = item.value.day;
@@ -104,6 +139,17 @@ impl Aggregator {
                 self.captured_at_ms.clock = Some(item.captured_at_ms);
                 result.accepted += 1;
             } else {
+                let previous = Clock {
+                    day: self.data.day,
+                    month: self.data.month,
+                    year: self.data.year,
+                    hour: self.data.hour,
+                    minute: self.data.minute,
+                    quality: self.data.clock_quality,
+                };
+                if duplicate_conflict(&item, self.captured_at_ms.clock, usable_now, &previous) {
+                    self.data.clock_quality = Quality::Invalid;
+                }
                 result.rejected += 1;
             }
         }
@@ -192,16 +238,16 @@ mod tests {
             },
             Some(100),
         );
-        for (capture, now) in [
-            (99, Some(101)),
-            (100, Some(102)),
-            (200, Some(103)),
-            (104, None),
-            (104, Some(99)),
+        for (value, capture, now) in [
+            (99, 99, Some(101)),
+            (50, 100, Some(102)),
+            (99, 200, Some(103)),
+            (99, 104, None),
+            (99, 104, Some(99)),
         ] {
             let result = aggregate.merge(
                 Update {
-                    speed: at(Reading::valid(99), capture),
+                    speed: at(Reading::valid(value), capture),
                     ..Update::default()
                 },
                 now,
@@ -267,5 +313,57 @@ mod tests {
             (10, 15, 21)
         );
         assert_eq!(sample.captured_at_ms.clock, Some(1));
+    }
+
+    #[test]
+    fn conflicting_duplicates_invalidate_each_field_until_newer_capture() {
+        let clock = Clock {
+            day: 11,
+            month: 12,
+            year: 2026,
+            hour: 12,
+            minute: 0,
+            quality: Quality::Valid,
+        };
+        let mut aggregate = Aggregator::new();
+        let original = Update {
+            speed: at(Reading::valid(60), 10),
+            rpm: at(Reading::valid(1000), 10),
+            clock: at(clock, 10),
+            status: at(Status::Normal, 10),
+            ..Update::default()
+        };
+        assert_eq!(aggregate.merge(original, Some(10)).accepted, 4);
+        assert_eq!(aggregate.merge(original, Some(10)).rejected, 4);
+        assert_eq!(aggregate.snapshot().data.speed, Reading::valid(60));
+        let mut changed_clock = clock;
+        changed_clock.minute = 1;
+        let conflict = Update {
+            speed: at(Reading::valid(500), 10),
+            clock: at(changed_clock, 10),
+            status: at(Status::Warning, 10),
+            ..Update::default()
+        };
+        assert_eq!(aggregate.merge(conflict, Some(10)).rejected, 3);
+        let invalid = aggregate.snapshot();
+        assert_eq!(invalid.data.speed.quality, Quality::Invalid);
+        assert_eq!(invalid.data.rpm, Reading::valid(1000));
+        assert_eq!(invalid.data.clock_quality, Quality::Invalid);
+        assert_eq!(invalid.data.status, Status::Unavailable);
+        aggregate.merge(original, Some(10));
+        assert_eq!(aggregate.snapshot().data.speed.quality, Quality::Invalid);
+        assert_eq!(aggregate.snapshot().data.clock_quality, Quality::Invalid);
+        assert_eq!(aggregate.snapshot().data.status, Status::Unavailable);
+        let fresh = Update {
+            speed: at(Reading::valid(61), 11),
+            clock: at(clock, 11),
+            status: at(Status::Normal, 11),
+            ..Update::default()
+        };
+        assert_eq!(aggregate.merge(fresh, Some(11)).accepted, 3);
+        let recovered = aggregate.snapshot();
+        assert_eq!(recovered.data.speed, Reading::valid(61));
+        assert_eq!(recovered.data.clock_quality, Quality::Valid);
+        assert_eq!(recovered.data.status, Status::Normal);
     }
 }

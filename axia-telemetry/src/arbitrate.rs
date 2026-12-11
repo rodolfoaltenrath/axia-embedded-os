@@ -12,6 +12,7 @@ pub enum Error {
     ClockWentBackwards,
     FutureCapture,
     OldOrDuplicateCapture,
+    ConflictingCapture,
 }
 
 /// The caller must propagate `Unavailable` or a clock error as an unavailable
@@ -63,7 +64,8 @@ impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
     }
 
     /// Store a source update, including explicit unavailable or invalid data.
-    /// Rejected captures never replace that source's latest accepted capture.
+    /// Older and identical duplicate captures leave the source untouched.
+    /// A conflicting duplicate invalidates that source until a newer capture.
     pub fn observe(
         &mut self,
         source: usize,
@@ -78,8 +80,23 @@ impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
             return Err(Error::FutureCapture);
         }
         let slot = &mut self.sources[source];
-        if slot.is_some_and(|old| reading.captured_at_ms <= old.captured_at_ms) {
-            return Err(Error::OldOrDuplicateCapture);
+        if let Some(old) = slot {
+            if reading.captured_at_ms < old.captured_at_ms {
+                return Err(Error::OldOrDuplicateCapture);
+            }
+            if reading.captured_at_ms == old.captured_at_ms {
+                if reading.value != old.value {
+                    old.value.quality = Quality::Invalid;
+                    if self
+                        .selected
+                        .is_some_and(|(selected, _)| selected == source)
+                    {
+                        self.selected = None;
+                    }
+                    return Err(Error::ConflictingCapture);
+                }
+                return Err(Error::OldOrDuplicateCapture);
+            }
         }
         *slot = Some(reading);
         Ok(())
@@ -209,26 +226,57 @@ mod tests {
         selector.observe(0, reading(2, 9), Some(9)).unwrap();
         assert_eq!(
             selector.observe(0, reading(3, 9), Some(9)),
-            Err(Error::OldOrDuplicateCapture)
+            Err(Error::ConflictingCapture)
         );
         assert_eq!(
             selector.observe(0, reading(3, 8), Some(9)),
             Err(Error::OldOrDuplicateCapture)
         );
-        assert!(matches!(
-            selector.select(Some(9)),
-            Ok(Selection::Reading {
-                reading: Timed {
-                    value: Reading { value: 2, .. },
-                    ..
-                },
-                ..
-            })
-        ));
+        assert_eq!(selector.select(Some(9)), Ok(Selection::Unavailable));
         assert_eq!(selector.select(Some(19)), Ok(Selection::Unavailable));
         assert_eq!(
             Selector::<u8, 0>::new([]).select(Some(0)),
             Ok(Selection::Unavailable)
         );
+    }
+
+    #[test]
+    fn conflicting_capture_invalidates_only_its_source_until_newer_data() {
+        let mut selector = Selector::<u16, 2>::new([100, 100]);
+        selector.observe(0, reading(60, 10), Some(10)).unwrap();
+        assert!(matches!(
+            selector.select(Some(10)),
+            Ok(Selection::Reading { source: 0, .. })
+        ));
+        assert_eq!(
+            selector.observe(0, reading(60, 10), Some(10)),
+            Err(Error::OldOrDuplicateCapture)
+        );
+        assert!(matches!(
+            selector.select(Some(10)),
+            Ok(Selection::Reading { source: 0, .. })
+        ));
+        selector.observe(1, reading(61, 11), Some(11)).unwrap();
+        assert_eq!(
+            selector.observe(0, reading(500, 10), Some(11)),
+            Err(Error::ConflictingCapture)
+        );
+        assert!(matches!(
+            selector.select(Some(11)),
+            Ok(Selection::Reading { source: 1, .. })
+        ));
+        assert_eq!(
+            selector.observe(0, reading(60, 10), Some(11)),
+            Err(Error::ConflictingCapture)
+        );
+        assert!(matches!(
+            selector.select(Some(11)),
+            Ok(Selection::Reading { source: 1, .. })
+        ));
+        selector.observe(0, reading(62, 12), Some(12)).unwrap();
+        assert!(matches!(
+            selector.select(Some(12)),
+            Ok(Selection::Reading { source: 0, .. })
+        ));
     }
 }

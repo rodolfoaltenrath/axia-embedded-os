@@ -781,6 +781,68 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_speed_capture_is_hidden_and_marks_trip_incomplete() {
+        use axia_telemetry::{
+            aggregate::{Timed, Update},
+            sources::{SourceTimeouts, Sources},
+            trip::{Trip, TripError},
+            validation::{Bounds, Limits},
+            Quality,
+        };
+        let mut sources = Sources::<2>::new(SourceTimeouts::uniform([1000, 1000]));
+        let limits = Limits {
+            speed: Bounds::new(0, 200),
+            ..Limits::default()
+        };
+        let update = |value, at| {
+            limits.apply(Update {
+                speed: Some(Timed {
+                    value: Reading::valid(value),
+                    captured_at_ms: at,
+                }),
+                ..Update::default()
+            })
+        };
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut trip = Trip::new(1000);
+        sources.observe(0, update(60, 10), Some(10)).unwrap();
+        let selected = sources.evaluate(Some(10));
+        trip.observe(10, selected.sample.data.speed).unwrap();
+        platform.inner.now = Some(10);
+        platform.inner.sample = Some(selected.sample);
+        kernel.run_once(&mut platform).unwrap();
+        let normal = platform.inner.pixels;
+
+        assert_eq!(
+            sources
+                .observe(0, update(500, 10), Some(10))
+                .unwrap()
+                .rejected,
+            1
+        );
+        let conflict = sources.evaluate(Some(10));
+        assert_eq!(conflict.sample.data.speed.quality, Quality::Unavailable);
+        assert_eq!(
+            trip.observe(10, conflict.sample.data.speed),
+            Err(TripError::ConflictingSample)
+        );
+        platform.inner.sample = Some(conflict.sample);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_ne!(platform.inner.pixels, normal);
+        sources.observe(0, update(60, 10), Some(10)).unwrap();
+        assert_eq!(
+            sources.evaluate(Some(10)).sample.data.speed.quality,
+            Quality::Unavailable
+        );
+        sources.observe(1, update(61, 11), Some(11)).unwrap();
+        let recovered = sources.evaluate(Some(11));
+        assert_eq!(recovered.sources.speed, Some(1));
+        trip.observe(11, recovered.sample.data.speed).unwrap();
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+    }
+
+    #[test]
     fn platform_delivers_independent_sensor_deadlines() {
         use axia_telemetry::{CaptureTimes, Sample, Status};
         let data = Telemetry {

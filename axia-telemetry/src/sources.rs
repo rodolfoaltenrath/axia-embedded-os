@@ -98,6 +98,7 @@ impl<const N: usize> Sources<N> {
 
     /// Publish a partial source update. Each populated field is independently
     /// accepted or rejected; invalid source indexes leave all fields untouched.
+    /// A conflicting duplicate is rejected but invalidates that source's field.
     /// Always evaluate after an update, even if all fields were rejected.
     pub fn observe(
         &mut self,
