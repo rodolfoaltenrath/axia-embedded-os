@@ -17,6 +17,17 @@ O alvo e a construção de `core` são experimentais: atualizações do compilad
 
 A saída inclui `AXIA: ARMv6 observed stack: ... bytes`, obtida por marcação da pilha e leitura do ponteiro ao fim do teste. É uma observação dos caminhos executados, sujeita a marcas iguais ao padrão, regiões reservadas sem escrita e trabalho posterior à leitura; não é limite máximo nem detecção completa de estouro.
 
+## Bancada de interrupções ARMv6
+
+Uma imagem separada instala a tabela de vetores e uma pilha de IRQ, habilita o comparador do temporizador emulado e executa um tratador real. O teste verifica despertar após programar o temporizador, inclusive com a interrupção já pendente antes de `WFI`, publicação e saturação de uma fila limitada e preservação de `r0` a `r12` no retorno da IRQ. Os acessos compartilhados usam IRQ mascarada em um único núcleo; não há aninhamento, SMP ou garantia de tempo real. Exceções inesperadas param a imagem e são detectadas pelo timeout externo. A bancada gráfica ainda usa o próprio mecanismo de espera com IRQ mascarada.
+
+```sh
+cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-irq --bin axia-qemu-raspi-irq --target armv6-none-eabi --release
+timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-raspi-irq
+```
+
+No Windows com QEMU no WSL, execute `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-armv6-irq-smoke.ps1 -Distribution FedoraLinux-44`. Os endereços e o tratamento são específicos do QEMU e não indicam compatibilidade com o GP-430. A tabela de vetores e o modelo de exceções seguem o [manual técnico ARM1176JZF-S](https://www.scs.stanford.edu/~zyedidia/docs/arm/arm1176.pdf); o temporizador é o [modelo do QEMU](https://github.com/qemu/qemu/blob/master/hw/timer/bcm2835_systmr.c).
+
 ## Demonstração gráfica no QEMU
 
 Uma imagem separada usa o framebuffer e a serial emulados de `raspi0` para apresentar as três telas com velocidade e rotação simuladas variáveis. O contador virtual de 64 bits alimenta os horários de captura e a validade das amostras; o comparador do temporizador acorda o ciclo do núcleo para atualizações periódicas. Quando não há trabalho, `WFI` acorda por IRQ de recepção ou temporizador, mascaradas no processador, sem executar tratador. A solução é específica do QEMU, não oferece garantia de tempo real e não é firmware para o GP-430. Os dispositivos e protocolos são os do [modelo de framebuffer do QEMU](https://github.com/qemu/qemu/blob/master/hw/display/bcm2835_fb.c), do [temporizador](https://github.com/qemu/qemu/blob/master/hw/timer/bcm2835_systmr.c), do [modelo de CPU](https://github.com/qemu/qemu/blob/master/target/arm/cpu.c) e da [máquina Raspberry Pi emulada](https://www.qemu.org/docs/master/system/arm/raspi.html).
