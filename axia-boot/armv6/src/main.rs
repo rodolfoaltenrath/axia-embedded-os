@@ -245,6 +245,22 @@ extern "C" fn rust_main() -> ! {
         panic!("touch gesture");
     }
     write0(b"AXIA: ARMv6 pointer interruption and swipe OK\n\0");
+    let limits = axia_telemetry::validation::Limits {
+        speed: axia_telemetry::validation::Bounds::new(0, 200),
+        ..Default::default()
+    };
+    let checked = limits.apply(axia_telemetry::aggregate::Update {
+        speed: Some(axia_telemetry::aggregate::Timed {
+            value: axia_telemetry::Reading::valid(500),
+            captured_at_ms: 42,
+        }),
+        ..Default::default()
+    });
+    if !matches!(checked.speed, Some(item) if item.captured_at_ms == 42 && item.value.quality == axia_telemetry::Quality::Invalid)
+    {
+        panic!("configured range validation");
+    }
+    write0(b"AXIA: ARMv6 configurable range validation OK\n\0");
     let mut freshness = axia_telemetry::Freshness::new(1000);
     let clock = axia_telemetry::Telemetry {
         year: 2023,

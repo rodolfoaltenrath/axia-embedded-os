@@ -4,6 +4,7 @@ pub mod aggregate;
 pub mod arbitrate;
 pub mod sources;
 pub mod trip;
+pub mod validation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quality {

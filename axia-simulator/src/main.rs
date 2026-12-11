@@ -13,6 +13,7 @@ use axia_telemetry::{
     aggregate::Timed,
     arbitrate::{Selection, Selector},
     trip::{storage, ResumePolicy, Trip, TripMetrics},
+    validation::Bounds,
     Quality, Reading, Sample, Status, Telemetry,
 };
 use axia_ui::PointerGesture;
@@ -30,6 +31,7 @@ struct Simulation {
     selected_speed_source: Option<usize>,
     speed_conflict_ms: Option<u64>,
     speed_offline: bool,
+    speed_out_of_range: bool,
     backup_enabled: bool,
     engine_offline: bool,
     clock_offline: bool,
@@ -43,6 +45,7 @@ impl Simulation {
             selected_speed_source: None,
             speed_conflict_ms: None,
             speed_offline: false,
+            speed_out_of_range: false,
             backup_enabled: false,
             engine_offline: false,
             clock_offline: false,
@@ -55,9 +58,12 @@ impl Simulation {
         let seconds = elapsed_ms / 1000;
         let wave = seconds % 80;
         let speed = (60 + if wave < 40 { wave } else { 80 - wave }) as u16;
+        // Demonstration values only; this does not define a vehicle limit.
+        let simulated_bounds = Bounds::new(0, 200).unwrap();
+        let primary_speed = if self.speed_out_of_range { 500 } else { speed };
         let source_values = [
-            simulated_reading(speed, self.speed_offline),
-            simulated_reading(speed, !self.backup_enabled),
+            simulated_bounds.check(simulated_reading(primary_speed, self.speed_offline)),
+            simulated_bounds.check(simulated_reading(speed, !self.backup_enabled)),
         ];
         let mut accepted = true;
         for (source, value) in source_values.into_iter().enumerate() {
@@ -148,7 +154,7 @@ impl Simulation {
             },
             status: if self.engine_offline {
                 Status::Unavailable
-            } else if self.speed_offline || self.clock_offline {
+            } else if self.speed_offline || self.speed_out_of_range || self.clock_offline {
                 Status::Warning
             } else {
                 Status::Normal
@@ -281,6 +287,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     simulation.speed_offline = !simulation.speed_offline;
                     timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
                 }
+                Key::I => {
+                    simulation.speed_out_of_range = !simulation.speed_out_of_range;
+                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                }
                 Key::B => {
                     simulation.backup_enabled = !simulation.backup_enabled;
                     timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
@@ -405,6 +415,27 @@ fn attempt_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn out_of_range_simulated_speed_uses_backup_or_marks_trip_incomplete() {
+        let mut simulation = Simulation::new();
+        let now = Local::now();
+        simulation.sample_at(0, now);
+        simulation.backup_enabled = true;
+        simulation.speed_out_of_range = true;
+        let backup = simulation.sample_at(1000, now);
+        assert_eq!(backup.speed, Reading::valid(61));
+        assert_eq!(simulation.selected_speed_source, Some(1));
+        assert_eq!(backup.status, Status::Warning);
+        simulation.backup_enabled = false;
+        let lost = simulation.sample_at(2000, now);
+        assert_eq!(lost.speed.quality, Quality::Unavailable);
+        assert_eq!(lost.distance_tenths.quality, Quality::Stale);
+        simulation.speed_out_of_range = false;
+        let recovered = simulation.sample_at(3000, now);
+        assert_eq!(recovered.speed, Reading::valid(63));
+        assert_eq!(recovered.status, Status::Normal);
+        assert_eq!(recovered.distance_tenths.quality, Quality::Stale);
+    }
     #[test]
     fn simulated_trip_accumulates_and_resets() {
         let mut simulation = Simulation::new();
