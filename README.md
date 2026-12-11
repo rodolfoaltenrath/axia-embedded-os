@@ -26,4 +26,6 @@ No Windows, `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\memor
 
 A arquitetura e limitações estão em [docs/architecture.md](docs/architecture.md); as referências originais estão em `assets/references`. As bibliotecas `axia-render`, `axia-telemetry`, `axia-ui` e `axia-kernel` são `no_std`; a janela é somente uma ferramenta de desenvolvimento. O núcleo também inicializa nas bancadas QEMU [Cortex-M3](axia-boot/README.md) e [ARMv7-A](axia-boot/virt/README.md), com renderização em memória. Ele ainda não inicializa no hardware real; gerenciamento de memória, interrupções e drivers permanecem para etapas futuras.
 
+Para comparar o preenchimento de retângulos com a referência por pixel no computador de desenvolvimento, execute `cargo run --release -p axia-render --example bench_fill`. O resultado depende do compilador e do computador e não representa uma medição no dispositivo embarcado.
+
 Há também uma [bancada experimental ARMv6](axia-boot/armv6/README.md), compilada com nightly e executada no QEMU ARM11. Ela não identifica nem valida o processador do GP-430.

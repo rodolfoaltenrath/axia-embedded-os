@@ -228,9 +228,37 @@ impl<'a> Framebuffer<'a> {
     }
     pub fn fill(&mut self, rect: Rect, c: Color) {
         let r = self.clip.intersect(rect);
-        for y in r.y..r.y + r.h as i32 {
-            for x in r.x..r.x + r.w as i32 {
-                self.pixel(x, y, c);
+        if r.w == 0 || r.h == 0 {
+            return;
+        }
+        // The nonempty intersection is inside the validated framebuffer.
+        // Encode the color once and preserve any padding at the end of a row.
+        match self.format {
+            PixelFormat::Rgb565 => {
+                let value =
+                    ((c.0 as u16 >> 3) << 11) | ((c.1 as u16 >> 2) << 5) | (c.2 as u16 >> 3);
+                let encoded = value.to_le_bytes();
+                for y in r.y as usize..r.y as usize + r.h as usize {
+                    let start = y * self.stride + r.x as usize * 2;
+                    for pixel in self.data[start..start + r.w as usize * 2]
+                        .as_chunks_mut::<2>()
+                        .0
+                    {
+                        pixel.copy_from_slice(&encoded);
+                    }
+                }
+            }
+            PixelFormat::Xrgb8888 => {
+                let encoded = [c.2, c.1, c.0, 0];
+                for y in r.y as usize..r.y as usize + r.h as usize {
+                    let start = y * self.stride + r.x as usize * 4;
+                    for pixel in self.data[start..start + r.w as usize * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        pixel.copy_from_slice(&encoded);
+                    }
+                }
             }
         }
     }
@@ -396,6 +424,52 @@ impl<'a> Framebuffer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_matches_pixel_reference_with_clipping_and_padding() {
+        let clips = [
+            Rect::new(0, 0, 7, 5),
+            Rect::new(2, 1, 3, 3),
+            Rect::new(-3, -2, 5, 4),
+            Rect::new(i32::MAX, 0, 10, 5),
+            Rect::new(0, i32::MAX, 7, 10),
+        ];
+        let rects = [
+            Rect::new(0, 0, 7, 5),
+            Rect::new(-2, 2, 5, 4),
+            Rect::new(6, 4, 4, 4),
+            Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX),
+            Rect::new(i32::MAX, 1, u32::MAX, 2),
+            Rect::new(0, 0, 0, 5),
+        ];
+        for (format, bpp) in [(PixelFormat::Rgb565, 2), (PixelFormat::Xrgb8888, 4)] {
+            let stride = 7 * bpp + 3;
+            for clip in clips {
+                for rect in rects {
+                    let mut actual = [0xa5; 155];
+                    let mut expected = actual;
+                    let mut a = Framebuffer::new(&mut actual, 7, 5, stride, format).unwrap();
+                    let mut b = Framebuffer::new(&mut expected, 7, 5, stride, format).unwrap();
+                    a.set_clip(clip);
+                    b.set_clip(clip);
+                    let color = Color(219, 83, 147);
+                    a.fill(rect, color);
+                    for y in 0..5 {
+                        for x in 0..7 {
+                            if i64::from(x) >= i64::from(rect.x)
+                                && i64::from(x) < i64::from(rect.x) + i64::from(rect.w)
+                                && i64::from(y) >= i64::from(rect.y)
+                                && i64::from(y) < i64::from(rect.y) + i64::from(rect.h)
+                            {
+                                b.pixel(x, y, color);
+                            }
+                        }
+                    }
+                    assert_eq!(actual, expected, "clip={clip:?} rect={rect:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn rounded_fill_and_border_match_reference_pixels() {

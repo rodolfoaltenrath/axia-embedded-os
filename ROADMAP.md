@@ -45,6 +45,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 ## 3. Gráficos, interface e simulador
 
 - **Entregue:** framebuffer RGB565/XRGB8888, stride, clipping, composição alfa, fonte incorporada, viewport, redesenho por região e três telas com navegação por teclado e arrasto.
+- **Entregue:** preenchimento de retângulos por linhas, com cor codificada uma vez, e composição direta das máscaras de fonte na escala nativa; testes comparam os resultados às implementações por pixel, incluindo recorte e padding. Há benchmark de preenchimento no computador de desenvolvimento; desempenho no dispositivo físico ainda não foi medido.
 - **Entregue:** região redesenhada é transmitida à plataforma; falhas de apresentação preservam e unem as áreas pendentes. A bancada gráfica QEMU copia apenas a região afetada para RGB565 e verifica limites ímpares e recorte; o simulador atualiza a conversão da região e continua apresentando o quadro inteiro à janela.
 - **Entregue:** linhas e círculos limitados à região visível, com aritmética segura para coordenadas extremas e comparação com referências geométricas.
 - **Entregue:** retângulos preenchidos ou com borda e cantos arredondados, com raio limitado e clipping; composição de ícones por máscara alfa de 8 bits com stride validado antes de alterar o framebuffer. A interface de recuperação usa cantos arredondados; testes verificam rasterização, transparência, limites e execução ARMv6 no QEMU.

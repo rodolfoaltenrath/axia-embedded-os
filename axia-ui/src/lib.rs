@@ -414,12 +414,33 @@ impl<'a, 'b> Painter<'a, 'b> {
             if let Some(g) = glyph(ch, size) {
                 let left = pen / 64 + g.x;
                 let top = baseline - g.height as i32 - g.y;
-                for row in 0..g.height {
-                    for col in 0..g.width {
-                        let alpha = GLYPH_PIXELS[g.offset + row * g.width + col];
-                        if alpha != 0 {
-                            let rect = self.mapped_rect(left + col as i32, top + row as i32, 1, 1);
-                            self.fb.blend_fill(rect, c, alpha);
+                let position = (
+                    i32::try_from(self.layout.ox + i64::from(left)),
+                    i32::try_from(self.layout.oy + i64::from(top)),
+                );
+                if let (1024, (Ok(glyph_x), Ok(glyph_y)), Ok(width), Ok(height)) = (
+                    self.layout.scale,
+                    position,
+                    u32::try_from(g.width),
+                    u32::try_from(g.height),
+                ) {
+                    let previous = self.fb.clip();
+                    self.fb.set_clip(previous.intersect(self.layout.viewport));
+                    let mask = &GLYPH_PIXELS[g.offset..g.offset + g.width * g.height];
+                    // The embedded font generator produces tightly packed masks.
+                    self.fb
+                        .blit_mask(glyph_x, glyph_y, (width, height), g.width, mask, c)
+                        .expect("valid embedded glyph mask");
+                    self.fb.set_clip(previous);
+                } else {
+                    for row in 0..g.height {
+                        for col in 0..g.width {
+                            let alpha = GLYPH_PIXELS[g.offset + row * g.width + col];
+                            if alpha != 0 {
+                                let rect =
+                                    self.mapped_rect(left + col as i32, top + row as i32, 1, 1);
+                                self.fb.blend_fill(rect, c, alpha);
+                            }
                         }
                     }
                 }
@@ -625,7 +646,61 @@ impl<'a, 'b> Painter<'a, 'b> {
 }
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+
+    #[test]
+    fn native_scale_text_matches_per_pixel_reference() {
+        for format in [
+            axia_render::PixelFormat::Rgb565,
+            axia_render::PixelFormat::Xrgb8888,
+        ] {
+            let bpp = match format {
+                axia_render::PixelFormat::Rgb565 => 2,
+                axia_render::PixelFormat::Xrgb8888 => 4,
+            };
+            for viewport in [Rect::new(0, 0, 480, 190), Rect::new(-30, 4, 480, 200)] {
+                for clip in [Rect::new(0, 0, 480, 200), Rect::new(5, 9, 50, 26)] {
+                    let mut actual = std::vec![0x73; 480 * 200 * bpp];
+                    let mut expected = actual.clone();
+                    let mut a = Framebuffer::new(&mut actual, 480, 200, 480 * bpp, format).unwrap();
+                    let mut b =
+                        Framebuffer::new(&mut expected, 480, 200, 480 * bpp, format).unwrap();
+                    a.set_clip(clip);
+                    b.set_clip(clip);
+                    let color = Color(210, 80, 45);
+                    let mut painter = Painter::new(&mut a, viewport, Theme::Day);
+                    assert_eq!(painter.layout.scale, 1024);
+                    painter.text(10, 10, "VELOCIDADE 123", 10, color);
+                    assert_eq!(painter.fb.clip(), clip);
+
+                    let layout = Layout::new(viewport);
+                    let mut pen = 10 * 64;
+                    let baseline = 10 + 10 * 85 / 100;
+                    for ch in "VELOCIDADE 123".chars() {
+                        let g = glyph(ch, 10).unwrap();
+                        let left = pen / 64 + g.x;
+                        let top = baseline - g.height as i32 - g.y;
+                        for row in 0..g.height {
+                            for col in 0..g.width {
+                                let alpha = GLYPH_PIXELS[g.offset + row * g.width + col];
+                                let rect = layout.map(Rect::new(
+                                    left + col as i32,
+                                    top + row as i32,
+                                    1,
+                                    1,
+                                ));
+                                b.blend_fill(rect, color, alpha);
+                            }
+                        }
+                        pen += g.advance;
+                    }
+                    assert_eq!(actual, expected, "viewport={viewport:?} clip={clip:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn recovery_view_distinguishes_retry_and_invalid_history_and_clips() {
