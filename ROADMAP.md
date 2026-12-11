@@ -9,7 +9,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** workspace Rust com núcleo, HAL, renderização, interface, telemetria, simulador e boot experimental separados; crates de execução do núcleo usam `no_std`.
 - **Entregue:** testes automatizados, `cargo fmt`, `check` e Clippy; teste de boot reproduzível no QEMU Cortex-M3.
 - **Em andamento:** ampliar a cobertura das plataformas bare metal e automatizar as verificações de todos os alvos suportados.
-- **Em andamento:** workflow de CI para Windows e bancadas ARM no QEMU. Execuções no GitHub identificaram divergência de Clippy e ausência de ROM de rede no QEMU ARMv7; correções aguardam confirmação por uma nova execução completa.
+- **Entregue:** workflow de CI para Windows e bancadas ARM no QEMU. A [execução 31](https://github.com/rodolfoaltenrath/axia-embedded-os/actions/runs/48865705658), no commit `697c592`, passou nos três jobs após corrigir divergência de Clippy e a dependência desnecessária de ROM de rede no QEMU ARMv7.
 - **Entregue:** relatório reproduzível de seções ELF das três bancadas e verificações de alinhamento e limites das imagens ARMv6 e ARMv7-A.
 - **Entregue:** observação da profundidade de pilha nas bancadas QEMU ARMv6 e ARMv7-A por preenchimento e leitura do ponteiro; valores limitados aos cenários executados.
 - **Planejado:** versões mínimas de ferramentas, builds reproduzíveis, medição de uso máximo de pilha e consumo de memória no dispositivo.
