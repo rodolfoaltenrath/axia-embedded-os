@@ -19,6 +19,11 @@ use core::{
     panic::PanicInfo,
 };
 
+#[cfg(feature = "qemu-display-storage")]
+mod display_storage;
+#[cfg(feature = "qemu-display-storage")]
+use axia_telemetry::trip::{storage, ResumePolicy};
+
 // QEMU raspi0 only. This is not a GP-430 boot sequence or hardware driver.
 global_asm!(
     r#"
@@ -717,15 +722,64 @@ extern "C" fn rust_main() -> ! {
         status: Status::Normal,
     };
     let mut clock = QemuClock::new().expect("QEMU clock");
-    let now = clock.sample().expect("QEMU clock").1;
+    #[cfg(feature = "qemu-display-storage")]
+    let mut slots = display_storage::HostSlots::new();
+    #[cfg(feature = "qemu-display-storage")]
+    let (mut trip, mut checkpoint_writer, persistence_enabled, mut storage_fault) = {
+        match storage::load(&mut slots) {
+            Ok(Some(checkpoint)) => {
+                let restored = Trip::restore(checkpoint.state, 3_000, ResumePolicy::Unknown)
+                    .expect("checkpoint state");
+                write0(b"AXIA: QEMU dashboard checkpoint restored\n\0");
+                if checkpoint.state.started {
+                    if restored.metrics().distance_tenths.quality != Quality::Stale
+                        || restored.metrics().elapsed_seconds.quality != Quality::Stale
+                    {
+                        panic!("restored continuity");
+                    }
+                    write0(b"AXIA: QEMU dashboard continuity unknown\n\0");
+                }
+                let writer = storage::CheckpointWriter::new(Some(checkpoint));
+                let degraded = writer.is_uncertain();
+                if degraded {
+                    write0(b"AXIA: QEMU dashboard checkpoint degraded\n\0");
+                }
+                (restored, writer, true, degraded)
+            }
+            Ok(None) => {
+                write0(b"AXIA: QEMU dashboard checkpoint empty\n\0");
+                (
+                    Trip::new(3_000),
+                    storage::CheckpointWriter::new(None),
+                    true,
+                    false,
+                )
+            }
+            Err(_) => {
+                write0(b"AXIA: QEMU dashboard checkpoint unavailable\n\0");
+                (
+                    Trip::new(3_000),
+                    storage::CheckpointWriter::new(None),
+                    false,
+                    true,
+                )
+            }
+        }
+    };
+    #[cfg(not(feature = "qemu-display-storage"))]
     let mut trip = Trip::new(3_000);
+    let now = clock.sample().expect("QEMU clock").1;
     trip.observe(now, sample.speed)
         .expect("initial trip sample");
-    if !cfg!(feature = "qemu-display-probe") {
+    if !cfg!(feature = "qemu-display-probe") || cfg!(feature = "qemu-display-storage") {
         let metrics = trip.metrics();
         sample.distance_tenths = metrics.distance_tenths;
         sample.elapsed_seconds = metrics.elapsed_seconds;
         sample.average_tenths = metrics.average_tenths;
+    }
+    #[cfg(feature = "qemu-display-storage")]
+    if storage_fault {
+        sample.status = Status::Warning;
     }
     let mut sources = Sources::new(SourceTimeouts::uniform([5_000, 5_000]));
     publish_speeds(&mut sources, sample.speed.value, now, true, true);
@@ -734,16 +788,22 @@ extern "C" fn rust_main() -> ! {
     if initial.clock_error {
         panic!("source clock");
     }
-    let mut timers = Timers::<1>::new();
+    let mut timers = Timers::<2>::new();
     timers
         .arm(0, now.checked_add(1_000).expect("deadline"), Some(1_000))
         .unwrap();
+    #[cfg(feature = "qemu-display-storage")]
+    if persistence_enabled {
+        timers
+            .arm(1, now.checked_add(5_000).expect("deadline"), Some(5_000))
+            .unwrap();
+    }
     let mut platform = DisplayPlatform {
         pixels,
         video,
         sample: Some(initial.sample),
         clock,
-        live: !cfg!(feature = "qemu-display-probe"),
+        live: !cfg!(feature = "qemu-display-probe") || cfg!(feature = "qemu-display-storage"),
         paused: false,
         reset_trip: false,
         primary_speed: true,
@@ -792,6 +852,23 @@ extern "C" fn rust_main() -> ! {
         }
         if core::mem::take(&mut platform.reset_trip) {
             trip.reset();
+            #[cfg(feature = "qemu-display-storage")]
+            if persistence_enabled {
+                match checkpoint_writer.force_commit(&mut slots, trip.snapshot()) {
+                    Ok(_) => {
+                        let was_fault = storage_fault;
+                        storage_fault = checkpoint_writer.is_uncertain();
+                        write0(b"AXIA: QEMU dashboard reset saved\n\0");
+                        if was_fault && !storage_fault {
+                            write0(b"AXIA: QEMU dashboard storage recovered\n\0");
+                        }
+                    }
+                    Err(_) => {
+                        storage_fault = true;
+                        write0(b"AXIA: QEMU dashboard checkpoint failed\n\0");
+                    }
+                }
+            }
             if sampling {
                 timers
                     .arm(0, now.checked_add(1).expect("deadline"), Some(1_000))
@@ -808,47 +885,75 @@ extern "C" fn rust_main() -> ! {
             if !expiration.rescheduled {
                 panic!("timer overflow");
             }
-            let mut next = sample;
-            if platform.live {
-                next.speed = Reading::valid(65 + ((now / 1_000) % 20) as u16);
-                next.rpm = Reading::valid(2_380 + ((now / 1_000) % 20) as u16 * 20);
-            }
-            publish_speeds(
-                &mut sources,
-                next.speed.value,
-                now,
-                platform.primary_speed,
-                platform.backup_speed,
-            );
-            let speed = sources.evaluate(Some(now));
-            if speed.clock_error {
-                panic!("source clock");
-            }
-            trip.observe(now, speed.sample.data.speed)
-                .expect("trip sample");
-            if !platform.primary_speed || !platform.backup_speed {
-                next.status = Status::Warning;
-            }
-            if platform.live {
-                let metrics = trip.metrics();
-                next.distance_tenths = metrics.distance_tenths;
-                next.elapsed_seconds = metrics.elapsed_seconds;
-                next.average_tenths = metrics.average_tenths;
-                #[cfg(feature = "qemu-display-probe")]
-                if metrics.distance_tenths.quality == Quality::Stale {
-                    write0(b"AXIA: QEMU trip distance incomplete\n\0");
-                }
-                #[cfg(feature = "qemu-display-probe")]
-                if trip.snapshot().complete && trip.snapshot().distance_mm > 0 {
-                    write0(b"AXIA: QEMU trip accumulated\n\0");
+            #[cfg(feature = "qemu-display-storage")]
+            if expiration.slot == 1 {
+                match checkpoint_writer.commit(&mut slots, trip.snapshot()) {
+                    Ok(storage::Commit::Saved(_)) => {
+                        let was_fault = storage_fault;
+                        storage_fault = checkpoint_writer.is_uncertain();
+                        write0(b"AXIA: QEMU dashboard checkpoint saved\n\0");
+                        if was_fault && !storage_fault {
+                            write0(b"AXIA: QEMU dashboard storage recovered\n\0");
+                        }
+                    }
+                    Ok(storage::Commit::Unchanged) => {
+                        storage_fault = false;
+                    }
+                    Err(_) => {
+                        storage_fault = true;
+                        write0(b"AXIA: QEMU dashboard checkpoint failed\n\0");
+                    }
                 }
             }
-            publish(&mut sources, next, now);
-            #[cfg(feature = "qemu-display-probe")]
-            write0(b"AXIA: QEMU timer tick\n\0");
-            #[cfg(feature = "qemu-display-probe")]
-            if platform.live {
-                write0(b"AXIA: QEMU telemetry update\n\0");
+            if expiration.slot == 0 {
+                let mut next = sample;
+                if platform.live {
+                    next.speed = Reading::valid(65 + ((now / 1_000) % 20) as u16);
+                    next.rpm = Reading::valid(2_380 + ((now / 1_000) % 20) as u16 * 20);
+                }
+                publish_speeds(
+                    &mut sources,
+                    next.speed.value,
+                    now,
+                    platform.primary_speed,
+                    platform.backup_speed,
+                );
+                let speed = sources.evaluate(Some(now));
+                if speed.clock_error {
+                    panic!("source clock");
+                }
+                trip.observe(now, speed.sample.data.speed)
+                    .expect("trip sample");
+                next.status = if platform.primary_speed && platform.backup_speed {
+                    Status::Normal
+                } else {
+                    Status::Warning
+                };
+                #[cfg(feature = "qemu-display-storage")]
+                if storage_fault {
+                    next.status = Status::Warning;
+                }
+                if platform.live {
+                    let metrics = trip.metrics();
+                    next.distance_tenths = metrics.distance_tenths;
+                    next.elapsed_seconds = metrics.elapsed_seconds;
+                    next.average_tenths = metrics.average_tenths;
+                    #[cfg(feature = "qemu-display-probe")]
+                    if metrics.distance_tenths.quality == Quality::Stale {
+                        write0(b"AXIA: QEMU trip distance incomplete\n\0");
+                    }
+                    #[cfg(feature = "qemu-display-probe")]
+                    if trip.snapshot().complete && trip.snapshot().distance_mm > 0 {
+                        write0(b"AXIA: QEMU trip accumulated\n\0");
+                    }
+                }
+                publish(&mut sources, next, now);
+                #[cfg(feature = "qemu-display-probe")]
+                write0(b"AXIA: QEMU timer tick\n\0");
+                #[cfg(feature = "qemu-display-probe")]
+                if platform.live {
+                    write0(b"AXIA: QEMU telemetry update\n\0");
+                }
             }
         }
         let selected = sources.evaluate(Some(now));

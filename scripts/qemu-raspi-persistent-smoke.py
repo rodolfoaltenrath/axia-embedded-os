@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Test the QEMU dashboard with a host-backed checkpoint service."""
+import argparse
+import os
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import zlib
+
+SIZE = 36
+
+
+def read_exact(conn, size):
+    result = bytearray()
+    while len(result) < size:
+        part = conn.recv(size - len(result))
+        if not part:
+            raise EOFError("conexão de armazenamento encerrada")
+        result.extend(part)
+    return bytes(result)
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class StoreService:
+    def __init__(self, conn, directory, fail_first_sync=False):
+        self.conn = conn
+        self.directory = directory
+        self.fail_first_sync = fail_first_sync
+        self.pending = None
+        self.dirty = set()
+        self.synced = []
+        self.stats = {b"R": 0, b"W": 0, b"S": 0}
+        self.stopping = threading.Event()
+        self.error = None
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def path(self, slot):
+        if slot > 1:
+            raise ValueError("slot inválido")
+        return os.path.join(self.directory, f"slot-{slot}.bin")
+
+    def run(self):
+        self.conn.settimeout(1)
+        try:
+            while not self.stopping.is_set():
+                try:
+                    op = self.conn.recv(1)
+                except socket.timeout:
+                    continue
+                if not op:
+                    break
+                if op not in self.stats:
+                    raise ValueError(f"operação desconhecida: {op!r}")
+                self.stats[op] += 1
+                if op == b"R":
+                    slot = read_exact(self.conn, 1)[0]
+                    try:
+                        with open(self.path(slot), "rb") as source:
+                            data = source.read(SIZE + 1)
+                        if len(data) != SIZE or data == b"\xff" * SIZE:
+                            data = bytes(SIZE)
+                    except FileNotFoundError:
+                        data = b"\xff" * SIZE
+                    self.conn.sendall(b"\x00" + data)
+                elif op == b"W":
+                    slot = read_exact(self.conn, 1)[0]
+                    data = read_exact(self.conn, SIZE)
+                    if self.pending is not None:
+                        raise ValueError("gravação anterior não sincronizada")
+                    path = self.path(slot)
+                    self.pending = open(path, "wb")
+                    self.dirty.add(path)
+                    if self.pending.write(data) != SIZE:
+                        raise OSError("gravação incompleta")
+                    self.pending.flush()
+                    self.conn.sendall(b"\x00")
+                else:
+                    if self.pending is None:
+                        raise ValueError("sincronização sem gravação")
+                    self.pending.close()
+                    self.pending = None
+                    if self.fail_first_sync:
+                        self.fail_first_sync = False
+                        self.conn.sendall(b"\x01")
+                        continue
+                    # A prior failed sync may have left another dirty slot.
+                    # A successful sync covers every preceding write, not only
+                    # the most recent slot.
+                    paths = sorted(self.dirty)
+                    for path in paths:
+                        with open(path, "r+b") as item:
+                            os.fsync(item.fileno())
+                    sync_directory(self.directory)
+                    self.synced.append(tuple(paths))
+                    self.dirty.clear()
+                    self.conn.sendall(b"\x00")
+        except (OSError, EOFError, ValueError) as error:
+            if not self.stopping.is_set():
+                self.error = error
+        finally:
+            if self.pending is not None:
+                self.pending.close()
+                self.pending = None
+
+    def close(self):
+        self.stopping.set()
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.conn.close()
+        self.thread.join(timeout=5)
+        if self.thread.is_alive():
+            raise RuntimeError("serviço de armazenamento não terminou")
+        if self.error:
+            raise RuntimeError(f"serviço de armazenamento falhou: {self.error}")
+
+
+def connect(path, process):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("QEMU encerrou antes da conexão")
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.connect(path)
+            return conn
+        except (FileNotFoundError, ConnectionRefusedError):
+            conn.close()
+            time.sleep(0.02)
+    raise TimeoutError("socket QEMU não ficou disponível")
+
+
+class Guest:
+    def __init__(self, qemu, image, directory, phase, fail_first_sync=False):
+        serial = os.path.join(directory, f"input-{phase}.sock")
+        storage = os.path.join(directory, f"storage-{phase}.sock")
+        self.log_path = os.path.join(directory, f"display-{phase}.log")
+        self.log = open(self.log_path, "w+b")
+        self.process = subprocess.Popen(
+            [qemu, "-M", "raspi0", "-display", "none", "-monitor", "none",
+             "-serial", f"unix:{serial},server=on,wait=off",
+             "-serial", f"unix:{storage},server=on,wait=on",
+             "-semihosting-config", "enable=on,target=native", "-kernel", image],
+            stdout=self.log, stderr=subprocess.STDOUT,
+        )
+        self.service = None
+        self.input = None
+        try:
+            store_conn = connect(storage, self.process)
+            self.service = StoreService(store_conn, directory, fail_first_sync)
+            self.service.thread.start()
+            self.wait(b"AXIA: QEMU raspi0 display ready")
+            self.input = connect(serial, self.process)
+        except BaseException:
+            self.close()
+            raise
+
+    def output(self):
+        with open(self.log_path, "rb") as source:
+            return source.read()
+
+    def wait(self, marker, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            output = self.output()
+            if self.process.poll() is not None or b"display FAILED" in output:
+                raise RuntimeError(f"QEMU falhou: {output!r}")
+            if self.service and self.service.error:
+                raise RuntimeError(f"serviço falhou: {self.service.error}")
+            if marker in output:
+                return
+            time.sleep(0.03)
+        raise TimeoutError(f"mensagem ausente: {marker!r}; log={self.output()!r}")
+
+    def close(self):
+        if self.input is not None:
+            self.input.close()
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        if self.service is not None:
+            self.service.close()
+        self.log.close()
+
+
+def slot_records(directory):
+    records = []
+    for slot in range(2):
+        path = os.path.join(directory, f"slot-{slot}.bin")
+        if not os.path.exists(path):
+            continue
+        with open(path, "rb") as source:
+            data = source.read()
+        if len(data) != SIZE or data[:4] != b"AXTR" or data[4] != 2:
+            continue
+        if zlib.crc32(data[:32]) != struct.unpack_from("<I", data, 32)[0]:
+            continue
+        records.append((struct.unpack_from("<Q", data, 8)[0], data, path))
+    return records
+
+
+def latest(directory):
+    records = slot_records(directory)
+    if not records:
+        raise RuntimeError("nenhum checkpoint válido")
+    generation, data, _ = max(records, key=lambda item: item[0])
+    return generation, data
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("image")
+    parser.add_argument("--qemu", default="qemu-system-arm")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="axia-dashboard-store-") as directory:
+        first = Guest(args.qemu, args.image, directory, 0, fail_first_sync=True)
+        try:
+            first.wait(b"AXIA: QEMU dashboard checkpoint empty")
+            first.wait(b"AXIA: QEMU dashboard checkpoint failed", timeout=15)
+            first.input.sendall(b"3")
+            first.wait(b"AXIA: QEMU screen trip")
+            first.wait(b"AXIA: QEMU dashboard checkpoint saved", timeout=15)
+            first.wait(b"AXIA: QEMU dashboard storage recovered")
+            _, data = latest(directory)
+            if not data[5] & 1 or struct.unpack_from("<Q", data, 24)[0] == 0:
+                raise RuntimeError("checkpoint não contém viagem acumulada")
+            expected = {os.path.join(directory, "slot-0.bin"), os.path.join(directory, "slot-1.bin")}
+            if not first.service.synced or set(first.service.synced[-1]) != expected:
+                raise RuntimeError("sync não incluiu a escrita incerta anterior")
+        finally:
+            first.close()
+
+        second = Guest(args.qemu, args.image, directory, 1)
+        try:
+            second.wait(b"AXIA: QEMU dashboard checkpoint restored")
+            second.wait(b"AXIA: QEMU dashboard continuity unknown")
+            second.input.sendall(b"3")
+            second.wait(b"AXIA: QEMU screen trip")
+            second.input.sendall(b"r")
+            second.wait(b"AXIA: QEMU dashboard reset saved")
+            _, data = latest(directory)
+            if data[5] & 1 or struct.unpack_from("<Q", data, 16)[0] or struct.unpack_from("<Q", data, 24)[0]:
+                raise RuntimeError("reinício da viagem não foi persistido")
+        finally:
+            second.close()
+
+        third = Guest(args.qemu, args.image, directory, 2)
+        try:
+            third.wait(b"AXIA: QEMU dashboard checkpoint restored")
+            if b"AXIA: QEMU dashboard continuity unknown" in third.output():
+                raise RuntimeError("checkpoint reiniciado não deveria conter viagem ativa")
+        finally:
+            third.close()
+
+        records = slot_records(directory)
+        if len(records) != 2:
+            raise RuntimeError("os dois slots deveriam estar válidos")
+        oldest = min(records, key=lambda item: item[0])[2]
+        with open(oldest, "wb") as target:
+            target.write(bytes(SIZE))
+            target.flush()
+            os.fsync(target.fileno())
+        sync_directory(directory)
+        degraded = Guest(args.qemu, args.image, directory, 3)
+        try:
+            degraded.wait(b"AXIA: QEMU dashboard checkpoint degraded")
+            degraded.wait(b"AXIA: QEMU dashboard checkpoint saved", timeout=15)
+            degraded.wait(b"AXIA: QEMU dashboard storage recovered")
+            if len(slot_records(directory)) != 2:
+                raise RuntimeError("o slot corrompido não foi reparado")
+        finally:
+            degraded.close()
+
+        paths = [os.path.join(directory, f"slot-{slot}.bin") for slot in range(2)]
+        for path in paths:
+            with open(path, "wb") as target:
+                target.write(bytes(SIZE))
+                target.flush()
+                os.fsync(target.fileno())
+        sync_directory(directory)
+        fourth = Guest(args.qemu, args.image, directory, 4)
+        try:
+            fourth.wait(b"AXIA: QEMU dashboard checkpoint unavailable")
+            fourth.input.sendall(b"r")
+            fourth.wait(b"AXIA: QEMU trip reset")
+            # Exceed a checkpoint period to ensure the disabled backend is not
+            # silently rewritten after an untrusted startup load.
+            time.sleep(6)
+            if fourth.process.poll() is not None or b"display FAILED" in fourth.output():
+                raise RuntimeError("painel falhou após erro de leitura")
+            if fourth.service.stats[b"W"] or fourth.service.stats[b"S"]:
+                raise RuntimeError("armazenamento corrompido foi sobrescrito")
+            for path in paths:
+                with open(path, "rb") as source:
+                    if source.read() != bytes(SIZE):
+                        raise RuntimeError("evidência de corrupção foi alterada")
+        finally:
+            fourth.close()
+    print("AXIA: QEMU dashboard persistence, reset and failures OK")
+
+
+if __name__ == "__main__":
+    main()

@@ -11,6 +11,9 @@ pub struct FileSlots {
     // deliberately retained on disk so it cannot be replaced between users.
     _lock: File,
     pending: Option<File>,
+    // Failed writes/syncs may have modified either slot. A later successful
+    // sync must cover every write since the last confirmed sync.
+    dirty: [bool; 2],
 }
 
 impl FileSlots {
@@ -33,6 +36,7 @@ impl FileSlots {
             directory: directory.to_owned(),
             _lock: lock,
             pending: None,
+            dirty: [false; 2],
         })
     }
 
@@ -79,11 +83,13 @@ impl Slots for FileSlots {
 
     fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> io::Result<()> {
         self.pending = None;
+        let path = self.path(slot)?;
+        self.dirty[slot] = true;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(self.path(slot)?)?;
+            .open(path)?;
         file.write_all(data)?;
         self.pending = Some(file);
         Ok(())
@@ -94,7 +100,24 @@ impl Slots for FileSlots {
             .pending
             .take()
             .ok_or_else(|| io::Error::other("no pending checkpoint"))?;
-        file.sync_all()
+        file.sync_all()?;
+        for slot in 0..2 {
+            if self.dirty[slot] {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(self.path(slot)?)
+                {
+                    Ok(file) => file.sync_all()?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        #[cfg(unix)]
+        File::open(&self.directory)?.sync_all()?;
+        self.dirty = [false; 2];
+        Ok(())
     }
 }
 
@@ -212,6 +235,28 @@ mod tests {
             storage::load(&mut store).unwrap().unwrap().state,
             trip.snapshot()
         );
+    }
+
+    #[test]
+    fn later_sync_covers_slots_left_dirty_by_an_earlier_failure() {
+        let directory = TestDirectory::new();
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        let bytes = [0x42; RECORD_SIZE];
+        store.write(0, &bytes).unwrap();
+        // Model a prior operation ending without a successful sync.
+        drop(store.pending.take());
+        let first = directory.0.join("trip-0.axtr");
+        fs::remove_file(&first).unwrap();
+        fs::create_dir(&first).unwrap();
+        store.write(1, &bytes).unwrap();
+        // Syncing only the new slot would incorrectly succeed here.
+        assert!(store.sync().is_err());
+        assert_eq!(store.dirty, [true, true]);
+        fs::remove_dir(&first).unwrap();
+        fs::write(&first, bytes).unwrap();
+        store.write(1, &bytes).unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.dirty, [false, false]);
     }
 
     #[test]

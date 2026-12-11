@@ -37,7 +37,18 @@ cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-storag
 python3 scripts/qemu-armv6-storage-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-storage
 ```
 
-No Windows com Python e QEMU no WSL, execute `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-armv6-storage-smoke.ps1 -Distribution FedoraLinux-44`. A serial e os arquivos são uma bancada de teste, não um driver de armazenamento. O teste não simula perda de energia física nem prova a durabilidade ou o isolamento dos slots no dispositivo real; a demonstração gráfica continua volátil.
+No Windows com Python e QEMU no WSL, execute `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-armv6-storage-smoke.ps1 -Distribution FedoraLinux-44`. A serial e os arquivos são uma bancada de teste, não um driver de armazenamento. O teste não simula perda de energia física nem prova a durabilidade ou o isolamento dos slots no dispositivo real; a variante gráfica padrão continua volátil.
+
+## Painel com checkpoints experimentais
+
+A variante `qemu-display-storage` conecta o painel a um serviço de testes pela serial auxiliar do QEMU; a serial principal continua recebendo navegação. Ela salva periodicamente, restaura com continuidade desconhecida e grava imediatamente o reset. Falhas e falta de redundância colocam o estado em aviso; uma leitura inicial com erro desativa gravações e preserva os arquivos. O teste cobre falha de sync e nova tentativa, reinício, reset persistido, reparo de um slot e corrupção dos dois slots.
+
+```sh
+cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi --release
+python3 scripts/qemu-raspi-persistent-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
+```
+
+No Windows, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-raspi-persistent-smoke.ps1 -Distribution FedoraLinux-44`. O serviço usa somente arquivos temporários; este caminho é experimental e separado da imagem gráfica padrão. As operações são síncronas, e o modelo de UART do QEMU pode bloquear na transmissão; não há garantia de responsividade ou tempo real. Nenhum desses testes valida armazenamento do GP-430.
 
 ## Demonstração gráfica no QEMU
 

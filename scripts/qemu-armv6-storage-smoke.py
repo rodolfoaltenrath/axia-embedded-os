@@ -42,6 +42,7 @@ def run_guest(qemu, image, directory, mode):
     socket_path = os.path.join(directory, f"rpc-{mode}.sock")
     log_path = os.path.join(directory, f"qemu-{mode}.log")
     pending = None
+    dirty = set()
     stats = {b"R": 0, b"W": 0, b"S": 0, b"M": 0}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(socket_path)
@@ -103,6 +104,7 @@ def run_guest(qemu, image, directory, mode):
                                 continue
                             path = os.path.join(directory, f"slot-{slot}.bin")
                             try:
+                                dirty.add(path)
                                 pending = open(path, "wb")
                                 if mode == 3 or (mode == 7 and stats[b"W"] == 1):
                                     if pending.write(data[:12]) != 12:
@@ -128,10 +130,13 @@ def run_guest(qemu, image, directory, mode):
                             try:
                                 if mode == 4:
                                     raise OSError("injected sync failure")
-                                os.fsync(pending.fileno())
                                 pending.close()
                                 pending = None
+                                for path in sorted(dirty):
+                                    with open(path, "r+b") as item:
+                                        os.fsync(item.fileno())
                                 sync_directory(directory)
+                                dirty.clear()
                                 conn.sendall(b"\x00")
                             except OSError:
                                 if pending is not None:
