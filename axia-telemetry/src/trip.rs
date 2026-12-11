@@ -9,6 +9,9 @@ pub mod storage;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TripError {
     ClockWentBackwards,
+    /// Conflicting speed observations share a timestamp; the interval after
+    /// that timestamp cannot safely be integrated.
+    ConflictingSample,
     ArithmeticOverflow,
     InvalidState,
 }
@@ -106,7 +109,10 @@ impl Trip {
 
     /// Integrate the previous speed over an interval only when both endpoints
     /// are valid and the interval does not exceed max_gap_ms. A zero speed is
-    /// valid and elapsed time continues while stopped. Errors leave state intact.
+    /// valid and elapsed time continues while stopped. Identical observations at
+    /// one timestamp are idempotent. A conflicting observation at that same
+    /// timestamp invalidates the speed anchor and, after a journey has started,
+    /// marks distance incomplete. Other errors leave state intact.
     pub fn observe(&mut self, now_ms: u64, speed_kmh: Reading<u16>) -> Result<(), TripError> {
         let current_speed = (speed_kmh.quality == Quality::Valid).then_some(speed_kmh.value);
         let Some((previous_ms, previous_speed)) = self.previous else {
@@ -119,6 +125,16 @@ impl Trip {
         let delta = now_ms
             .checked_sub(previous_ms)
             .ok_or(TripError::ClockWentBackwards)?;
+        if delta == 0 {
+            if previous_speed == current_speed {
+                return Ok(());
+            }
+            if self.state.started {
+                self.state.complete = false;
+            }
+            self.previous = Some((previous_ms, None));
+            return Err(TripError::ConflictingSample);
+        }
         let mut next = self.state;
         // Before the first valid speed, establish time anchors but do not invent
         // a journey start time or count an unknown interval.
@@ -294,6 +310,43 @@ mod tests {
         assert_eq!(trip.snapshot(), before);
         trip.observe(101, valid(1)).unwrap();
         assert_eq!(trip.snapshot().elapsed_ms, 1);
+    }
+    #[test]
+    fn conflicting_same_time_samples_invalidate_the_interval_and_survive_checkpoint() {
+        let mut trip = Trip::new(10_000);
+        trip.observe(0, valid(36)).unwrap();
+        trip.observe(1_000, valid(36)).unwrap();
+        let before = trip.snapshot();
+        trip.observe(1_000, valid(36)).unwrap();
+        assert_eq!(trip.snapshot(), before);
+        assert_eq!(
+            trip.observe(1_000, valid(72)),
+            Err(TripError::ConflictingSample)
+        );
+        assert_eq!(trip.snapshot().distance_mm, 10_000);
+        assert!(!trip.snapshot().complete);
+        let checkpoint = trip.snapshot();
+        let restored = Trip::restore(checkpoint, 10_000, ResumePolicy::Unknown).unwrap();
+        assert_eq!(restored.metrics().distance_tenths.quality, Quality::Stale);
+        trip.observe(2_000, valid(36)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 10_000);
+        assert_eq!(trip.metrics().elapsed_seconds, Reading::valid(2));
+        trip.observe(3_000, valid(36)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 20_000);
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+    }
+    #[test]
+    fn conflicting_initial_samples_do_not_invent_a_journey_start() {
+        let mut trip = Trip::new(10_000);
+        trip.observe(0, Reading::unavailable(0)).unwrap();
+        assert_eq!(
+            trip.observe(0, valid(36)),
+            Err(TripError::ConflictingSample)
+        );
+        assert!(!trip.snapshot().started);
+        trip.observe(1_000, valid(36)).unwrap();
+        assert_eq!(trip.snapshot().elapsed_ms, 0);
+        assert_eq!(trip.metrics().distance_tenths, Reading::valid(0));
     }
     #[test]
     fn restoration_requires_valid_state_and_explicit_continuity() {

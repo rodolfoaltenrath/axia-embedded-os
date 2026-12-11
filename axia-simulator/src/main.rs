@@ -327,6 +327,23 @@ mod tests {
     }
 
     #[test]
+    fn same_timestamp_speed_outage_cannot_invent_trip_distance() {
+        let mut simulation = Simulation::new();
+        let now = Local::now();
+        simulation.sample_at(0, now);
+        simulation.sample_at(1_000, now);
+        let distance = simulation.trip.snapshot().distance_mm;
+        simulation.speed_offline = true;
+        let conflicting = simulation.sample_at(1_000, now);
+        assert_eq!(conflicting.distance_tenths.quality, Quality::Invalid);
+        simulation.speed_offline = false;
+        let recovered = simulation.sample_at(2_000, now);
+        assert_eq!(simulation.trip.snapshot().distance_mm, distance);
+        assert_eq!(recovered.distance_tenths.quality, Quality::Stale);
+        assert_eq!(recovered.elapsed_seconds, Reading::valid(2));
+    }
+
+    #[test]
     fn simulated_engine_and_clock_failures_are_independent_and_recoverable() {
         let mut simulation = Simulation::new();
         let now = Local::now();

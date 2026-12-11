@@ -259,6 +259,24 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_preserves_ambiguous_distance_quality() {
+        use crate::{Quality, Reading};
+        let mut trip = Trip::new(10_000);
+        trip.observe(0, Reading::valid(36)).unwrap();
+        trip.observe(1_000, Reading::valid(36)).unwrap();
+        assert_eq!(
+            trip.observe(1_000, Reading::unavailable(0)),
+            Err(super::super::TripError::ConflictingSample)
+        );
+        let mut store = Memory::default();
+        save(&mut store, trip.snapshot()).unwrap();
+        let checkpoint = load(&mut store).unwrap().unwrap();
+        let restored = Trip::restore(checkpoint.state, 10_000, ResumePolicy::Continuous).unwrap();
+        assert_eq!(restored.metrics().distance_tenths.quality, Quality::Stale);
+        assert_eq!(restored.metrics().elapsed_seconds, Reading::valid(1));
+    }
+
+    #[test]
     fn writes_alternating_slots_and_restores_conservatively() {
         let mut store = Memory::default();
         assert_eq!(load(&mut store), Ok(None));
