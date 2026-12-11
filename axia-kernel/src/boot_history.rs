@@ -7,12 +7,21 @@
 
 pub const RECORD_SIZE: usize = 16;
 const MAGIC: [u8; 4] = *b"AXBH";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Starting,
     Ready,
+    Recovery,
+    RetryAuthorized,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootMode {
+    Normal,
+    Recovery,
+    Retry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,40 +40,80 @@ pub enum Error {
 }
 
 impl History {
-    /// Construct the next startup record. `None` must only be supplied when
-    /// the platform has explicitly established a fresh retention area.
-    pub fn begin(previous: Option<Self>) -> Result<Self, Error> {
-        match previous {
-            None => Ok(Self {
-                generation: 1,
-                failed_starts: 0,
-                phase: Phase::Starting,
-            }),
-            Some(previous)
-                if previous.generation == 0
-                    || (previous.phase == Phase::Ready && previous.failed_starts != 0) =>
-            {
-                Err(Error::Corrupt)
-            }
-            Some(previous) => Ok(Self {
-                generation: previous
-                    .generation
-                    .checked_add(1)
-                    .ok_or(Error::GenerationExhausted)?,
-                failed_starts: if previous.phase == Phase::Starting {
-                    previous.failed_starts.saturating_add(1)
-                } else {
-                    0
-                },
-                phase: Phase::Starting,
-            }),
+    fn valid(self) -> bool {
+        self.generation != 0
+            && !(self.phase == Phase::Ready && self.failed_starts != 0)
+            && !(matches!(self.phase, Phase::Recovery | Phase::RetryAuthorized)
+                && self.failed_starts == 0)
+    }
+    /// Construct the next record and decision. Persist the returned record
+    /// before starting the application, so an authorized retry cannot be
+    /// reused after an interrupted attempt. `None` is allowed only when the
+    /// platform explicitly establishes a fresh retention area. Recovery is
+    /// latched regardless of a later threshold change until authorized.
+    pub fn begin(previous: Option<Self>, threshold: u16) -> Result<(Self, BootMode), Error> {
+        if threshold == 0 {
+            return Err(Error::InvalidTransition);
         }
+        let (mut history, retry) = match previous {
+            None => (
+                Self {
+                    generation: 1,
+                    failed_starts: 0,
+                    phase: Phase::Starting,
+                },
+                false,
+            ),
+            Some(previous) if !previous.valid() => return Err(Error::Corrupt),
+            Some(previous) => (
+                Self {
+                    generation: previous
+                        .generation
+                        .checked_add(1)
+                        .ok_or(Error::GenerationExhausted)?,
+                    failed_starts: match previous.phase {
+                        Phase::Starting => previous.failed_starts.saturating_add(1),
+                        Phase::Ready => 0,
+                        Phase::Recovery | Phase::RetryAuthorized => previous.failed_starts,
+                    },
+                    phase: Phase::Starting,
+                },
+                previous.phase == Phase::RetryAuthorized,
+            ),
+        };
+        let mode = if retry {
+            BootMode::Retry
+        } else if previous.is_some_and(|entry| entry.phase == Phase::Recovery)
+            || history.failed_starts >= threshold
+        {
+            history.phase = Phase::Recovery;
+            BootMode::Recovery
+        } else {
+            BootMode::Normal
+        };
+        Ok((history, mode))
+    }
+
+    /// Permit precisely one boot attempt without erasing the failure count.
+    /// Persist this transition before resetting or starting that attempt.
+    pub fn authorize_retry(self) -> Result<Self, Error> {
+        if self.phase != Phase::Recovery || !self.valid() {
+            return Err(Error::InvalidTransition);
+        }
+        Ok(Self {
+            generation: self
+                .generation
+                .checked_add(1)
+                .ok_or(Error::GenerationExhausted)?,
+            failed_starts: self.failed_starts,
+            phase: Phase::RetryAuthorized,
+        })
     }
 
     /// Call only after the platform's actual startup and stabilization checks.
     /// This does not classify later resets as clean or identify their cause.
     pub fn ready(self) -> Result<Self, Error> {
-        if self.phase != Phase::Starting || self.generation == 0 {
+        if self.phase != Phase::Starting || !self.valid() {
             return Err(Error::InvalidTransition);
         }
         Ok(Self {
@@ -77,25 +126,19 @@ impl History {
         })
     }
 
-    /// A zero threshold is intentionally invalid rather than disabling safety.
-    pub fn recovery_required(self, threshold: u16) -> Result<bool, Error> {
-        if threshold == 0
-            || self.generation == 0
-            || (self.phase == Phase::Ready && self.failed_starts != 0)
-        {
-            return Err(Error::InvalidTransition);
-        }
-        Ok(self.failed_starts >= threshold)
-    }
-
     pub fn encode(self) -> Result<[u8; RECORD_SIZE], Error> {
-        if self.generation == 0 || (self.phase == Phase::Ready && self.failed_starts != 0) {
+        if !self.valid() {
             return Err(Error::Corrupt);
         }
         let mut out = [0; RECORD_SIZE];
         out[..4].copy_from_slice(&MAGIC);
         out[4] = VERSION;
-        out[5] = u8::from(self.phase == Phase::Ready);
+        out[5] = match self.phase {
+            Phase::Starting => 0,
+            Phase::Ready => 1,
+            Phase::Recovery => 2,
+            Phase::RetryAuthorized => 3,
+        };
         out[6..8].copy_from_slice(&self.failed_starts.to_le_bytes());
         out[8..12].copy_from_slice(&self.generation.to_le_bytes());
         let checksum = crc32(&out[..12]);
@@ -107,10 +150,10 @@ impl History {
         if bytes[..4] != MAGIC {
             return Err(Error::Corrupt);
         }
-        if bytes[4] != VERSION {
+        if bytes[4] != 1 && bytes[4] != VERSION {
             return Err(Error::UnsupportedVersion);
         }
-        if bytes[5] > 1
+        if bytes[5] > if bytes[4] == 1 { 1 } else { 3 }
             || crc32(&bytes[..12]) != u32::from_le_bytes(bytes[12..16].try_into().unwrap())
         {
             return Err(Error::Corrupt);
@@ -118,13 +161,14 @@ impl History {
         let value = Self {
             generation: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
             failed_starts: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
-            phase: if bytes[5] == 0 {
-                Phase::Starting
-            } else {
-                Phase::Ready
+            phase: match bytes[5] {
+                0 => Phase::Starting,
+                1 => Phase::Ready,
+                2 => Phase::Recovery,
+                _ => Phase::RetryAuthorized,
             },
         };
-        if value.generation == 0 || (value.phase == Phase::Ready && value.failed_starts != 0) {
+        if !value.valid() {
             return Err(Error::Corrupt);
         }
         Ok(value)
@@ -148,28 +192,46 @@ mod tests {
 
     #[test]
     fn repeated_incomplete_boots_enter_recovery_until_explicit_ready() {
-        let first = History::begin(None).unwrap();
-        assert!(!first.recovery_required(2).unwrap());
-        let second = History::begin(Some(first)).unwrap();
+        let (first, mode) = History::begin(None, 2).unwrap();
+        assert_eq!(mode, BootMode::Normal);
+        let (second, mode) = History::begin(Some(first), 2).unwrap();
+        assert_eq!(mode, BootMode::Normal);
         assert_eq!(second.failed_starts, 1);
-        let third = History::begin(Some(second)).unwrap();
-        assert!(third.recovery_required(2).unwrap());
-        let fourth = History::begin(Some(third)).unwrap();
-        assert!(fourth.recovery_required(2).unwrap());
-        let ready = fourth.ready().unwrap();
+        let (third, mode) = History::begin(Some(second), 2).unwrap();
+        assert_eq!(mode, BootMode::Recovery);
+        let (fourth, mode) = History::begin(Some(third), 2).unwrap();
+        assert_eq!(mode, BootMode::Recovery);
+        assert_eq!(fourth.failed_starts, 2);
+        assert_eq!(
+            History::begin(Some(fourth), u16::MAX).unwrap().1,
+            BootMode::Recovery
+        );
+        assert!(first.authorize_retry().is_err());
+        assert!(fourth.ready().is_err());
+        let retry = fourth.authorize_retry().unwrap();
+        assert_eq!(retry.phase, Phase::RetryAuthorized);
+        assert_eq!(History::decode(&retry.encode().unwrap()), Ok(retry));
+        let (attempt, mode) = History::begin(Some(retry), 2).unwrap();
+        assert_eq!(mode, BootMode::Retry);
+        assert_eq!(attempt.failed_starts, 2);
+        let (after_failure, mode) = History::begin(Some(attempt), 2).unwrap();
+        assert_eq!(mode, BootMode::Recovery);
+        assert_eq!(after_failure.failed_starts, 3);
+        let (attempt, _) =
+            History::begin(Some(after_failure.authorize_retry().unwrap()), 2).unwrap();
+        let ready = attempt.ready().unwrap();
         assert_eq!(ready.failed_starts, 0);
         assert_eq!(ready.phase, Phase::Ready);
-        let next = History::begin(Some(ready)).unwrap();
-        assert!(!next.recovery_required(2).unwrap());
+        let (next, mode) = History::begin(Some(ready), 2).unwrap();
+        assert_eq!(mode, BootMode::Normal);
         assert_eq!(next.failed_starts, 0);
         assert!(ready.ready().is_err());
-        assert!(next.recovery_required(0).is_err());
     }
 
     #[test]
     fn checksum_detects_corruption_and_torn_replacements() {
-        let a = History::begin(None).unwrap();
-        let b = History::begin(Some(a)).unwrap();
+        let a = History::begin(None, 2).unwrap().0;
+        let b = History::begin(Some(a), 2).unwrap().0;
         let a_bytes = a.encode().unwrap();
         let b_bytes = b.encode().unwrap();
         assert_eq!(History::decode(&a_bytes), Ok(a));
@@ -192,8 +254,8 @@ mod tests {
     #[test]
     fn unknown_data_and_exhaustion_fail_closed() {
         assert_eq!(History::decode(&[0; RECORD_SIZE]), Err(Error::Corrupt));
-        let mut data = History::begin(None).unwrap().encode().unwrap();
-        data[4] = 2;
+        let mut data = History::begin(None, 2).unwrap().0.encode().unwrap();
+        data[4] = 3;
         assert_eq!(History::decode(&data), Err(Error::UnsupportedVersion));
         let maximum = History {
             generation: u32::MAX,
@@ -201,7 +263,7 @@ mod tests {
             phase: Phase::Starting,
         };
         assert_eq!(
-            History::begin(Some(maximum)),
+            History::begin(Some(maximum), 2),
             Err(Error::GenerationExhausted)
         );
         assert_eq!(maximum.ready(), Err(Error::GenerationExhausted));
@@ -210,7 +272,7 @@ mod tests {
             ..maximum
         };
         assert_eq!(
-            History::begin(Some(saturated)).unwrap().failed_starts,
+            History::begin(Some(saturated), 2).unwrap().0.failed_starts,
             u16::MAX
         );
         assert!(History {
@@ -219,5 +281,18 @@ mod tests {
         }
         .encode()
         .is_err());
+        assert_eq!(History::begin(None, 0), Err(Error::InvalidTransition));
+        let mut v1 = History::begin(None, 2).unwrap().0.encode().unwrap();
+        v1[4] = 1;
+        let checksum = crc32(&v1[..12]);
+        v1[12..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(History::decode(&v1).unwrap().phase, Phase::Starting);
+        let (next, mode) = History::begin(Some(History::decode(&v1).unwrap()), 2).unwrap();
+        assert_eq!(mode, BootMode::Normal);
+        assert_eq!(next.failed_starts, 1);
+        v1[5] = 2;
+        let checksum = crc32(&v1[..12]);
+        v1[12..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(History::decode(&v1), Err(Error::Corrupt));
     }
 }

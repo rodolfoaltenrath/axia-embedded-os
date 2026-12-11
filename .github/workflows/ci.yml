@@ -37,6 +37,9 @@ jobs:
       - run: cargo build -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
       - run: timeout 45s python3 scripts/qemu-mps2-watchdog-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog
       - run: timeout 60s python3 scripts/qemu-mps2-recovery-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog
+      - run: cargo clippy -p axia-boot --features watchdog-retry-success --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
+      - run: cargo build -p axia-boot --features watchdog-retry-success --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
+      - run: timeout 60s python3 scripts/qemu-mps2-recovery-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog --retry-success
       - run: cargo clippy -p axia-boot --features watchdog-hang --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
       - run: cargo build -p axia-boot --features watchdog-hang --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
       - run: timeout 45s python3 scripts/qemu-mps2-watchdog-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog --hang

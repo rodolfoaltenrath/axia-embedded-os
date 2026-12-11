@@ -8,6 +8,7 @@ qemu-mps2 = []
 smoke = ["qemu-mps2"]
 watchdog-smoke = []
 watchdog-hang = ["watchdog-smoke"]
+watchdog-retry-success = ["watchdog-smoke"]
 
 [[bin]]
 name = "axia-qemu-mps2"

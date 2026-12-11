@@ -13,26 +13,30 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("image")
     parser.add_argument("--qemu", default="qemu-system-arm")
+    parser.add_argument("--retry-success", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="axia-recovery-") as directory:
         qmp_path = os.path.join(directory, "qmp.sock")
+        serial_path = os.path.join(directory, "serial.sock")
         log_path = os.path.join(directory, "guest.log")
         with open(log_path, "w+b") as log:
             process = subprocess.Popen(
-                [args.qemu, "-M", "mps2-an385", "-nographic", "-S", "-qmp",
+                [args.qemu, "-M", "mps2-an385", "-nographic", "-serial",
+                 f"unix:{serial_path},server=on,wait=off", "-monitor", "none", "-S", "-qmp",
                  f"unix:{qmp_path},server=on,wait=off", "-watchdog-action", "reset",
                  "-semihosting-config", "enable=on,target=native", "-kernel", args.image],
                 stdout=log, stderr=subprocess.STDOUT,
             )
             try:
                 deadline = time.monotonic() + 40
-                while not os.path.exists(qmp_path):
+                while not (os.path.exists(qmp_path) and os.path.exists(serial_path)):
                     if process.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("QEMU did not create QMP socket")
                     time.sleep(0.02)
-                with socket.socket(socket.AF_UNIX) as conn:
+                with socket.socket(socket.AF_UNIX) as conn, socket.socket(socket.AF_UNIX) as serial:
                     conn.settimeout(15)
                     conn.connect(qmp_path)
+                    serial.connect(serial_path)
                     qmp = conn.makefile("rwb", buffering=0)
                     events = []
 
@@ -97,7 +101,42 @@ def main():
                         raise AssertionError(f"unexpected watchdog in recovery: {events!r}")
                     if sum(event.get("event") == "RESET" for event in events) != 3:
                         raise AssertionError(f"external reset not observed: {events!r}")
-                    print("AXIA: MPS2 repeated startup failures enter retained recovery mode OK")
+                    wait_log(b"AXIA: MPS2 recovery console ready\n", 2)
+                    serial.sendall(b"x")
+                    data = wait_log(b"AXIA: MPS2 recovery command ignored\n")
+                    if data.count(boot) != 4:
+                        raise AssertionError(f"unknown command changed recovery: {data!r}")
+                    serial.sendall(b"r")
+                    wait_log(b"AXIA: MPS2 retry authorized\n")
+                    wait_log(b"AXIA: MPS2 retry started\n")
+                    if args.retry_success:
+                        data = wait_log(b"AXIA: MPS2 retry ready confirmed\n")
+                        if data.count(mode) != 2 or data.count(boot) != 5:
+                            raise AssertionError(f"successful retry returned to recovery: {data!r}")
+                        command("system_reset")
+                        data = wait_log(boot, 6)
+                        while b"AXIA: MPS2 watchdog fed\n" not in data.rsplit(boot, 1)[1]:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(f"no healthy progress after reset: {data!r}")
+                            time.sleep(0.02)
+                            with open(log_path, "rb") as source:
+                                data = source.read()
+                        command("query-status")
+                        if data.count(mode) != 2:
+                            raise AssertionError(f"confirmed readiness not retained: {data!r}")
+                        if sum(event.get("event") == "WATCHDOG" for event in events) != 2:
+                            raise AssertionError(f"successful retry reset by watchdog: {events!r}")
+                        print("AXIA: MPS2 authorized retry and confirmed readiness OK")
+                    else:
+                        data = wait_log(mode, 3)
+                        command("query-status")
+                        if data.count(boot) != 6 or data.count(b"AXIA: MPS2 watchdog fed\n") != 24:
+                            raise AssertionError(f"retry was not limited to one attempt: {data!r}")
+                        if sum(event.get("event") == "WATCHDOG" for event in events) != 3:
+                            raise AssertionError(f"retry did not reset via watchdog: {events!r}")
+                        if sum(event.get("event") == "RESET" for event in events) != 5:
+                            raise AssertionError(f"unexpected reset count during retry: {events!r}")
+                        print("AXIA: MPS2 retained recovery and single authorized retry OK")
             finally:
                 process.terminate()
                 try:
