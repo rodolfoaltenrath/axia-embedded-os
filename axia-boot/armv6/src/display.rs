@@ -22,7 +22,16 @@ use core::{
 #[cfg(feature = "qemu-display-storage")]
 mod display_storage;
 #[cfg(feature = "qemu-display-storage")]
-use axia_telemetry::trip::{storage, ResumePolicy};
+use axia_telemetry::trip::{storage, ResumePolicy, TripState};
+#[cfg(feature = "qemu-display-storage")]
+use core::task::Poll;
+
+#[cfg(feature = "qemu-display-storage")]
+#[derive(Clone, Copy)]
+enum SaveKind {
+    Periodic,
+    Reset(TripState),
+}
 
 // QEMU raspi0 only. This is not a GP-430 boot sequence or hardware driver.
 global_asm!(
@@ -725,7 +734,7 @@ extern "C" fn rust_main() -> ! {
     #[cfg(feature = "qemu-display-storage")]
     let mut slots = display_storage::HostSlots::new();
     #[cfg(feature = "qemu-display-storage")]
-    let (mut trip, mut checkpoint_writer, persistence_enabled, mut storage_fault) = {
+    let (mut trip, mut checkpoint_writer, mut persistence_enabled, mut storage_fault) = {
         match storage::load(&mut slots) {
             Ok(Some(checkpoint)) => {
                 let restored = Trip::restore(checkpoint.state, 3_000, ResumePolicy::Unknown)
@@ -739,7 +748,7 @@ extern "C" fn rust_main() -> ! {
                     }
                     write0(b"AXIA: QEMU dashboard continuity unknown\n\0");
                 }
-                let writer = storage::CheckpointWriter::new(Some(checkpoint));
+                let writer = storage::cooperative::Writer::new(Some(checkpoint));
                 let degraded = writer.is_uncertain();
                 if degraded {
                     write0(b"AXIA: QEMU dashboard checkpoint degraded\n\0");
@@ -750,7 +759,7 @@ extern "C" fn rust_main() -> ! {
                 write0(b"AXIA: QEMU dashboard checkpoint empty\n\0");
                 (
                     Trip::new(3_000),
-                    storage::CheckpointWriter::new(None),
+                    storage::cooperative::Writer::new(None),
                     true,
                     false,
                 )
@@ -759,7 +768,7 @@ extern "C" fn rust_main() -> ! {
                 write0(b"AXIA: QEMU dashboard checkpoint unavailable\n\0");
                 (
                     Trip::new(3_000),
-                    storage::CheckpointWriter::new(None),
+                    storage::cooperative::Writer::new(None),
                     false,
                     true,
                 )
@@ -828,6 +837,16 @@ extern "C" fn rust_main() -> ! {
     write0(b"AXIA: QEMU raspi0 display ready\n\0");
     let mut sampling = true;
     let mut reported_drops = 0;
+    #[cfg(feature = "qemu-display-storage")]
+    let mut async_slots = display_storage::AsyncHostSlots::new();
+    #[cfg(feature = "qemu-display-storage")]
+    let mut pending_reset: Option<TripState> = None;
+    #[cfg(feature = "qemu-display-storage")]
+    let mut checkpoint_due = false;
+    #[cfg(feature = "qemu-display-storage")]
+    let mut retry_at: Option<u64> = None;
+    #[cfg(feature = "qemu-display-storage")]
+    let mut save_kind: Option<SaveKind> = None;
     #[cfg(feature = "qemu-display-probe")]
     let mut previous_speed_source = Some(0);
     loop {
@@ -854,20 +873,10 @@ extern "C" fn rust_main() -> ! {
             trip.reset();
             #[cfg(feature = "qemu-display-storage")]
             if persistence_enabled {
-                match checkpoint_writer.force_commit(&mut slots, trip.snapshot()) {
-                    Ok(_) => {
-                        let was_fault = storage_fault;
-                        storage_fault = checkpoint_writer.is_uncertain();
-                        write0(b"AXIA: QEMU dashboard reset saved\n\0");
-                        if was_fault && !storage_fault {
-                            write0(b"AXIA: QEMU dashboard storage recovered\n\0");
-                        }
-                    }
-                    Err(_) => {
-                        storage_fault = true;
-                        write0(b"AXIA: QEMU dashboard checkpoint failed\n\0");
-                    }
-                }
+                pending_reset = Some(trip.snapshot());
+                checkpoint_due = false;
+                retry_at = None;
+                write0(b"AXIA: QEMU dashboard reset pending\n\0");
             }
             if sampling {
                 timers
@@ -886,24 +895,11 @@ extern "C" fn rust_main() -> ! {
                 panic!("timer overflow");
             }
             #[cfg(feature = "qemu-display-storage")]
-            if expiration.slot == 1 {
-                match checkpoint_writer.commit(&mut slots, trip.snapshot()) {
-                    Ok(storage::Commit::Saved(_)) => {
-                        let was_fault = storage_fault;
-                        storage_fault = checkpoint_writer.is_uncertain();
-                        write0(b"AXIA: QEMU dashboard checkpoint saved\n\0");
-                        if was_fault && !storage_fault {
-                            write0(b"AXIA: QEMU dashboard storage recovered\n\0");
-                        }
-                    }
-                    Ok(storage::Commit::Unchanged) => {
-                        storage_fault = false;
-                    }
-                    Err(_) => {
-                        storage_fault = true;
-                        write0(b"AXIA: QEMU dashboard checkpoint failed\n\0");
-                    }
-                }
+            if expiration.slot == 1
+                && pending_reset.is_none()
+                && !matches!(save_kind, Some(SaveKind::Reset(_)))
+            {
+                checkpoint_due = true;
             }
             if expiration.slot == 0 {
                 let mut next = sample;
@@ -956,6 +952,81 @@ extern "C" fn rust_main() -> ! {
                 }
             }
         }
+        #[cfg(feature = "qemu-display-storage")]
+        if persistence_enabled {
+            if !checkpoint_writer.is_busy() && retry_at.is_none_or(|deadline| now >= deadline) {
+                let next = if let Some(state) = pending_reset.take() {
+                    Some((state, SaveKind::Reset(state), true))
+                } else if core::mem::take(&mut checkpoint_due) {
+                    Some((trip.snapshot(), SaveKind::Periodic, false))
+                } else {
+                    None
+                };
+                if let Some((state, kind, force)) = next {
+                    retry_at = None;
+                    if checkpoint_writer
+                        .begin(state, force)
+                        .expect("checkpoint state")
+                    {
+                        save_kind = Some(kind);
+                    } else {
+                        storage_fault = false;
+                    }
+                }
+            }
+            if checkpoint_writer.is_busy() {
+                match checkpoint_writer.poll(&mut async_slots, now) {
+                    Poll::Pending => {}
+                    Poll::Ready(Ok(_)) => {
+                        let was_fault = storage_fault;
+                        storage_fault = checkpoint_writer.is_uncertain();
+                        match save_kind.take().expect("checkpoint kind") {
+                            SaveKind::Reset(_) => write0(b"AXIA: QEMU dashboard reset saved\n\0"),
+                            SaveKind::Periodic => {
+                                write0(b"AXIA: QEMU dashboard checkpoint saved\n\0")
+                            }
+                        }
+                        if was_fault && !storage_fault {
+                            write0(b"AXIA: QEMU dashboard storage recovered\n\0");
+                        }
+                    }
+                    Poll::Ready(Err(error)) => {
+                        storage_fault = true;
+                        let kind = save_kind.take().expect("checkpoint kind");
+                        if matches!(
+                            error,
+                            storage::cooperative::Failure::Storage(storage::Error::Io(
+                                display_storage::Error::Remote
+                            ))
+                        ) {
+                            match kind {
+                                SaveKind::Reset(state) => {
+                                    if pending_reset.is_none() {
+                                        pending_reset = Some(state);
+                                    }
+                                }
+                                SaveKind::Periodic => {
+                                    if pending_reset.is_none() {
+                                        checkpoint_due = true;
+                                    }
+                                }
+                            }
+                            retry_at = now.checked_add(5_000);
+                        } else {
+                            // Timeout, malformed responses or invalid on-disk
+                            // state require a new connection and reload.
+                            persistence_enabled = false;
+                            pending_reset = None;
+                            checkpoint_due = false;
+                            retry_at = None;
+                            timers.cancel(1).unwrap();
+                            write0(b"AXIA: QEMU dashboard checkpoint unavailable\n\0");
+                        }
+                        write0(b"AXIA: QEMU dashboard checkpoint failed\n\0");
+                    }
+                }
+            }
+        }
         let selected = sources.evaluate(Some(now));
         if selected.clock_error {
             panic!("source clock");
@@ -973,6 +1044,22 @@ extern "C" fn rust_main() -> ! {
         let deadline = match (timers.next_deadline(), selected.next_deadline_ms) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        };
+        #[cfg(feature = "qemu-display-storage")]
+        let deadline = if persistence_enabled {
+            let storage_deadline = if checkpoint_writer.is_busy() {
+                now.checked_add(20)
+            } else if pending_reset.is_some() || checkpoint_due {
+                retry_at.or_else(|| now.checked_add(1))
+            } else {
+                None
+            };
+            match storage_deadline {
+                Some(next) => Some(deadline.map_or(next, |old| old.min(next))),
+                None => deadline,
+            }
+        } else {
+            deadline
         };
         let result = kernel.drive_once_until(&mut platform, deadline).unwrap();
         if result.iteration.presented && result.iteration.inputs > 0 {

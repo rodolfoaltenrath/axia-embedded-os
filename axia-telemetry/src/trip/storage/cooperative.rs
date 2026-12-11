@@ -1,0 +1,397 @@
+//! Cooperative, bounded checkpoint writes over a nonblocking slot backend.
+//!
+//! The caller owns scheduling, wakeups and serialization of all access to the
+//! store. A backend must not wait for I/O completion in `begin` or `poll` and
+//! must preserve the isolation and sync guarantees of `Slots`. The platform is
+//! responsible for ensuring its device access itself does not block.
+use super::{
+    decode, encode, select, Checkpoint, CheckpointWriter, Decoded, Error, ResumePolicy, Trip,
+    TripState, RECORD_SIZE,
+};
+use core::task::Poll;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Read(usize),
+    Write(usize, [u8; RECORD_SIZE]),
+    Sync,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Response {
+    Read([u8; RECORD_SIZE]),
+    Done,
+}
+pub trait AsyncSlots {
+    type Error;
+    /// Start one operation. There is at most one outstanding operation.
+    fn begin(&mut self, request: Request, now_ms: u64) -> Result<(), Self::Error>;
+    /// Return Pending until the outstanding operation finishes. The caller must
+    /// arrange a wakeup for new input, completion or timeout.
+    fn poll(&mut self, now_ms: u64) -> Poll<Result<Response, Self::Error>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeginError {
+    Busy,
+    InvalidState,
+    ProtocolDesynchronized,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure<E> {
+    Storage(Error<E>),
+    Protocol,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    StartRead0,
+    Read0,
+    StartRead1,
+    Read1,
+    StartWrite,
+    Write,
+    StartSync,
+    Sync,
+}
+struct Save {
+    state: TripState,
+    phase: Phase,
+    records: [[u8; RECORD_SIZE]; 2],
+    target: usize,
+    generation: u64,
+    redundant: bool,
+}
+
+/// One in-flight write; no state is considered durable until Sync succeeds.
+pub struct Writer {
+    policy: CheckpointWriter,
+    save: Option<Save>,
+    protocol_fault: bool,
+}
+impl Writer {
+    /// `checkpoint` must be the result of loading this exclusively owned store.
+    pub fn new(checkpoint: Option<Checkpoint>) -> Self {
+        Self {
+            policy: CheckpointWriter::new(checkpoint),
+            save: None,
+            protocol_fault: false,
+        }
+    }
+    pub fn is_busy(&self) -> bool {
+        self.save.is_some()
+    }
+    pub fn is_uncertain(&self) -> bool {
+        self.policy.is_uncertain()
+    }
+
+    /// Begin saving a snapshot. `Ok(false)` means it is already synchronized
+    /// with redundancy. Callers must retain and schedule changes arriving while
+    /// busy; reset requests must not be discarded by later periodic snapshots.
+    pub fn begin(&mut self, state: TripState, force: bool) -> Result<bool, BeginError> {
+        if self.is_busy() {
+            return Err(BeginError::Busy);
+        }
+        if self.protocol_fault {
+            return Err(BeginError::ProtocolDesynchronized);
+        }
+        if Trip::restore(state, 0, ResumePolicy::Continuous).is_err() {
+            return Err(BeginError::InvalidState);
+        }
+        if !force && !self.policy.uncertain && self.policy.last_synced == Some(state) {
+            return Ok(false);
+        }
+        self.save = Some(Save {
+            state,
+            phase: Phase::StartRead0,
+            records: [[0; RECORD_SIZE]; 2],
+            target: 0,
+            generation: 0,
+            redundant: false,
+        });
+        Ok(true)
+    }
+
+    /// Make at most one backend call per invocation. Times must use one trusted
+    /// monotonic epoch. Errors clear the operation and mark the policy uncertain;
+    /// a later begin always rereads both slots. A protocol mismatch additionally
+    /// prevents reuse: reinitialize the backend and reload the store first.
+    pub fn poll<S: AsyncSlots>(
+        &mut self,
+        slots: &mut S,
+        now_ms: u64,
+    ) -> Poll<Result<Checkpoint, Failure<S::Error>>> {
+        let Some(save) = self.save.as_mut() else {
+            return Poll::Pending;
+        };
+        let result = advance(save, slots, now_ms);
+        match result {
+            Ok(None) => Poll::Pending,
+            Ok(Some(checkpoint)) => {
+                self.policy.last_synced = Some(checkpoint.state);
+                self.policy.uncertain = !checkpoint.redundant;
+                self.save = None;
+                Poll::Ready(Ok(checkpoint))
+            }
+            Err(error) => {
+                self.policy.uncertain = true;
+                if matches!(error, Failure::Protocol) {
+                    self.protocol_fault = true;
+                }
+                self.save = None;
+                Poll::Ready(Err(error))
+            }
+        }
+    }
+}
+
+fn advance<S: AsyncSlots>(
+    save: &mut Save,
+    slots: &mut S,
+    now: u64,
+) -> Result<Option<Checkpoint>, Failure<S::Error>> {
+    fn begin<S: AsyncSlots>(
+        slots: &mut S,
+        request: Request,
+        now: u64,
+    ) -> Result<(), Failure<S::Error>> {
+        slots
+            .begin(request, now)
+            .map_err(|error| Failure::Storage(Error::Io(error)))
+    }
+    fn poll<S: AsyncSlots>(slots: &mut S, now: u64) -> Result<Option<Response>, Failure<S::Error>> {
+        match slots.poll(now) {
+            Poll::Pending => Ok(None),
+            Poll::Ready(Ok(response)) => Ok(Some(response)),
+            Poll::Ready(Err(error)) => Err(Failure::Storage(Error::Io(error))),
+        }
+    }
+    match save.phase {
+        Phase::StartRead0 => {
+            begin(slots, Request::Read(0), now)?;
+            save.phase = Phase::Read0;
+        }
+        Phase::Read0 => match poll(slots, now)? {
+            None => {}
+            Some(Response::Read(data)) => {
+                if matches!(decode(&data), Decoded::Unsupported) {
+                    return Err(Failure::Storage(Error::UnsupportedVersion));
+                }
+                save.records[0] = data;
+                save.phase = Phase::StartRead1;
+            }
+            Some(_) => return Err(Failure::Protocol),
+        },
+        Phase::StartRead1 => {
+            begin(slots, Request::Read(1), now)?;
+            save.phase = Phase::Read1;
+        }
+        Phase::Read1 => match poll(slots, now)? {
+            None => {}
+            Some(Response::Read(data)) => {
+                save.records[1] = data;
+                let records = [decode(&save.records[0]), decode(&save.records[1])];
+                if records
+                    .iter()
+                    .any(|item| matches!(item, Decoded::Unsupported))
+                {
+                    return Err(Failure::Storage(Error::UnsupportedVersion));
+                }
+                let selected = select(records).map_err(Failure::Storage)?;
+                save.redundant = selected.is_some();
+                (save.target, save.generation) = match selected {
+                    Some((slot, checkpoint)) => (
+                        1 - slot,
+                        checkpoint
+                            .generation
+                            .checked_add(1)
+                            .ok_or(Failure::Storage(Error::GenerationExhausted))?,
+                    ),
+                    None => (0, 1),
+                };
+                save.phase = Phase::StartWrite;
+            }
+            Some(_) => return Err(Failure::Protocol),
+        },
+        Phase::StartWrite => {
+            begin(
+                slots,
+                Request::Write(save.target, encode(save.state, save.generation)),
+                now,
+            )?;
+            save.phase = Phase::Write;
+        }
+        Phase::Write => match poll(slots, now)? {
+            None => {}
+            Some(Response::Done) => save.phase = Phase::StartSync,
+            Some(_) => return Err(Failure::Protocol),
+        },
+        Phase::StartSync => {
+            begin(slots, Request::Sync, now)?;
+            save.phase = Phase::Sync;
+        }
+        Phase::Sync => match poll(slots, now)? {
+            None => {}
+            Some(Response::Done) => {
+                return Ok(Some(Checkpoint {
+                    state: save.state,
+                    generation: save.generation,
+                    recovered: false,
+                    redundant: save.redundant,
+                }))
+            }
+            Some(_) => return Err(Failure::Protocol),
+        },
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trip::storage::{load, Slots};
+
+    struct Device {
+        records: [[u8; RECORD_SIZE]; 2],
+        pending: Option<Request>,
+        delay: bool,
+        fail_sync: bool,
+        wrong_response: bool,
+        writes: usize,
+        reads: usize,
+    }
+    impl Device {
+        fn new() -> Self {
+            Self {
+                records: [[0xff; RECORD_SIZE]; 2],
+                pending: None,
+                delay: false,
+                fail_sync: false,
+                wrong_response: false,
+                writes: 0,
+                reads: 0,
+            }
+        }
+    }
+    impl AsyncSlots for Device {
+        type Error = ();
+        fn begin(&mut self, request: Request, _: u64) -> Result<(), ()> {
+            assert!(self.pending.is_none());
+            if matches!(request, Request::Read(_)) {
+                self.reads += 1;
+            }
+            self.pending = Some(request);
+            self.delay = true;
+            Ok(())
+        }
+        fn poll(&mut self, _: u64) -> Poll<Result<Response, ()>> {
+            if self.delay {
+                self.delay = false;
+                return Poll::Pending;
+            }
+            match self.pending.take().unwrap() {
+                Request::Read(_) if self.wrong_response => Poll::Ready(Ok(Response::Done)),
+                Request::Read(slot) => Poll::Ready(Ok(Response::Read(self.records[slot]))),
+                Request::Write(slot, bytes) => {
+                    self.records[slot] = bytes;
+                    self.writes += 1;
+                    Poll::Ready(Ok(Response::Done))
+                }
+                Request::Sync if self.fail_sync => Poll::Ready(Err(())),
+                Request::Sync => Poll::Ready(Ok(Response::Done)),
+            }
+        }
+    }
+    impl Slots for Device {
+        type Error = ();
+        fn read(&mut self, slot: usize, data: &mut [u8; RECORD_SIZE]) -> Result<(), ()> {
+            *data = self.records[slot];
+            Ok(())
+        }
+        fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> Result<(), ()> {
+            self.records[slot] = *data;
+            Ok(())
+        }
+        fn sync(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+    fn finish(writer: &mut Writer, slots: &mut Device) -> Result<Checkpoint, Failure<()>> {
+        for tick in 0..100 {
+            if let Poll::Ready(result) = writer.poll(slots, tick) {
+                return result;
+            }
+        }
+        panic!("cooperative write did not finish")
+    }
+    fn state() -> TripState {
+        TripState {
+            elapsed_ms: 1_000,
+            distance_mm: 10_000,
+            remainder: 0,
+            started: true,
+            complete: true,
+            elapsed_complete: true,
+        }
+    }
+
+    #[test]
+    fn yields_between_io_and_preserves_redundancy_and_uncertain_sync() {
+        let mut slots = Device::new();
+        let mut writer = Writer::new(None);
+        assert_eq!(writer.begin(state(), false), Ok(true));
+        assert_eq!(writer.begin(state(), false), Err(BeginError::Busy));
+        assert_eq!(finish(&mut writer, &mut slots).unwrap().generation, 1);
+        assert!(writer.is_uncertain());
+        assert_eq!(writer.begin(state(), false), Ok(true));
+        assert_eq!(finish(&mut writer, &mut slots).unwrap().generation, 2);
+        assert!(!writer.is_uncertain());
+        assert_eq!(writer.begin(state(), false), Ok(false));
+        assert_eq!(slots.writes, 2);
+        slots.fail_sync = true;
+        assert_eq!(writer.begin(state(), true), Ok(true));
+        assert_eq!(
+            finish(&mut writer, &mut slots),
+            Err(Failure::Storage(Error::Io(())))
+        );
+        assert!(writer.is_uncertain());
+        slots.fail_sync = false;
+        assert_eq!(writer.begin(state(), false), Ok(true));
+        assert_eq!(finish(&mut writer, &mut slots).unwrap().generation, 4);
+        assert_eq!(load(&mut slots).unwrap().unwrap().state, state());
+        assert_eq!(writer.begin(state(), false), Ok(false));
+    }
+
+    #[test]
+    fn rejects_invalid_state_and_unknown_record_without_writing() {
+        let mut slots = Device::new();
+        let mut writer = Writer::new(None);
+        let mut invalid = state();
+        invalid.remainder = 18;
+        assert_eq!(writer.begin(invalid, false), Err(BeginError::InvalidState));
+        slots.records[0][..4].copy_from_slice(b"AXTR");
+        slots.records[0][4] = 99;
+        assert_eq!(writer.begin(state(), false), Ok(true));
+        assert_eq!(
+            finish(&mut writer, &mut slots),
+            Err(Failure::Storage(Error::UnsupportedVersion))
+        );
+        assert!(writer.is_uncertain());
+        assert_eq!(slots.writes, 0);
+        assert_eq!(slots.reads, 1);
+    }
+
+    #[test]
+    fn mismatched_reply_requires_new_backend_and_reload() {
+        let mut slots = Device::new();
+        slots.wrong_response = true;
+        let mut writer = Writer::new(None);
+        assert_eq!(writer.begin(state(), false), Ok(true));
+        assert_eq!(finish(&mut writer, &mut slots), Err(Failure::Protocol));
+        assert!(writer.is_uncertain());
+        assert_eq!(
+            writer.begin(state(), true),
+            Err(BeginError::ProtocolDesynchronized)
+        );
+        assert_eq!(slots.writes, 0);
+    }
+}

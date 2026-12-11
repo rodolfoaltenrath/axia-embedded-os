@@ -32,10 +32,13 @@ def sync_directory(directory):
 
 
 class StoreService:
-    def __init__(self, conn, directory, fail_first_sync=False):
+    def __init__(self, conn, directory, fail_first_sync=False, hold_first_sync=False):
         self.conn = conn
         self.directory = directory
         self.fail_first_sync = fail_first_sync
+        self.hold_first_sync = hold_first_sync
+        self.sync_started = threading.Event()
+        self.release_sync = threading.Event()
         self.pending = None
         self.dirty = set()
         self.synced = []
@@ -89,6 +92,11 @@ class StoreService:
                         raise ValueError("sincronização sem gravação")
                     self.pending.close()
                     self.pending = None
+                    if self.hold_first_sync:
+                        self.hold_first_sync = False
+                        self.sync_started.set()
+                        if not self.release_sync.wait(timeout=6):
+                            raise TimeoutError("teste não liberou a sincronização")
                     if self.fail_first_sync:
                         self.fail_first_sync = False
                         self.conn.sendall(b"\x01")
@@ -114,6 +122,7 @@ class StoreService:
 
     def close(self):
         self.stopping.set()
+        self.release_sync.set()
         try:
             self.conn.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -142,7 +151,7 @@ def connect(path, process):
 
 
 class Guest:
-    def __init__(self, qemu, image, directory, phase, fail_first_sync=False):
+    def __init__(self, qemu, image, directory, phase, fail_first_sync=False, hold_first_sync=False):
         serial = os.path.join(directory, f"input-{phase}.sock")
         storage = os.path.join(directory, f"storage-{phase}.sock")
         self.log_path = os.path.join(directory, f"display-{phase}.log")
@@ -158,7 +167,7 @@ class Guest:
         self.input = None
         try:
             store_conn = connect(storage, self.process)
-            self.service = StoreService(store_conn, directory, fail_first_sync)
+            self.service = StoreService(store_conn, directory, fail_first_sync, hold_first_sync)
             self.service.thread.start()
             self.wait(b"AXIA: QEMU raspi0 display ready")
             self.input = connect(serial, self.process)
@@ -228,19 +237,28 @@ def main():
     parser.add_argument("--qemu", default="qemu-system-arm")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="axia-dashboard-store-") as directory:
-        first = Guest(args.qemu, args.image, directory, 0, fail_first_sync=True)
+        first = Guest(args.qemu, args.image, directory, 0, fail_first_sync=True, hold_first_sync=True)
         try:
             first.wait(b"AXIA: QEMU dashboard checkpoint empty")
-            first.wait(b"AXIA: QEMU dashboard checkpoint failed", timeout=15)
+            if not first.service.sync_started.wait(timeout=15):
+                raise TimeoutError("sincronização não foi iniciada")
             first.input.sendall(b"3")
-            first.wait(b"AXIA: QEMU screen trip")
-            first.wait(b"AXIA: QEMU dashboard checkpoint saved", timeout=15)
+            first.wait(b"AXIA: QEMU screen trip", timeout=1.5)
+            first.input.sendall(b"r")
+            first.wait(b"AXIA: QEMU dashboard reset pending", timeout=1.5)
+            first.service.release_sync.set()
+            first.wait(b"AXIA: QEMU dashboard checkpoint failed", timeout=5)
+            first.wait(b"AXIA: QEMU dashboard reset saved", timeout=15)
+            _, reset = latest(directory)
+            if reset[5] & 1 or struct.unpack_from("<Q", reset, 16)[0] or struct.unpack_from("<Q", reset, 24)[0]:
+                raise RuntimeError("reset pendente não foi persistido após falha")
             first.wait(b"AXIA: QEMU dashboard storage recovered")
+            first.wait(b"AXIA: QEMU dashboard checkpoint saved", timeout=15)
             _, data = latest(directory)
             if not data[5] & 1 or struct.unpack_from("<Q", data, 24)[0] == 0:
                 raise RuntimeError("checkpoint não contém viagem acumulada")
             expected = {os.path.join(directory, "slot-0.bin"), os.path.join(directory, "slot-1.bin")}
-            if not first.service.synced or set(first.service.synced[-1]) != expected:
+            if not any(set(group) == expected for group in first.service.synced):
                 raise RuntimeError("sync não incluiu a escrita incerta anterior")
         finally:
             first.close()
@@ -311,6 +329,25 @@ def main():
                         raise RuntimeError("evidência de corrupção foi alterada")
         finally:
             fourth.close()
+        timeout_dir = os.path.join(directory, "timeout-case")
+        os.mkdir(timeout_dir)
+        stalled = Guest(args.qemu, args.image, timeout_dir, 5, hold_first_sync=True)
+        try:
+            if not stalled.service.sync_started.wait(timeout=15):
+                raise TimeoutError("sincronização para teste de timeout não começou")
+            stalled.input.sendall(b"2")
+            stalled.wait(b"AXIA: QEMU screen engine", timeout=1.5)
+            stalled.wait(b"AXIA: QEMU dashboard checkpoint failed", timeout=6)
+            stalled.wait(b"AXIA: QEMU dashboard checkpoint unavailable", timeout=2)
+            stalled.service.release_sync.set()
+            before = dict(stalled.service.stats)
+            time.sleep(6)
+            if stalled.service.stats != before:
+                raise RuntimeError("transporte com resposta atrasada enviou novas operações")
+            stalled.input.sendall(b"3")
+            stalled.wait(b"AXIA: QEMU screen trip", timeout=3)
+        finally:
+            stalled.close()
     print("AXIA: QEMU dashboard persistence, reset and failures OK")
 
 

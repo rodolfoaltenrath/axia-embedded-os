@@ -5,6 +5,8 @@
 //! writes durable before it returns success. No physical backend is provided.
 use super::{ResumePolicy, Trip, TripState};
 
+pub mod cooperative;
+
 pub const RECORD_SIZE: usize = 36;
 const MAGIC: [u8; 4] = *b"AXTR";
 const VERSION: u8 = 2;

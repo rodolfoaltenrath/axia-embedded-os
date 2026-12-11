@@ -41,14 +41,14 @@ No Windows com Python e QEMU no WSL, execute `powershell -NoProfile -ExecutionPo
 
 ## Painel com checkpoints experimentais
 
-A variante `qemu-display-storage` conecta o painel a um serviço de testes pela serial auxiliar do QEMU; a serial principal continua recebendo navegação. Ela salva periodicamente, restaura com continuidade desconhecida e grava imediatamente o reset. Falhas e falta de redundância colocam o estado em aviso; uma leitura inicial com erro desativa gravações e preserva os arquivos. O teste cobre falha de sync e nova tentativa, reinício, reset persistido, reparo de um slot e corrupção dos dois slots.
+A variante `qemu-display-storage` conecta o painel a um serviço de testes pela serial auxiliar do QEMU; a serial principal continua recebendo navegação. Ela salva periodicamente, restaura com continuidade desconhecida e coloca o reset na frente dos próximos checkpoints, confirmando-o apenas depois da sincronização. Falhas e falta de redundância colocam o estado em aviso; uma leitura inicial com erro desativa gravações e preserva os arquivos. O teste cobre resposta atrasada com navegação e reset, timeout, falha de sync e nova tentativa, reinício, reset persistido, reparo de um slot e corrupção dos dois slots.
 
 ```sh
 cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi --release
 python3 scripts/qemu-raspi-persistent-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
 ```
 
-No Windows, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-raspi-persistent-smoke.ps1 -Distribution FedoraLinux-44`. O serviço usa somente arquivos temporários; este caminho é experimental e separado da imagem gráfica padrão. As operações são síncronas, e o modelo de UART do QEMU pode bloquear na transmissão; não há garantia de responsividade ou tempo real. Nenhum desses testes valida armazenamento do GP-430.
+No Windows, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-raspi-persistent-smoke.ps1 -Distribution FedoraLinux-44`. O serviço usa somente arquivos temporários; este caminho é experimental e separado da imagem gráfica padrão. A leitura inicial continua síncrona; as gravações durante a execução avançam em etapas, mas o modelo de UART do QEMU pode bloquear dentro de uma transmissão. Não há garantia de latência ou tempo real. Nenhum desses testes valida armazenamento do GP-430.
 
 ## Demonstração gráfica no QEMU
 
