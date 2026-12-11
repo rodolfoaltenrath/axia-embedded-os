@@ -30,6 +30,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** framebuffer RGB565/XRGB8888, stride, clipping, composição alfa, fonte incorporada, viewport, redesenho por região e três telas com navegação por teclado e arrasto.
 - **Entregue:** linhas e círculos limitados à região visível, com aritmética segura para coordenadas extremas e comparação com referências geométricas.
 - **Entregue:** indicadores numéricos limitados à própria área, com redução de fonte ou marcador quando necessário; testes comparam atualização parcial e redesenho completo para cada campo e tela.
+- **Entregue:** fonte incorporada com conjuntos de glifos por tamanho, reduzindo dados sem alterar as imagens de referência testadas das três telas; os testes conferem os caracteres necessários e as imagens produzidas.
 - **Entregue:** transformação de viewport compartilhada entre renderização e invalidação, com recorte e testes para geometrias fora da tela e extremos de coordenadas.
 - **Entregue:** modos diurno e noturno e simulador desktop com fonte de dados explicitamente simulada.
 - **Entregue:** controles do simulador para interromper e recuperar independentemente velocidade, dados de motor e relógio, exercitando a resposta a leituras indisponíveis.

@@ -19,14 +19,18 @@ struct Glyph {
 include!(concat!(env!("OUT_DIR"), "/glyphs.rs"));
 static GLYPH_PIXELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyphs.bin"));
 fn glyph(ch: char, size: u32) -> Option<&'static Glyph> {
-    GLYPHS
+    let found = GLYPHS
         .iter()
-        .find(|g| g.size == size && g.code == ch as u32)
-        .or_else(|| {
-            GLYPHS
-                .iter()
-                .find(|g| g.size == size && g.code == '?' as u32)
-        })
+        .find(|g| g.size == size && g.code == ch as u32);
+    // Exercise missing-glyph failures in tests instead of silently snapshotting
+    // the replacement character when new interface text is introduced.
+    #[cfg(test)]
+    assert!(found.is_some(), "missing glyph {ch:?} at size {size}");
+    found.or_else(|| {
+        GLYPHS
+            .iter()
+            .find(|g| g.size == size && g.code == '?' as u32)
+    })
 }
 fn text_width(text: &str, size: u32) -> i32 {
     text.chars()
@@ -634,7 +638,7 @@ mod tests {
             assert!(GLYPHS.iter().any(|g| g.size == 12 && g.code == ch as u32));
         }
         assert!(GLYPHS.iter().any(|g| g.size == 20 && g.code == '°' as u32));
-        for ch in "QUIKSILVER ROTAÇÃO DISTÂNCIA MÉDIA rpm km/h °C".chars() {
+        for ch in "QUIKSILVER VELOCIDADE MOTOR BATERIA EXTERNA TRIP KM ROTAÇÃO TEMPERATURA TENSÃO DISTÂNCIA TEMPO MÉDIA SISTEMA NORMAL EM ALERTA INDISPONÍVEL PEUGEOT rpm km/h °C JAN FEV MAR ABR MAI JUN JUL AGO SET OUT NOV DEZ".chars() {
             assert!(
                 GLYPHS.iter().any(|g| g.size == 10 && g.code == ch as u32),
                 "missing {ch} at 10"
