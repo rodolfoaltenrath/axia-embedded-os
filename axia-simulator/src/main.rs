@@ -1,4 +1,5 @@
 mod fixtures;
+mod persistence;
 mod platform;
 mod trip_store;
 
@@ -17,6 +18,7 @@ use axia_telemetry::{
 use axia_ui::PointerGesture;
 use chrono::{Datelike, Local, Timelike};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
+use persistence::Persistence;
 use platform::{gesture_input, DesktopPlatform};
 use std::path::PathBuf;
 use trip_store::FileSlots;
@@ -207,7 +209,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let mut checkpoint_writer = storage::CheckpointWriter::new(checkpoint);
     if let Some(checkpoint) = checkpoint {
         if checkpoint.recovered {
             eprintln!(
@@ -218,6 +219,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| format!("estado de viagem inválido: {error:?}"))?;
         eprintln!("Viagem restaurada; distância, tempo e média estão desatualizados porque o intervalo desligado é desconhecido.");
     }
+    let mut persistence = store.map(|store| Persistence::new(store, checkpoint));
+    let mut persistence_failed = false;
     let mut window = Window::new(
         "Axia — simulador de telemetria",
         480,
@@ -286,10 +289,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Key::R => {
                     simulation.reset_trip();
-                    if let Some(store) = &mut store {
-                        checkpoint_writer.commit_reset(store).map_err(|error| {
-                            format!("falha ao salvar reinício da viagem: {error:?}")
-                        })?;
+                    if let Some(store) = &mut persistence {
+                        store.request_reset();
+                        attempt_checkpoint(
+                            store,
+                            simulation.trip.snapshot(),
+                            &mut persistence_failed,
+                        );
                         let deadline = platform
                             .now_ms()
                             .checked_add(10_000)
@@ -334,10 +340,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     platform.set_telemetry(Sample::uniform(data, Some(captured_at)));
                 }
                 CHECKPOINT => {
-                    if let Some(store) = &mut store {
-                        checkpoint_writer
-                            .commit(store, simulation.trip.snapshot())
-                            .map_err(|error| format!("falha ao salvar viagem: {error:?}"))?;
+                    if let Some(store) = &mut persistence {
+                        attempt_checkpoint(
+                            store,
+                            simulation.trip.snapshot(),
+                            &mut persistence_failed,
+                        );
                     }
                 }
                 _ => unreachable!(),
@@ -354,12 +362,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    if let Some(store) = &mut store {
-        checkpoint_writer
-            .commit(store, simulation.trip.snapshot())
+    if let Some(store) = &mut persistence {
+        store
+            .checkpoint(simulation.trip.snapshot())
             .map_err(|error| format!("falha ao salvar viagem ao fechar: {error:?}"))?;
     }
     Ok(())
+}
+
+fn attempt_checkpoint(
+    store: &mut Persistence<FileSlots>,
+    state: axia_telemetry::trip::TripState,
+    failed: &mut bool,
+) {
+    match store.checkpoint(state) {
+        Ok(()) => {
+            if *failed {
+                eprintln!("Axia: persistência da viagem restabelecida.");
+                *failed = false;
+            }
+        }
+        Err(error) => {
+            *failed = true;
+            eprintln!(
+                "Axia: viagem ainda não salva ({error:?}); nova tentativa na próxima verificação periódica."
+            );
+        }
+    }
 }
 
 #[cfg(test)]

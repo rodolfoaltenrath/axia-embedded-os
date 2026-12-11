@@ -84,12 +84,13 @@ impl Slots for FileSlots {
     fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> io::Result<()> {
         self.pending = None;
         let path = self.path(slot)?;
-        self.dirty[slot] = true;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(path)?;
+        // Opening with truncate can modify the slot even if write_all fails.
+        self.dirty[slot] = true;
         file.write_all(data)?;
         self.pending = Some(file);
         Ok(())
@@ -103,15 +104,11 @@ impl Slots for FileSlots {
         file.sync_all()?;
         for slot in 0..2 {
             if self.dirty[slot] {
-                match OpenOptions::new()
+                OpenOptions::new()
                     .read(true)
                     .write(true)
-                    .open(self.path(slot)?)
-                {
-                    Ok(file) => file.sync_all()?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+                    .open(self.path(slot)?)?
+                    .sync_all()?;
             }
         }
         #[cfg(unix)]
@@ -255,6 +252,22 @@ mod tests {
         fs::remove_dir(&first).unwrap();
         fs::write(&first, bytes).unwrap();
         store.write(1, &bytes).unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.dirty, [false, false]);
+    }
+
+    #[test]
+    fn sync_fails_when_an_unsynchronized_slot_disappears() {
+        let directory = TestDirectory::new();
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        let bytes = [0x42; RECORD_SIZE];
+        store.write(0, &bytes).unwrap();
+        drop(store.pending.take());
+        fs::remove_file(directory.0.join("trip-0.axtr")).unwrap();
+        store.write(1, &bytes).unwrap();
+        assert_eq!(store.sync().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(store.dirty, [true, true]);
+        store.write(0, &bytes).unwrap();
         store.sync().unwrap();
         assert_eq!(store.dirty, [false, false]);
     }
