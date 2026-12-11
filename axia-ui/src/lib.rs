@@ -282,20 +282,26 @@ impl Dashboard {
         self.data = data;
     }
     pub fn render(&mut self, fb: &mut Framebuffer<'_>) -> bool {
-        let Some(dirty) = self.dirty.take() else {
-            return false;
-        };
+        self.render_damage(fb).is_some()
+    }
+
+    /// Render pending changes and return the affected framebuffer region.
+    /// Initialization clears the whole framebuffer, including viewport margins.
+    pub fn render_damage(&mut self, fb: &mut Framebuffer<'_>) -> Option<Rect> {
+        let dirty = self.dirty.take()?;
+        let mut damage = dirty.intersect(fb.bounds());
         if !self.initialized {
             fb.set_clip(fb.bounds());
             fb.fill(fb.bounds(), Color(0, 0, 0));
             self.initialized = true;
+            damage = fb.bounds();
         }
         fb.set_clip(dirty);
         fb.fill(dirty, Color(0, 0, 0));
         fb.fill(self.viewport, BACKGROUND);
         let mut p = Painter::new(fb, self.viewport, self.theme);
         p.draw(self.screen, &self.data);
-        true
+        Some(damage)
     }
 }
 struct Buf {

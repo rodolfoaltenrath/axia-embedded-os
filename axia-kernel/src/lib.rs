@@ -56,7 +56,7 @@ pub struct Diagnostics {
 /// Coordinates one bounded iteration without owning hardware or allocating memory.
 pub struct Kernel {
     dashboard: Dashboard,
-    present_pending: bool,
+    present_pending: Option<Rect>,
     freshness: Freshness,
     diagnostics: Diagnostics,
 }
@@ -75,7 +75,7 @@ impl Kernel {
     pub fn with_telemetry_timeouts(viewport: Rect, timeouts: Timeouts) -> Self {
         Self {
             dashboard: Dashboard::new(viewport),
-            present_pending: false,
+            present_pending: None,
             freshness: Freshness::with_timeouts(timeouts),
             diagnostics: Diagnostics::default(),
         }
@@ -117,24 +117,28 @@ impl Kernel {
             self.freshness.observe(sample);
         }
         let snapshot = self.freshness.update(platform.monotonic_ms());
-        let rendered = self.step(
+        let damage = self.step(
             &mut platform.framebuffer(),
             events.into_iter().flatten(),
             Some(snapshot),
         );
-        self.present_pending |= rendered;
+        let rendered = damage.is_some();
+        if let Some(damage) = damage {
+            self.present_pending =
+                Some(self.present_pending.map_or(damage, |old| old.union(damage)));
+        }
         if rendered {
             self.diagnostics.renders = self.diagnostics.renders.saturating_add(1);
         }
-        let presented = self.present_pending;
-        if self.present_pending {
-            if let Err(error) = platform.present() {
+        let presented = self.present_pending.is_some();
+        if let Some(damage) = self.present_pending {
+            if let Err(error) = platform.present_damage(damage) {
                 self.diagnostics.presentation_errors =
                     self.diagnostics.presentation_errors.saturating_add(1);
                 return Err(error);
             }
             self.diagnostics.presentations = self.diagnostics.presentations.saturating_add(1);
-            self.present_pending = false;
+            self.present_pending = None;
         }
         Ok(Iteration {
             inputs: count,
@@ -195,14 +199,14 @@ impl Kernel {
         framebuffer: &mut Framebuffer<'_>,
         events: impl IntoIterator<Item = Event>,
         telemetry: Option<Telemetry>,
-    ) -> bool {
+    ) -> Option<Rect> {
         for event in events {
             self.dashboard.event(event);
         }
         if let Some(snapshot) = telemetry {
             self.dashboard.update(snapshot);
         }
-        self.dashboard.render(framebuffer)
+        self.dashboard.render_damage(framebuffer)
     }
 }
 
@@ -218,18 +222,101 @@ mod tests {
         let mut bytes = [0; 480 * 272 * 2];
         let mut fb = Framebuffer::new(&mut bytes, 480, 272, 960, PixelFormat::Rgb565).unwrap();
         assert_eq!(kernel.screen(), Screen::Home);
-        assert!(kernel.step(&mut fb, [], None));
-        assert!(!kernel.step(&mut fb, [], None));
-        assert!(kernel.step(&mut fb, [Event::Next], None));
+        assert!(kernel.step(&mut fb, [], None).is_some());
+        assert!(kernel.step(&mut fb, [], None).is_none());
+        assert!(kernel.step(&mut fb, [Event::Next], None).is_some());
         assert_eq!(kernel.screen(), Screen::Engine);
         let data = Telemetry {
             rpm: Reading::valid(2450),
             ..Telemetry::default()
         };
-        assert!(kernel.step(&mut fb, [], Some(data)));
-        assert!(!kernel.step(&mut fb, [], Some(data)));
-        assert!(kernel.step(&mut fb, [Event::Home], None));
+        assert!(kernel.step(&mut fb, [], Some(data)).is_some());
+        assert!(kernel.step(&mut fb, [], Some(data)).is_none());
+        assert!(kernel.step(&mut fb, [Event::Home], None).is_some());
         assert_eq!(kernel.screen(), Screen::Home);
+    }
+
+    #[test]
+    fn damage_covers_initial_clear_and_accumulates_across_failed_presentations() {
+        use axia_telemetry::Sample;
+
+        struct DamagePlatform {
+            pixels: [u8; 480 * 272 * 2],
+            display: [u8; 480 * 272 * 2],
+            sample: Option<Sample>,
+            now: u64,
+            last: Option<Rect>,
+            fail: bool,
+        }
+        impl Platform for DamagePlatform {
+            type PresentError = ();
+            fn poll_input(&mut self) -> Option<Input> {
+                None
+            }
+            fn take_telemetry(&mut self) -> Option<Sample> {
+                self.sample.take()
+            }
+            fn monotonic_ms(&mut self) -> Option<u64> {
+                Some(self.now)
+            }
+            fn framebuffer(&mut self) -> Framebuffer<'_> {
+                Framebuffer::new(&mut self.pixels, 480, 272, 960, PixelFormat::Rgb565).unwrap()
+            }
+            fn present(&mut self) -> Result<(), ()> {
+                self.present_damage(Rect::new(0, 0, 480, 272))
+            }
+            fn present_damage(&mut self, damage: Rect) -> Result<(), ()> {
+                self.last = Some(damage);
+                let area = Rect::new(0, 0, 480, 272).intersect(damage);
+                if area.w != 0 && area.h != 0 {
+                    for y in area.y as usize..area.y as usize + area.h as usize {
+                        let start = y * 960 + area.x as usize * 2;
+                        let end = start + area.w as usize * 2;
+                        self.display[start..end].copy_from_slice(&self.pixels[start..end]);
+                        if self.fail {
+                            return Err(());
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut data = Telemetry {
+            speed: Reading::valid(10),
+            engine_temp: Reading::valid(80),
+            ..Telemetry::default()
+        };
+        let mut platform = DamagePlatform {
+            pixels: [0xff; 480 * 272 * 2],
+            display: [0x55; 480 * 272 * 2],
+            sample: Some(Sample::uniform(data, Some(100))),
+            now: 100,
+            last: None,
+            fail: false,
+        };
+        let mut kernel = Kernel::new(Rect::new(10, 20, 400, 180));
+        assert!(kernel.run_once(&mut platform).unwrap().presented);
+        assert_eq!(platform.last, Some(Rect::new(0, 0, 480, 272)));
+        assert!(platform.display == platform.pixels);
+
+        data.speed = Reading::valid(99);
+        platform.now = 101;
+        platform.sample = Some(Sample::uniform(data, Some(101)));
+        platform.fail = true;
+        assert_eq!(kernel.run_once(&mut platform), Err(()));
+        let failed = platform.last.unwrap();
+        assert!(failed.w < 480 && failed.h < 272);
+        assert!(platform.display != platform.pixels);
+
+        data.engine_temp = Reading::valid(120);
+        platform.now = 102;
+        platform.sample = Some(Sample::uniform(data, Some(102)));
+        platform.fail = false;
+        assert!(kernel.run_once(&mut platform).unwrap().presented);
+        let retried = platform.last.unwrap();
+        assert_eq!(retried.union(failed), retried);
+        assert_ne!(retried, failed);
+        assert!(platform.display == platform.pixels);
     }
     struct TestPlatform {
         pixels: [u8; 480 * 272 * 2],

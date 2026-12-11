@@ -2,7 +2,7 @@
 #![no_std]
 pub mod clock;
 pub mod touch;
-use axia_render::Framebuffer;
+use axia_render::{Framebuffer, Rect};
 use axia_telemetry::Sample;
 
 /// Device-independent commands delivered in arrival order.
@@ -85,6 +85,13 @@ pub trait Platform {
     fn monotonic_ms(&mut self) -> Option<u64>;
     fn framebuffer(&mut self) -> Framebuffer<'_>;
     fn present(&mut self) -> Result<(), Self::PresentError>;
+    /// Present a changed framebuffer region. The default submits the full
+    /// frame. Implementations may clip the region and update only those pixels.
+    /// On error, any part of the region may already have been presented, so a
+    /// retry must safely replace the entire region with the retained pixels.
+    fn present_damage(&mut self, _damage: Rect) -> Result<(), Self::PresentError> {
+        self.present()
+    }
 }
 
 /// A platform that can wait for input, telemetry or a monotonic deadline.

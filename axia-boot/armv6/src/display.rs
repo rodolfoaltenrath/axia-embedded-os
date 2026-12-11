@@ -294,6 +294,8 @@ struct DisplayPlatform<'a> {
     source_change: bool,
     control_pending: bool,
     #[cfg(feature = "qemu-display-probe")]
+    partial_reported: bool,
+    #[cfg(feature = "qemu-display-probe")]
     force_pending: bool,
     #[cfg(feature = "qemu-display-probe")]
     force_timer_pending: bool,
@@ -417,11 +419,45 @@ impl Platform for DisplayPlatform<'_> {
         .unwrap()
     }
     fn present(&mut self) -> Result<(), Infallible> {
-        for (offset, bytes) in self.pixels.as_chunks::<4>().0.iter().enumerate() {
-            let value = u32::from_le_bytes(*bytes);
-            // SAFETY: the validated QEMU framebuffer is aligned, in video RAM,
-            // large enough, and does not overlap the retained source buffer.
-            unsafe { core::ptr::write_volatile((self.video as *mut u32).add(offset), value) };
+        self.present_damage(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32))
+    }
+    fn present_damage(&mut self, damage: Rect) -> Result<(), Infallible> {
+        let area = Rect::new(0, 0, WIDTH as u32, HEIGHT as u32).intersect(damage);
+        if area.w == 0 || area.h == 0 {
+            return Ok(());
+        }
+        let start_x = area.x as usize;
+        let end_x = start_x + area.w as usize;
+        for y in area.y as usize..area.y as usize + area.h as usize {
+            let row = y * WIDTH;
+            let mut x = start_x;
+            if x % 2 != 0 {
+                let i = (row + x) * 2;
+                let value = u16::from_le_bytes([self.pixels[i], self.pixels[i + 1]]);
+                // SAFETY: clipped pixel lies within aligned, validated video RAM.
+                unsafe { core::ptr::write_volatile((self.video as *mut u16).add(row + x), value) };
+                x += 1;
+            }
+            while x + 1 < end_x {
+                let i = (row + x) * 2;
+                let value = u32::from_le_bytes(self.pixels[i..i + 4].try_into().unwrap());
+                // SAFETY: each pair starts on an even pixel and stays in the clipped row.
+                unsafe {
+                    core::ptr::write_volatile((self.video as *mut u32).add((row + x) / 2), value)
+                };
+                x += 2;
+            }
+            if x < end_x {
+                let i = (row + x) * 2;
+                let value = u16::from_le_bytes([self.pixels[i], self.pixels[i + 1]]);
+                // SAFETY: the final clipped pixel lies in validated video RAM.
+                unsafe { core::ptr::write_volatile((self.video as *mut u16).add(row + x), value) };
+            }
+        }
+        #[cfg(feature = "qemu-display-probe")]
+        if !self.partial_reported && (area.w < WIDTH as u32 || area.h < HEIGHT as u32) {
+            self.partial_reported = true;
+            write0(b"AXIA: QEMU partial presentation\n\0");
         }
         Ok(())
     }
@@ -513,6 +549,55 @@ impl WaitPlatform for DisplayPlatform<'_> {
             Ok(())
         })
     }
+}
+
+#[cfg(feature = "qemu-display-probe")]
+fn verify_partial_copy(platform: &mut DisplayPlatform<'_>) {
+    // Exercise odd/even starts and ends and clipping against both corners.
+    // The first real render immediately replaces these temporary pixels.
+    platform.partial_reported = true;
+    for (damage, left, top, width, height) in [
+        (Rect::new(3, 2, 5, 3), 0usize, 0usize, 10usize, 7usize),
+        (Rect::new(2, 2, 5, 3), 0, 0, 10, 7),
+        (Rect::new(-2, -1, 5, 4), 0, 0, 10, 7),
+        (Rect::new(478, 270, 10, 10), 475, 267, 5, 5),
+    ] {
+        let area = Rect::new(0, 0, WIDTH as u32, HEIGHT as u32).intersect(damage);
+        for y in top..top + height {
+            for x in left..left + width {
+                let index = y * WIDTH + x;
+                let value = ((index as u16).wrapping_mul(17)) ^ 0xa55a;
+                platform.pixels[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+                // SAFETY: the tested rectangle lies inside validated video RAM.
+                unsafe {
+                    core::ptr::write_volatile((platform.video as *mut u16).add(index), 0x1234)
+                };
+            }
+        }
+        platform.present_damage(damage).unwrap();
+        for y in top..top + height {
+            for x in left..left + width {
+                let index = y * WIDTH + x;
+                let inside = x >= area.x as usize
+                    && x < area.x as usize + area.w as usize
+                    && y >= area.y as usize
+                    && y < area.y as usize + area.h as usize;
+                let expected = if inside {
+                    ((index as u16).wrapping_mul(17)) ^ 0xa55a
+                } else {
+                    0x1234
+                };
+                // SAFETY: coordinates remain within validated video RAM.
+                if unsafe { core::ptr::read_volatile((platform.video as *const u16).add(index)) }
+                    != expected
+                {
+                    panic!("partial presentation boundaries");
+                }
+            }
+        }
+    }
+    platform.partial_reported = false;
+    write0(b"AXIA: QEMU partial copy boundaries OK\n\0");
 }
 
 // Other simulated fields come from source 0; speed is published separately
@@ -666,12 +751,16 @@ extern "C" fn rust_main() -> ! {
         source_change: false,
         control_pending: false,
         #[cfg(feature = "qemu-display-probe")]
+        partial_reported: false,
+        #[cfg(feature = "qemu-display-probe")]
         force_pending: false,
         #[cfg(feature = "qemu-display-probe")]
         force_timer_pending: false,
     };
     let mut kernel =
         Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 5_000);
+    #[cfg(feature = "qemu-display-probe")]
+    verify_partial_copy(&mut platform);
     let result = kernel.run_once(&mut platform).unwrap();
     if !result.rendered || !result.presented {
         panic!("render");

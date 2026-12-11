@@ -152,6 +152,9 @@ def main():
                     # before WFI, with the IRQ already pending and masked.
                     print("AXIA: QEMU serial navigation and theme OK")
                     if args.probe:
+                        with open(log_path, "rb") as reader:
+                            if b"AXIA: QEMU partial copy boundaries OK" not in reader.read():
+                                raise RuntimeError("prova dos limites da cópia parcial não foi executada")
                         wait_for_screen(b"t", "engine")
                         wait_for_pixels(engine, True)
                         with open(log_path, "rb") as reader:
@@ -189,6 +192,7 @@ def main():
                             updates = reader.read().count(b"AXIA: QEMU telemetry update")
                         wait_for_marker(b"AXIA: QEMU telemetry update", updates)
                         second = wait_for_pixels(first, False)
+                        wait_for_marker(b"AXIA: QEMU partial presentation")
                         with open(log_path, "rb") as reader:
                             output = reader.read()
                         if (b"AXIA: QEMU live telemetry enabled" not in output

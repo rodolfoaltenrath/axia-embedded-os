@@ -38,6 +38,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 ## 3. Gráficos, interface e simulador
 
 - **Entregue:** framebuffer RGB565/XRGB8888, stride, clipping, composição alfa, fonte incorporada, viewport, redesenho por região e três telas com navegação por teclado e arrasto.
+- **Entregue:** região redesenhada é transmitida à plataforma; falhas de apresentação preservam e unem as áreas pendentes. A bancada gráfica QEMU copia apenas a região afetada para RGB565 e verifica limites ímpares e recorte; o simulador atualiza a conversão da região e continua apresentando o quadro inteiro à janela.
 - **Entregue:** linhas e círculos limitados à região visível, com aritmética segura para coordenadas extremas e comparação com referências geométricas.
 - **Entregue:** indicadores numéricos limitados à própria área, com redução de fonte ou marcador quando necessário; testes comparam atualização parcial e redesenho completo para cada campo e tela.
 - **Entregue:** fonte incorporada com conjuntos de glifos por tamanho, reduzindo dados sem alterar as imagens de referência testadas das três telas; os testes conferem os caracteres necessários e as imagens produzidas.

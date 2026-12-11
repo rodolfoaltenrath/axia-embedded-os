@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use axia_hal::{Input, Platform, Queue};
-use axia_render::{Framebuffer, PixelFormat};
+use axia_render::{Framebuffer, PixelFormat, Rect};
 use axia_telemetry::Sample;
 use axia_ui::{Event, Screen};
 use minifb::Window;
@@ -75,12 +75,20 @@ impl<P: Presenter> Platform for DesktopPlatform<P> {
         .expect("framebuffer válido")
     }
     fn present(&mut self) -> Result<(), Self::PresentError> {
-        for (pixel, source) in self
-            .pixels
-            .iter_mut()
-            .zip(self.framebuffer.as_chunks::<4>().0.iter())
-        {
-            *pixel = u32::from_le_bytes(*source);
+        self.present_damage(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32))
+    }
+    fn present_damage(&mut self, damage: Rect) -> Result<(), Self::PresentError> {
+        let area = Rect::new(0, 0, WIDTH as u32, HEIGHT as u32).intersect(damage);
+        if area.w != 0 && area.h != 0 {
+            for y in area.y as usize..area.y as usize + area.h as usize {
+                let first = y * WIDTH + area.x as usize;
+                let end = first + area.w as usize;
+                for index in first..end {
+                    let i = index * 4;
+                    self.pixels[index] =
+                        u32::from_le_bytes(self.framebuffer[i..i + 4].try_into().unwrap());
+                }
+            }
         }
         self.presenter.present(&self.pixels)
     }
@@ -102,7 +110,6 @@ pub fn gesture_input(event: Event) -> Input {
 mod tests {
     use super::*;
     use axia_kernel::Kernel;
-    use axia_render::Rect;
     use axia_telemetry::Telemetry;
 
     #[derive(Default)]
