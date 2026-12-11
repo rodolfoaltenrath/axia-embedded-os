@@ -31,12 +31,13 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** linhas e círculos limitados à região visível, com aritmética segura para coordenadas extremas e comparação com referências geométricas.
 - **Entregue:** indicadores numéricos limitados à própria área, com redução de fonte ou marcador quando necessário; testes comparam atualização parcial e redesenho completo para cada campo e tela.
 - **Entregue:** fonte incorporada com conjuntos de glifos por tamanho, reduzindo dados sem alterar as imagens de referência testadas das três telas; os testes conferem os caracteres necessários e as imagens produzidas.
+- **Entregue:** exportação sem janela das três telas em BMP com dados fixos, para inspeção visual, sem substituir arquivos existentes.
 - **Entregue:** transformação de viewport compartilhada entre renderização e invalidação, com recorte e testes para geometrias fora da tela e extremos de coordenadas.
 - **Entregue:** modos diurno e noturno e simulador desktop com fonte de dados explicitamente simulada.
 - **Entregue:** controles do simulador para interromper e recuperar independentemente velocidade, dados de motor e relógio, exercitando a resposta a leituras indisponíveis.
 - **Entregue:** mapeamento linear `no_std` de coordenadas de toque, com troca/inversão de eixos e rejeição de pontos fora da calibração; caminho usado pelo mouse no simulador e testado no QEMU ARMv6.
 - **Em andamento:** ampliar a correção de clipping, composição e atualizações parciais; comparar visualmente com as referências e validar a legibilidade.
-- **Planejado:** primitivas e componentes restantes, testes visuais reproduzíveis, medição de desempenho e recursos de acessibilidade pertinentes ao display.
+- **Planejado:** primitivas e componentes restantes, ampliar os cenários de comparação visual, medição de desempenho e recursos de acessibilidade pertinentes ao display.
 - **Dependente do hardware:** validar a área visível na moldura, o display, a retroiluminação e a entrada física/touch.
 
 ## 4. Telemetria e viagem

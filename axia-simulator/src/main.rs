@@ -1,3 +1,4 @@
+mod fixtures;
 mod platform;
 mod trip_store;
 
@@ -110,6 +111,13 @@ impl TelemetrySource for Simulation {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--export-fixtures") {
+        if args.len() != 2 {
+            return Err("uso: axia-simulator --export-fixtures diretório".into());
+        }
+        fixtures::export(std::path::Path::new(&args[1]))?;
+        return Ok(());
+    }
     let store_path = if let Some(index) = args.iter().position(|arg| arg == "--trip-store") {
         if index + 1 >= args.len() {
             return Err("--trip-store exige um diretório".into());

@@ -1,0 +1,169 @@
+//! Deterministic desktop render captures, independent of a window server.
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+
+use axia_hal::Input;
+use axia_kernel::Kernel;
+use axia_render::Rect;
+use axia_telemetry::{Quality, Reading, Status, Telemetry};
+
+use crate::platform::{DesktopPlatform, Presenter, HEIGHT, WIDTH};
+
+#[derive(Default)]
+struct Capture {
+    pixels: Vec<u32>,
+}
+impl Presenter for Capture {
+    type Error = io::Error;
+    fn present(&mut self, pixels: &[u32]) -> io::Result<()> {
+        self.pixels.clear();
+        self.pixels.extend_from_slice(pixels);
+        Ok(())
+    }
+}
+
+fn telemetry() -> Telemetry {
+    Telemetry {
+        speed: Reading::valid(65),
+        rpm: Reading::valid(2380),
+        engine_temp: Reading::valid(90),
+        voltage_tenths: Reading::valid(139),
+        outside_temp: Reading::valid(24),
+        distance_tenths: Reading::valid(428),
+        elapsed_seconds: Reading::valid(2280),
+        average_tenths: Reading::valid(676),
+        day: 10,
+        month: 12,
+        year: 2026,
+        hour: 15,
+        minute: 12,
+        clock_quality: Quality::Valid,
+        status: Status::Normal,
+    }
+}
+
+/// Save 24-bit BMP without replacing an existing file. Each row is padded to
+/// four bytes and written bottom-up as required by the BMP format.
+fn write_bmp(path: &Path, pixels: &[u32]) -> io::Result<()> {
+    if pixels.len() != WIDTH * HEIGHT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "framebuffer incompleto",
+        ));
+    }
+    let row_bytes = (WIDTH * 3 + 3) & !3;
+    let image_bytes = row_bytes * HEIGHT;
+    let mut header = [0u8; 54];
+    header[0..2].copy_from_slice(b"BM");
+    header[2..6].copy_from_slice(&((54 + image_bytes) as u32).to_le_bytes());
+    header[10..14].copy_from_slice(&54u32.to_le_bytes());
+    header[14..18].copy_from_slice(&40u32.to_le_bytes());
+    header[18..22].copy_from_slice(&(WIDTH as i32).to_le_bytes());
+    header[22..26].copy_from_slice(&(HEIGHT as i32).to_le_bytes());
+    header[26..28].copy_from_slice(&1u16.to_le_bytes());
+    header[28..30].copy_from_slice(&24u16.to_le_bytes());
+    header[34..38].copy_from_slice(&(image_bytes as u32).to_le_bytes());
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(&header)?;
+    let mut row = [0u8; (WIDTH * 3 + 3) & !3];
+    for y in (0..HEIGHT).rev() {
+        for (pixel, dest) in pixels[y * WIDTH..(y + 1) * WIDTH]
+            .iter()
+            .zip(row.as_chunks_mut::<3>().0.iter_mut())
+        {
+            let bytes = pixel.to_le_bytes();
+            dest.copy_from_slice(&bytes[..3]);
+        }
+        file.write_all(&row)?;
+    }
+    Ok(())
+}
+
+pub fn export(directory: &Path) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let mut platform = DesktopPlatform::new(Capture::default());
+    let mut kernel =
+        Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), u64::MAX);
+    platform.set_telemetry(telemetry());
+    for (name, input) in [
+        ("inicio.bmp", None),
+        ("motor.bmp", Some(Input::Engine)),
+        ("viagem.bmp", Some(Input::Trip)),
+    ] {
+        if let Some(input) = input {
+            platform.push(input).map_err(io::Error::other)?;
+        }
+        let iteration = kernel.run_once(&mut platform)?;
+        if !iteration.presented {
+            return Err(io::Error::other("tela não apresentada"));
+        }
+        write_bmp(&directory.join(name), &platform.presenter.pixels)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct TestDirectory(PathBuf);
+    impl TestDirectory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "axia-captures-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            for name in ["inicio.bmp", "motor.bmp", "viagem.bmp"] {
+                let _ = fs::remove_file(self.0.join(name));
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn exports_three_distinct_bmps_and_never_overwrites_existing_files() {
+        let directory = TestDirectory::new();
+        let second_directory = TestDirectory::new();
+        export(&directory.0).unwrap();
+        export(&second_directory.0).unwrap();
+        let mut images = Vec::new();
+        for name in ["inicio.bmp", "motor.bmp", "viagem.bmp"] {
+            let bytes = fs::read(directory.0.join(name)).unwrap();
+            assert_eq!(&bytes[..2], b"BM");
+            assert_eq!(
+                u32::from_le_bytes(bytes[2..6].try_into().unwrap()) as usize,
+                bytes.len()
+            );
+            assert_eq!(
+                i32::from_le_bytes(bytes[18..22].try_into().unwrap()),
+                WIDTH as i32
+            );
+            assert_eq!(
+                i32::from_le_bytes(bytes[22..26].try_into().unwrap()),
+                HEIGHT as i32
+            );
+            assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 24);
+            assert_eq!(bytes.len(), 54 + WIDTH * HEIGHT * 3);
+            assert_eq!(bytes, fs::read(second_directory.0.join(name)).unwrap());
+            images.push(bytes);
+        }
+        assert_ne!(images[0], images[1]);
+        assert_ne!(images[1], images[2]);
+        assert_eq!(
+            export(&directory.0).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(directory.0.join("inicio.bmp")).unwrap(), images[0]);
+    }
+}

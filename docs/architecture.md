@@ -11,6 +11,8 @@ A renderização usa uma área suja delimitada: alterações de dados invalidam 
 
 Indicadores numéricos são recortados à sua área, reduzem a fonte entre os tamanhos incorporados quando necessário e exibem `--` se o valor ainda não couber. Isso impede que um valor longo invada outros componentes ou deixe resíduos após uma atualização parcial; não substitui a validação dos limites físicos das leituras.
 
+O simulador oferece exportação de capturas BMP com dados fixos através de uma plataforma sem janela. As três imagens passam pelo mesmo núcleo, navegação e framebuffer do simulador; elas servem para inspeção e comparação visual, não demonstram a aparência ou a área útil do display físico. Cada arquivo é criado sem sobrescrever um existente; uma falha intermediária pode deixar parte das capturas no diretório.
+
 O renderizador limita linhas e círculos ao clip antes de percorrer pixels, preservando o traçado Bresenham das linhas e evitando estouro nas operações com extremos de coordenadas. A união de retângulos satura as dimensões quando a extensão exata ultrapassa `u32`; essa representação cobre os pixels visíveis do framebuffer, mas não representa toda a extensão geométrica original nesse caso.
 
 O `TouchMapper` da HAL converte coordenadas brutas calibradas em pixels usando mapeamento linear, inversão e troca de eixos. Pontos fora dos limites são rejeitados; o simulador usa calibração identidade para o mouse antes de reconhecer o arrasto. A calibração física, filtragem, debouncing e correção de distorções exigem medições do touchscreen real e ainda não foram implementados.
