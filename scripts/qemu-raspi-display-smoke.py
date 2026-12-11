@@ -180,6 +180,58 @@ def main():
                         if second == static_home:
                             raise RuntimeError("telemetria retornou inesperadamente ao início")
                         print("AXIA: QEMU timer-driven telemetry updates OK")
+                        def wait_for_marker(marker, previous=0):
+                            deadline = time.monotonic() + 10
+                            while time.monotonic() < deadline:
+                                with open(log_path, "rb") as reader:
+                                    count = reader.read().count(marker)
+                                if count > previous:
+                                    return count
+                                if process.poll() is not None:
+                                    raise RuntimeError("QEMU encerrou durante o teste")
+                                time.sleep(0.02)
+                            raise TimeoutError(f"mensagem não recebida: {marker!r}")
+
+                        def speed_region(pixels):
+                            return b"".join(pixels[(y * 480 + 14) * 3:(y * 480 + 192) * 3]
+                                            for y in range(102, 185))
+
+                        wait_for_marker(b"AXIA: QEMU trip accumulated")
+                        wait_for_screen(b"3", "trip")
+                        trip_running = capture_pixels()
+                        wait_for_pixels(trip_running, False)
+                        wait_for_screen(b"1", "home")
+                        input_conn.sendall(b"s")
+                        wait_for_marker(b"AXIA: QEMU telemetry paused")
+                        # Allow an in-flight sample to finish, then let its own
+                        # freshness deadline expire without sending any input.
+                        time.sleep(1)
+                        before = speed_region(capture_pixels())
+                        time.sleep(6)
+                        stale = speed_region(capture_pixels())
+                        if stale == before:
+                            raise RuntimeError("velocidade não expirou durante a interrupção")
+                        input_conn.sendall(b"s")
+                        wait_for_marker(b"AXIA: QEMU telemetry resumed")
+                        wait_for_marker(b"AXIA: QEMU trip distance incomplete")
+                        deadline = time.monotonic() + 10
+                        while time.monotonic() < deadline:
+                            if speed_region(capture_pixels()) != stale:
+                                break
+                            time.sleep(0.05)
+                        else:
+                            raise TimeoutError("velocidade não foi recuperada")
+                        input_conn.sendall(b"r")
+                        wait_for_marker(b"AXIA: QEMU trip reset")
+                        with open(log_path, "rb") as reader:
+                            output = reader.read()
+                        incomplete = output.count(b"AXIA: QEMU trip distance incomplete")
+                        ticks = output.count(b"AXIA: QEMU telemetry update")
+                        wait_for_marker(b"AXIA: QEMU telemetry update", ticks)
+                        with open(log_path, "rb") as reader:
+                            if reader.read().count(b"AXIA: QEMU trip distance incomplete") != incomplete:
+                                raise RuntimeError("reinício não restaurou a qualidade da viagem")
+                        print("AXIA: QEMU outage, expiry, trip gap and reset OK")
             finally:
                 process.terminate()
                 try:

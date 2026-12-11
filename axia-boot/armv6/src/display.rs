@@ -7,7 +7,7 @@ compile_error!("axia-qemu-raspi-display requires --target armv6-none-eabi");
 use axia_hal::{Input, Platform, WaitPlatform};
 use axia_kernel::{timers::Timers, Kernel};
 use axia_render::{Framebuffer, PixelFormat, Rect};
-use axia_telemetry::{Quality, Reading, Sample, Status, Telemetry};
+use axia_telemetry::{trip::Trip, Quality, Reading, Sample, Status, Telemetry};
 use core::{
     arch::{asm, global_asm},
     convert::Infallible,
@@ -194,6 +194,9 @@ struct DisplayPlatform<'a> {
     sample: Option<Sample>,
     clock: QemuClock,
     live: bool,
+    paused: bool,
+    reset_trip: bool,
+    control_pending: bool,
     #[cfg(feature = "qemu-display-probe")]
     force_pending: bool,
     #[cfg(feature = "qemu-display-probe")]
@@ -222,6 +225,19 @@ impl Platform for DisplayPlatform<'_> {
                 b'[' => return Some(Input::Previous),
                 b']' => return Some(Input::Next),
                 b'n' | b'N' => return Some(Input::ToggleTheme),
+                b's' | b'S' => {
+                    self.paused = !self.paused;
+                    self.control_pending = true;
+                    if self.paused {
+                        write0(b"AXIA: QEMU telemetry paused\n\0");
+                    } else {
+                        write0(b"AXIA: QEMU telemetry resumed\n\0");
+                    }
+                }
+                b'r' | b'R' => {
+                    self.reset_trip = true;
+                    self.control_pending = true;
+                }
                 #[cfg(feature = "qemu-display-probe")]
                 b't' => self.force_pending = true,
                 #[cfg(feature = "qemu-display-probe")]
@@ -266,6 +282,11 @@ impl Platform for DisplayPlatform<'_> {
 impl WaitPlatform for DisplayPlatform<'_> {
     type WaitError = &'static str;
     fn wait_for_work(&mut self, deadline_ms: Option<u64>) -> Result<(), Self::WaitError> {
+        // Control bytes are consumed during input polling but must be handled by
+        // the outer loop, even when the sample timer is currently disarmed.
+        if core::mem::take(&mut self.control_pending) {
+            return Ok(());
+        }
         // Clear the old level before arming a new compare, never afterwards.
         // SAFETY: these registers belong to QEMU's raspi0 model. Pending UART
         // and timer levels wake its WFI while exception delivery remains masked.
@@ -348,7 +369,7 @@ extern "C" fn rust_main() -> ! {
     }
     // SAFETY: this single-core image enters once, and owns the staging buffer.
     let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PIXELS) };
-    let sample = Telemetry {
+    let mut sample = Telemetry {
         speed: Reading::valid(65),
         rpm: Reading::valid(2_380),
         engine_temp: Reading::valid(90),
@@ -367,6 +388,15 @@ extern "C" fn rust_main() -> ! {
     };
     let mut clock = QemuClock::new().expect("QEMU clock");
     let now = clock.sample().expect("QEMU clock").1;
+    let mut trip = Trip::new(3_000);
+    trip.observe(now, sample.speed)
+        .expect("initial trip sample");
+    if !cfg!(feature = "qemu-display-probe") {
+        let metrics = trip.metrics();
+        sample.distance_tenths = metrics.distance_tenths;
+        sample.elapsed_seconds = metrics.elapsed_seconds;
+        sample.average_tenths = metrics.average_tenths;
+    }
     let mut timers = Timers::<1>::new();
     timers
         .arm(0, now.checked_add(1_000).expect("deadline"), Some(1_000))
@@ -377,6 +407,9 @@ extern "C" fn rust_main() -> ! {
         sample: Some(Sample::uniform(sample, Some(now))),
         clock,
         live: !cfg!(feature = "qemu-display-probe"),
+        paused: false,
+        reset_trip: false,
+        control_pending: false,
         #[cfg(feature = "qemu-display-probe")]
         force_pending: false,
         #[cfg(feature = "qemu-display-probe")]
@@ -389,8 +422,24 @@ extern "C" fn rust_main() -> ! {
         panic!("render");
     }
     write0(b"AXIA: QEMU raspi0 display ready\n\0");
+    let mut sampling = true;
     loop {
         let now = platform.clock.sample().expect("QEMU clock").1;
+        if sampling == platform.paused {
+            sampling = !platform.paused;
+            if sampling {
+                timers.arm(0, now, Some(1_000)).unwrap();
+            } else {
+                timers.cancel(0).unwrap();
+            }
+        }
+        if core::mem::take(&mut platform.reset_trip) {
+            trip.reset();
+            if sampling {
+                timers.arm(0, now, Some(1_000)).unwrap();
+            }
+            write0(b"AXIA: QEMU trip reset\n\0");
+        }
         if let Some(expiration) = timers.poll(now).expect("timer clock") {
             if !expiration.rescheduled {
                 panic!("timer overflow");
@@ -399,6 +448,21 @@ extern "C" fn rust_main() -> ! {
             if platform.live {
                 next.speed = Reading::valid(65 + ((now / 1_000) % 20) as u16);
                 next.rpm = Reading::valid(2_380 + ((now / 1_000) % 20) as u16 * 20);
+            }
+            trip.observe(now, next.speed).expect("trip sample");
+            if platform.live {
+                let metrics = trip.metrics();
+                next.distance_tenths = metrics.distance_tenths;
+                next.elapsed_seconds = metrics.elapsed_seconds;
+                next.average_tenths = metrics.average_tenths;
+                #[cfg(feature = "qemu-display-probe")]
+                if metrics.distance_tenths.quality == Quality::Stale {
+                    write0(b"AXIA: QEMU trip distance incomplete\n\0");
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                if trip.snapshot().complete && trip.snapshot().distance_mm > 0 {
+                    write0(b"AXIA: QEMU trip accumulated\n\0");
+                }
             }
             platform.sample = Some(Sample::uniform(next, Some(now)));
             #[cfg(feature = "qemu-display-probe")]
