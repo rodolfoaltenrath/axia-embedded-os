@@ -28,6 +28,17 @@ timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,t
 
 No Windows com QEMU no WSL, execute `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-armv6-irq-smoke.ps1 -Distribution FedoraLinux-44`. Os endereços e o tratamento são específicos do QEMU e não indicam compatibilidade com o GP-430. A tabela de vetores e o modelo de exceções seguem o [manual técnico ARM1176JZF-S](https://www.scs.stanford.edu/~zyedidia/docs/arm/arm1176.pdf); o temporizador é o [modelo do QEMU](https://github.com/qemu/qemu/blob/master/hw/timer/bcm2835_systmr.c).
 
+## Bancada de checkpoints
+
+Outra imagem executa o protocolo de viagem `no_std` e se comunica por serial com um serviço de teste no Linux. O serviço cria dois arquivos em um diretório temporário e só responde com sucesso à sincronização após `fsync` no arquivo e no diretório. O teste reinicia o QEMU e verifica restauração conservadora, corrupção de um slot, escrita parcial e falhas de leitura e sincronização. O diretório de teste é removido ao final.
+
+```sh
+cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-storage --bin axia-qemu-raspi-storage --target armv6-none-eabi --release
+python3 scripts/qemu-armv6-storage-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-storage
+```
+
+No Windows com Python e QEMU no WSL, execute `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-armv6-storage-smoke.ps1 -Distribution FedoraLinux-44`. A serial e os arquivos são uma bancada de teste, não um driver de armazenamento. O teste não simula perda de energia física nem prova a durabilidade ou o isolamento dos slots no dispositivo real; a demonstração gráfica continua volátil.
+
 ## Demonstração gráfica no QEMU
 
 Uma imagem separada usa o framebuffer e a serial emulados de `raspi0` para apresentar as três telas com velocidade e rotação simuladas variáveis. O contador virtual de 64 bits alimenta os horários de captura e a validade das amostras; o comparador do temporizador acorda o ciclo do núcleo para atualizações periódicas. Os tratadores de IRQ reconhecem o temporizador e colocam bytes da serial em uma fila limitada de 64 posições. A checagem final e `WFI` usam uma seção crítica; interrupções pendentes acordam o QEMU e são tratadas ao restaurar a máscara. Perdas de entrada são reportadas pela saída de diagnóstico `AXIA: QEMU UART input lost`. A solução é específica do QEMU, não oferece garantia de tempo real e não é firmware para o GP-430. Os dispositivos e protocolos são os do [modelo de framebuffer do QEMU](https://github.com/qemu/qemu/blob/master/hw/display/bcm2835_fb.c), do [temporizador](https://github.com/qemu/qemu/blob/master/hw/timer/bcm2835_systmr.c), do [modelo de CPU](https://github.com/qemu/qemu/blob/master/target/arm/cpu.c) e da [máquina Raspberry Pi emulada](https://www.qemu.org/docs/master/system/arm/raspi.html).

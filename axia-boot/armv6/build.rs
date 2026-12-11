@@ -18,5 +18,9 @@ fn main() {
             "cargo:rustc-link-arg-bin=axia-qemu-raspi-irq=-T{}",
             script.display()
         );
+        println!(
+            "cargo:rustc-link-arg-bin=axia-qemu-raspi-storage=-T{}",
+            script.display()
+        );
     }
 }

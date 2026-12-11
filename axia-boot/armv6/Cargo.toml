@@ -8,6 +8,7 @@ qemu-armv6 = []
 qemu-display = ["qemu-armv6"]
 qemu-display-probe = ["qemu-display"]
 qemu-irq = ["qemu-armv6"]
+qemu-storage = ["qemu-armv6"]
 
 [[bin]]
 name = "axia-qemu-armv6"
@@ -29,6 +30,13 @@ path = "src/irq.rs"
 test = false
 bench = false
 required-features = ["qemu-irq"]
+
+[[bin]]
+name = "axia-qemu-raspi-storage"
+path = "src/storage.rs"
+test = false
+bench = false
+required-features = ["qemu-storage"]
 
 [dependencies]
 axia-hal = { path = "../../axia-hal" }
