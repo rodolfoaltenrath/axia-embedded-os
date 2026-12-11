@@ -39,6 +39,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** transformação de viewport compartilhada entre renderização e invalidação, com recorte e testes para geometrias fora da tela e extremos de coordenadas.
 - **Entregue:** modos diurno e noturno e simulador desktop com fonte de dados explicitamente simulada.
 - **Entregue:** controles do simulador para interromper e recuperar independentemente velocidade, dados de motor e relógio, exercitando a resposta a leituras indisponíveis.
+- **Entregue:** simulador usa uma única época monotônica para viagem, temporizadores e validade; a plataforma preserva os horários originais da amostra e um teste verifica a expiração de dados entregues com atraso.
 - **Entregue:** mapeamento linear `no_std` de coordenadas de toque, com troca/inversão de eixos e rejeição de pontos fora da calibração; caminho usado pelo mouse no simulador e testado no QEMU ARMv6.
 - **Em andamento:** ampliar a correção de clipping, composição e atualizações parciais; comparar visualmente com as referências e validar a legibilidade.
 - **Planejado:** primitivas e componentes restantes, ampliar os cenários de comparação visual, medição de desempenho e recursos de acessibilidade pertinentes ao display.

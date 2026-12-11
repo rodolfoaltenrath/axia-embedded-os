@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use axia_hal::{Input, Platform, Queue};
 use axia_render::{Framebuffer, PixelFormat};
-use axia_telemetry::{Sample, Telemetry};
+use axia_telemetry::Sample;
 use axia_ui::{Event, Screen};
 use minifb::Window;
 
@@ -45,13 +45,12 @@ impl<P> DesktopPlatform<P> {
             .push(input)
             .map_err(|_| "fila de entrada do simulador cheia")
     }
-    pub fn set_telemetry(&mut self, data: Telemetry) {
-        self.telemetry = Some(Sample {
-            data,
-            captured_at_ms: axia_telemetry::CaptureTimes::uniform(Some(
-                self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-            )),
-        });
+    /// All simulator deadlines and capture times use this same epoch.
+    pub fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+    pub fn set_telemetry(&mut self, sample: Sample) {
+        self.telemetry = Some(sample);
     }
 }
 impl<P: Presenter> Platform for DesktopPlatform<P> {
@@ -63,7 +62,7 @@ impl<P: Presenter> Platform for DesktopPlatform<P> {
         self.telemetry.take()
     }
     fn monotonic_ms(&mut self) -> Option<u64> {
-        Some(self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+        Some(self.now_ms())
     }
     fn framebuffer(&mut self) -> Framebuffer<'_> {
         Framebuffer::new(
@@ -104,6 +103,7 @@ mod tests {
     use super::*;
     use axia_kernel::Kernel;
     use axia_render::Rect;
+    use axia_telemetry::Telemetry;
 
     #[derive(Default)]
     struct TestPresenter {
@@ -127,7 +127,10 @@ mod tests {
     fn desktop_adapter_uses_kernel_and_retains_queued_events() {
         let mut platform = DesktopPlatform::new(TestPresenter::default());
         let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
-        platform.set_telemetry(Telemetry::default());
+        platform.set_telemetry(Sample::uniform(
+            Telemetry::default(),
+            Some(platform.now_ms()),
+        ));
         for _ in 0..33 {
             platform.push(Input::Next).unwrap();
         }
@@ -143,6 +146,42 @@ mod tests {
         let idle = kernel.run_once(&mut platform).unwrap();
         assert!(!idle.presented);
         assert_eq!(platform.presenter.calls, 2);
+    }
+    #[test]
+    fn delayed_samples_keep_capture_times_and_expire_before_render() {
+        use axia_telemetry::{CaptureTimes, Reading};
+        use std::time::Duration;
+
+        let mut platform = DesktopPlatform::new(TestPresenter::default());
+        platform.started = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        let sample = Sample {
+            data: Telemetry {
+                speed: Reading::valid(65),
+                rpm: Reading::valid(2_000),
+                ..Telemetry::default()
+            },
+            captured_at_ms: CaptureTimes {
+                speed: Some(0),
+                rpm: Some(1),
+                ..CaptureTimes::default()
+            },
+        };
+        platform.set_telemetry(sample);
+        assert_eq!(platform.take_telemetry(), Some(sample));
+        platform.set_telemetry(sample);
+        let mut kernel =
+            Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 5_000);
+        let delayed = kernel.run_once(&mut platform).unwrap();
+        assert!(delayed.received_telemetry && delayed.presented);
+        assert_eq!(delayed.next_telemetry_deadline_ms, None);
+        let stale_pixels = platform.pixels.clone();
+
+        let captured_at = platform.now_ms();
+        platform.set_telemetry(Sample::uniform(sample.data, Some(captured_at)));
+        let fresh = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(fresh.next_telemetry_deadline_ms, Some(captured_at + 5_000));
+        assert!(fresh.rendered && fresh.presented);
+        assert_ne!(platform.pixels, stale_pixels);
     }
     #[test]
     fn desktop_framebuffer_survives_failed_presentation() {

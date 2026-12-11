@@ -6,7 +6,7 @@ use std::path::Path;
 use axia_hal::Input;
 use axia_kernel::Kernel;
 use axia_render::Rect;
-use axia_telemetry::{Quality, Reading, Status, Telemetry};
+use axia_telemetry::{Quality, Reading, Sample, Status, Telemetry};
 
 use crate::platform::{DesktopPlatform, Presenter, HEIGHT, WIDTH};
 
@@ -85,7 +85,7 @@ pub fn export(directory: &Path) -> io::Result<()> {
     let mut platform = DesktopPlatform::new(Capture::default());
     let mut kernel =
         Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), u64::MAX);
-    platform.set_telemetry(telemetry());
+    platform.set_telemetry(Sample::uniform(telemetry(), Some(platform.now_ms())));
     for (name, input) in [
         ("inicio.bmp", None),
         ("motor.bmp", Some(Input::Engine)),

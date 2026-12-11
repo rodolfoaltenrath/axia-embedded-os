@@ -10,18 +10,16 @@ use axia_kernel::{timers::Timers, Kernel};
 use axia_render::Rect;
 use axia_telemetry::{
     trip::{storage, ResumePolicy, Trip, TripMetrics},
-    Quality, Reading, Status, Telemetry, TelemetrySource,
+    Quality, Reading, Sample, Status, Telemetry,
 };
 use axia_ui::Swipe;
 use chrono::{Datelike, Local, Timelike};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 use platform::{gesture_input, DesktopPlatform};
 use std::path::PathBuf;
-use std::time::Instant;
 use trip_store::FileSlots;
 
 struct Simulation {
-    start: Instant,
     trip: Trip,
     speed_offline: bool,
     engine_offline: bool,
@@ -30,7 +28,6 @@ struct Simulation {
 impl Simulation {
     fn new() -> Self {
         Self {
-            start: Instant::now(),
             trip: Trip::new(3_000),
             speed_offline: false,
             engine_offline: false,
@@ -39,9 +36,6 @@ impl Simulation {
     }
     fn reset_trip(&mut self) {
         self.trip.reset();
-    }
-    fn elapsed_ms(&self) -> u64 {
-        self.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
     }
     fn sample_at(&mut self, elapsed_ms: u64, now: chrono::DateTime<Local>) -> Telemetry {
         let seconds = elapsed_ms / 1000;
@@ -104,11 +98,6 @@ fn simulated_reading<T: Copy>(value: T, offline: bool) -> Reading<T> {
         Reading::unavailable(value)
     } else {
         Reading::valid(value)
-    }
-}
-impl TelemetrySource for Simulation {
-    fn sample(&mut self) -> Telemetry {
-        self.sample_at(self.elapsed_ms(), Local::now())
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -209,21 +198,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Key::V => {
                     simulation.speed_offline = !simulation.speed_offline;
-                    timers
-                        .arm(SAMPLE, simulation.elapsed_ms(), Some(1_000))
-                        .unwrap();
+                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
                 }
                 Key::M => {
                     simulation.engine_offline = !simulation.engine_offline;
-                    timers
-                        .arm(SAMPLE, simulation.elapsed_ms(), Some(1_000))
-                        .unwrap();
+                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
                 }
                 Key::C => {
                     simulation.clock_offline = !simulation.clock_offline;
-                    timers
-                        .arm(SAMPLE, simulation.elapsed_ms(), Some(1_000))
-                        .unwrap();
+                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
                 }
                 Key::R => {
                     simulation.reset_trip();
@@ -231,15 +214,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         storage::save(store, simulation.trip.snapshot()).map_err(|error| {
                             format!("falha ao salvar reinício da viagem: {error:?}")
                         })?;
-                        let deadline = simulation
-                            .elapsed_ms()
+                        let deadline = platform
+                            .now_ms()
                             .checked_add(10_000)
                             .ok_or("relógio do simulador esgotado")?;
                         timers.arm(CHECKPOINT, deadline, Some(10_000)).unwrap();
                     }
-                    timers
-                        .arm(SAMPLE, simulation.elapsed_ms(), Some(1_000))
-                        .unwrap();
+                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
                 }
                 _ => {}
             }
@@ -266,7 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Bound work per frame even if a callback takes longer than its period.
         for _ in 0..2 {
             let Some(expired) = timers
-                .poll(simulation.elapsed_ms())
+                .poll(platform.now_ms())
                 .map_err(|error| format!("falha no relógio do simulador: {error:?}"))?
             else {
                 break;
@@ -275,7 +256,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("relógio do simulador esgotado".into());
             }
             match expired.slot {
-                SAMPLE => platform.set_telemetry(simulation.sample()),
+                SAMPLE => {
+                    let captured_at = platform.now_ms();
+                    let data = simulation.sample_at(captured_at, Local::now());
+                    platform.set_telemetry(Sample::uniform(data, Some(captured_at)));
+                }
                 CHECKPOINT => {
                     if let Some(store) = &mut store {
                         storage::save(store, simulation.trip.snapshot())
