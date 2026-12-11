@@ -270,6 +270,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     eprintln!("Axia: fonte de velocidade simulada: {source}");
                     eprintln!("Axia: entradas descartadas: {}", platform.dropped_inputs());
+                    if let Some(store) = &persistence {
+                        eprintln!(
+                            "Axia: persistência requer atenção: {}",
+                            store.needs_attention()
+                        );
+                    }
                 }
                 Key::V => {
                     simulation.speed_offline = !simulation.speed_offline;
@@ -351,6 +357,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => unreachable!(),
             }
         }
+        kernel.set_local_warning(
+            persistence
+                .as_ref()
+                .is_some_and(Persistence::needs_attention),
+        );
         loop {
             let iteration = kernel.run_once(&mut platform)?;
             if !iteration.presented {

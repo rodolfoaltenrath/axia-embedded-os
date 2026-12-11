@@ -10,7 +10,7 @@ pub mod watchdog;
 
 use axia_hal::{Input, Platform, WaitPlatform};
 use axia_render::{Framebuffer, Rect};
-use axia_telemetry::{Freshness, Telemetry, Timeouts};
+use axia_telemetry::{Freshness, Status, Telemetry, Timeouts};
 use axia_ui::{Dashboard, Event, Screen};
 
 /// Outcome of an iteration; this alone does not guarantee sleep is race-free.
@@ -61,6 +61,7 @@ pub struct Kernel {
     present_pending: Option<Rect>,
     freshness: Freshness,
     diagnostics: Diagnostics,
+    local_warning: bool,
 }
 
 impl Kernel {
@@ -80,6 +81,7 @@ impl Kernel {
             present_pending: None,
             freshness: Freshness::with_timeouts(timeouts),
             diagnostics: Diagnostics::default(),
+            local_warning: false,
         }
     }
     /// Poll at most 32 commands, render once, and present any pending changes.
@@ -118,7 +120,10 @@ impl Kernel {
                 self.diagnostics.telemetry_samples.saturating_add(1);
             self.freshness.observe(sample);
         }
-        let snapshot = self.freshness.update(platform.monotonic_ms());
+        let mut snapshot = self.freshness.update(platform.monotonic_ms());
+        if self.local_warning && snapshot.status == Status::Normal {
+            snapshot.status = Status::Warning;
+        }
         let damage = self.step(
             &mut platform.framebuffer(),
             events.into_iter().flatten(),
@@ -187,6 +192,12 @@ impl Kernel {
     }
     pub fn screen(&self) -> Screen {
         self.dashboard.screen()
+    }
+    /// Apply a local system warning without modifying or refreshing telemetry.
+    /// Unavailable telemetry remains unavailable. The caller combines all
+    /// active local faults and arranges a new iteration when this changes.
+    pub fn set_local_warning(&mut self, warning: bool) {
+        self.local_warning = warning;
     }
     pub fn diagnostics(&self) -> Diagnostics {
         self.diagnostics
@@ -327,6 +338,43 @@ mod tests {
         fail: bool,
         sample: Option<axia_telemetry::Sample>,
         now: Option<u64>,
+    }
+    #[test]
+    fn local_warning_redraws_without_refreshing_or_masking_telemetry() {
+        use axia_telemetry::{Sample, Status};
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: Some(Sample::uniform(
+                Telemetry {
+                    status: Status::Normal,
+                    ..Telemetry::default()
+                },
+                Some(0),
+            )),
+            now: Some(0),
+        };
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 10);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        let normal = platform.pixels;
+        kernel.set_local_warning(true);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_ne!(platform.pixels, normal);
+        assert!(!kernel.run_once(&mut platform).unwrap().rendered);
+        kernel.set_local_warning(false);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(platform.pixels, normal);
+
+        // The local flag never refreshes the original capture timestamp.
+        kernel.set_local_warning(true);
+        platform.now = Some(10);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        let unavailable = platform.pixels;
+        kernel.set_local_warning(false);
+        assert!(!kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(platform.pixels, unavailable);
     }
     impl Platform for TestPlatform {
         type PresentError = ();

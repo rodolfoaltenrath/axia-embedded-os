@@ -24,6 +24,10 @@ impl<S: Slots> Persistence<S> {
         self.reset_pending = true;
     }
 
+    pub fn needs_attention(&self) -> bool {
+        self.reset_pending || self.writer.is_uncertain()
+    }
+
     pub fn checkpoint(&mut self, state: TripState) -> Result<(), Error<S::Error>> {
         if self.reset_pending {
             self.writer.commit_reset(&mut self.slots)?;
@@ -140,5 +144,66 @@ mod tests {
                 .state,
             trip.snapshot()
         );
+    }
+
+    #[test]
+    fn storage_failure_and_recovery_change_display_without_a_new_sample() {
+        use axia_hal::{Input, Platform};
+        use axia_kernel::Kernel;
+        use axia_render::{Framebuffer, PixelFormat, Rect};
+        use axia_telemetry::{Sample, Status, Telemetry};
+
+        struct Display {
+            pixels: [u8; 480 * 190 * 2],
+            sample: Option<Sample>,
+        }
+        impl Platform for Display {
+            type PresentError = ();
+            fn poll_input(&mut self) -> Option<Input> {
+                None
+            }
+            fn take_telemetry(&mut self) -> Option<Sample> {
+                self.sample.take()
+            }
+            fn monotonic_ms(&mut self) -> Option<u64> {
+                Some(0)
+            }
+            fn framebuffer(&mut self) -> Framebuffer<'_> {
+                Framebuffer::new(&mut self.pixels, 480, 190, 960, PixelFormat::Rgb565).unwrap()
+            }
+            fn present(&mut self) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+        let mut slots = Memory::new();
+        let state = Trip::new(60_000).snapshot();
+        storage::save(&mut slots, state).unwrap();
+        storage::save(&mut slots, state).unwrap();
+        let checkpoint = storage::load(&mut slots).unwrap();
+        let mut persistence = Persistence::new(slots, checkpoint);
+        let mut display = Display {
+            pixels: [0; 480 * 190 * 2],
+            sample: Some(Sample::uniform(
+                Telemetry {
+                    status: Status::Normal,
+                    ..Telemetry::default()
+                },
+                Some(0),
+            )),
+        };
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 190));
+        kernel.run_once(&mut display).unwrap();
+        let normal = display.pixels;
+        persistence.request_reset();
+        persistence.slots.fail_write = Some(3);
+        assert!(persistence.checkpoint(state).is_err());
+        kernel.set_local_warning(persistence.needs_attention());
+        assert!(kernel.run_once(&mut display).unwrap().rendered);
+        assert_ne!(display.pixels, normal);
+        persistence.slots.fail_write = None;
+        persistence.checkpoint(state).unwrap();
+        kernel.set_local_warning(persistence.needs_attention());
+        assert!(kernel.run_once(&mut display).unwrap().rendered);
+        assert_eq!(display.pixels, normal);
     }
 }

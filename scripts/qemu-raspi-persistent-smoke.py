@@ -165,10 +165,12 @@ class Guest:
     def __init__(self, qemu, image, directory, phase, fail_first_sync=False, hold_first_sync=False, hold_first_read=False, fail_sync_at=None):
         serial = os.path.join(directory, f"input-{phase}.sock")
         storage = os.path.join(directory, f"storage-{phase}.sock")
+        monitor = os.path.join(directory, f"monitor-{phase}.sock")
+        self.capture = os.path.join(directory, f"status-{phase}.ppm")
         self.log_path = os.path.join(directory, f"display-{phase}.log")
         self.log = open(self.log_path, "w+b")
         self.process = subprocess.Popen(
-            [qemu, "-M", "raspi0", "-display", "none", "-monitor", "none",
+            [qemu, "-M", "raspi0", "-display", "none", "-monitor", f"unix:{monitor},server=on,wait=off",
              "-serial", f"unix:{serial},server=on,wait=off",
              "-serial", f"unix:{storage},server=on,wait=on",
              "-semihosting-config", "enable=on,target=native", "-kernel", image],
@@ -176,12 +178,16 @@ class Guest:
         )
         self.service = None
         self.input = None
+        self.monitor = None
         try:
             store_conn = connect(storage, self.process)
             self.service = StoreService(store_conn, directory, fail_first_sync, hold_first_sync, hold_first_read, fail_sync_at)
             self.service.thread.start()
             self.wait(b"AXIA: QEMU raspi0 display ready")
             self.input = connect(serial, self.process)
+            self.monitor = connect(monitor, self.process)
+            self.monitor.settimeout(5)
+            self.monitor_prompt()
         except BaseException:
             self.close()
             raise
@@ -189,6 +195,31 @@ class Guest:
     def output(self):
         with open(self.log_path, "rb") as source:
             return source.read()
+
+    def monitor_prompt(self):
+        data = b""
+        while b"(qemu)" not in data:
+            chunk = self.monitor.recv(4096)
+            if not chunk:
+                raise RuntimeError("monitor desconectado")
+            data += chunk
+
+    def wait_status(self, red, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.monitor.sendall(f"screendump {self.capture}\n".encode())
+            self.monitor_prompt()
+            with open(self.capture, "rb") as picture:
+                magic, size, maximum, pixels = picture.read().split(b"\n", 3)
+            if (magic, size, maximum) != (b"P6", b"480 272", b"255"):
+                raise RuntimeError("framebuffer inesperado")
+            offset = (214 * 480 + 16) * 3
+            r, g, b = pixels[offset:offset + 3]
+            matches = r > g * 1.5 and r > b * 1.5 if red else g > r and g > b
+            if matches:
+                return
+            time.sleep(0.1)
+        raise TimeoutError("indicador de armazenamento não mudou de cor")
 
     def wait(self, marker, timeout=20):
         deadline = time.monotonic() + timeout
@@ -206,6 +237,8 @@ class Guest:
     def close(self):
         if self.input is not None:
             self.input.close()
+        if self.monitor is not None:
+            self.monitor.close()
         if self.service is not None:
             self.service.stopping.set()
             self.service.release_read.set()
@@ -272,11 +305,13 @@ def main():
             first.wait(b"AXIA: QEMU screen trip", timeout=1.5)
             first.input.sendall(b"r")
             first.wait(b"AXIA: QEMU dashboard reset pending", timeout=1.5)
+            first.wait_status(red=True)
             first.service.release_sync.set()
             first.wait(b"AXIA: QEMU dashboard checkpoint failed", timeout=5)
             first.wait(b"AXIA: QEMU dashboard reset saved", timeout=15)
             assert_reset_copies(directory)
             first.wait(b"AXIA: QEMU dashboard storage recovered")
+            first.wait_status(red=False)
             first.wait(b"AXIA: QEMU dashboard checkpoint saved", timeout=15)
             _, data = latest(directory)
             if not data[5] & 1 or struct.unpack_from("<Q", data, 24)[0] == 0:

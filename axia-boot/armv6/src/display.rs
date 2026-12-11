@@ -1027,10 +1027,6 @@ extern "C" fn rust_main() -> ! {
         sample.elapsed_seconds = metrics.elapsed_seconds;
         sample.average_tenths = metrics.average_tenths;
     }
-    #[cfg(feature = "qemu-display-storage")]
-    if storage_fault {
-        sample.status = Status::Warning;
-    }
     let mut sources = Sources::new(SourceTimeouts::uniform([5_000, 5_000]));
     publish_speeds(&mut sources, sample.speed.value, now, true, true);
     publish(&mut sources, sample, now);
@@ -1196,10 +1192,6 @@ extern "C" fn rust_main() -> ! {
                 } else {
                     Status::Warning
                 };
-                #[cfg(feature = "qemu-display-storage")]
-                if storage_fault {
-                    next.status = Status::Warning;
-                }
                 if platform.live {
                     let metrics = trip.metrics();
                     next.distance_tenths = metrics.distance_tenths;
@@ -1370,14 +1362,15 @@ extern "C" fn rust_main() -> ! {
                 }
             }
         }
-        let mut selected = sources.evaluate(Some(now));
+        let selected = sources.evaluate(Some(now));
         if selected.clock_error {
             panic!("source clock");
         }
-        if supervision.is_none() {
-            selected.sample.data.status = Status::Warning;
-            selected.sample.captured_at_ms.status = Some(now);
-        }
+        #[cfg(feature = "qemu-display-storage")]
+        let local_warning = supervision.is_none() || storage_fault;
+        #[cfg(not(feature = "qemu-display-storage"))]
+        let local_warning = supervision.is_none();
+        kernel.set_local_warning(local_warning);
         #[cfg(feature = "qemu-display-probe")]
         if selected.sources.speed != previous_speed_source {
             previous_speed_source = selected.sources.speed;
