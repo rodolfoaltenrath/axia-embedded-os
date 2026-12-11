@@ -5,7 +5,10 @@
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 compile_error!("axia-qemu-mps2-watchdog requires --target thumbv7m-none-eabi");
 
-use axia_kernel::watchdog::{Error, Fault, Supervisor};
+use axia_kernel::{
+    boot_history::History,
+    watchdog::{Error, Fault, Supervisor},
+};
 use core::{
     panic::PanicInfo,
     sync::atomic::{AtomicU32, Ordering},
@@ -24,6 +27,51 @@ const UNLOCK: u32 = 0x1acc_e551;
 const HALF_SECOND_TICKS: u32 = 12_500_000;
 const FEEDS_BEFORE_FAULT: u32 = 8;
 static TICKS: AtomicU32 = AtomicU32::new(0);
+
+// This no-load area is retained across resets in the QEMU MPS2 model. The
+// zeroed initial contents are a QEMU test assumption, not a hardware contract.
+#[link_section = ".uninit.boot_history"]
+static mut BOOT_HISTORY: [u32; 4] = [0; 4];
+
+fn enter_startup() -> bool {
+    let mut raw = [0u8; 16];
+    let base = core::ptr::addr_of_mut!(BOOT_HISTORY).cast::<u32>();
+    for (index, bytes) in raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        // SAFETY: QEMU's retained RAM is initialized, aligned, exclusively
+        // owned by this single-core image, and is not cleared by startup.
+        let word = unsafe { core::ptr::read_volatile(base.add(index)) };
+        bytes.copy_from_slice(&word.to_le_bytes());
+    }
+    let previous = if raw == [0; 16] {
+        None // QEMU initializes RAM to zero when this test process starts.
+    } else {
+        match History::decode(&raw) {
+            Ok(history) => Some(history),
+            Err(_) => {
+                hprintln!("AXIA: MPS2 recovery invalid history");
+                return false;
+            }
+        }
+    };
+    let Ok(history) = History::begin(previous) else {
+        hprintln!("AXIA: MPS2 recovery invalid history");
+        return false;
+    };
+    let encoded = history.encode().unwrap();
+    for (index, bytes) in encoded.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*bytes);
+        // SAFETY: same exclusive retained-RAM ownership as the reads above.
+        unsafe { core::ptr::write_volatile(base.add(index), word) };
+    }
+    // Complete the writes before starting hardware that can trigger a reset.
+    cortex_m::asm::dsb();
+    if history.recovery_required(2).unwrap() {
+        hprintln!("AXIA: MPS2 recovery mode");
+        false
+    } else {
+        true
+    }
+}
 
 #[exception]
 fn SysTick() {
@@ -52,6 +100,14 @@ fn feed_watchdog() {
 
 #[entry]
 fn main() -> ! {
+    hprintln!("AXIA: MPS2 watchdog boot");
+    if !enter_startup() {
+        // Hold a minimal mode without starting the watchdog or application.
+        // An explicit platform recovery policy must eventually decide what to do.
+        loop {
+            cortex_m::asm::wfi()
+        }
+    }
     let mut core = cortex_m::Peripherals::take().unwrap();
     core.SYST
         .set_clock_source(cortex_m::peripheral::syst::SystClkSource::Core);
@@ -63,7 +119,6 @@ fn main() -> ! {
     let mut last_tick = 0;
     let mut feeds = 0u32;
     let mut fault = false;
-    hprintln!("AXIA: MPS2 watchdog boot");
     loop {
         let tick = TICKS.load(Ordering::Relaxed);
         if tick == last_tick {

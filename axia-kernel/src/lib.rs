@@ -4,6 +4,7 @@
 //! supply input and telemetry, present the framebuffer and arrange idle/wakeup.
 #![no_std]
 
+pub mod boot_history;
 pub mod timers;
 pub mod watchdog;
 
