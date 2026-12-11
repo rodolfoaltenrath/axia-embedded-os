@@ -72,6 +72,7 @@ jobs:
       - run: timeout 90s python3 scripts/qemu-raspi-supervisor-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: timeout 90s python3 scripts/qemu-raspi-recovery-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: timeout 90s python3 scripts/qemu-raspi-recovery-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display --stall
+      - run: timeout 90s python3 scripts/qemu-raspi-soak.py target/armv6-none-eabi/release/axia-qemu-raspi-display --duration 20
       - run: cargo build -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi --release
       - run: cargo clippy -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
       - run: timeout 120s python3 scripts/qemu-raspi-persistent-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display

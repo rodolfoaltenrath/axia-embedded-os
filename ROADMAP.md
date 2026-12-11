@@ -95,6 +95,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 
 ## 6. Integração e validação
 
+- **Entregue:** teste de duração configurável para o painel QEMU verifica expiração e retorno da velocidade e repete navegação, mudança de tema, perda e recuperação de fontes e reset de viagem; confere títulos capturados, alterações visíveis da velocidade, atualizações e supervisão, e falha ao detectar perda de entrada ou reinício inesperado. O CI executa uma amostra curta; testes longos e validação física continuam pendentes.
 - **Planejado:** testes de longa duração, recuperação de falhas, dados ausentes, robustez de entrada, consumo de memória e tempo de inicialização.
 - **Dependente do hardware:** executar o sistema no dispositivo de forma recuperável, medir comportamento térmico e elétrico e validar o display na montagem.
 - **Dependente do veículo:** validar telemetria e interface em ambiente controlado, sem presumir compatibilidade; definir critérios de segurança e confiabilidade antes de qualquer uso em condução.
