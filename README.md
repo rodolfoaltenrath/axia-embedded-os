@@ -8,9 +8,9 @@ Instale Rust e Cargo e execute `cargo run -p axia-simulator`. O simulador abre u
 
 Controles: arraste com o botão esquerdo do mouse dentro da área da interface e solte para trocar de tela (para a esquerda avança; para a direita volta). As setas esquerda/direita também navegam; 1, 2 e 3 selecionam telas; Home retorna à tela principal; N alterna dia/noite; R reinicia a viagem simulada; Esc fecha. Os números apresentados são simulados e não representam sensores reais. A viagem começa em zero e usa a velocidade simulada; uma interrupção de amostragem superior a três segundos deixa distância e média desatualizadas até o reinício. O relógio vem do computador hospedeiro.
 
-Para testar falhas, V interrompe ou recupera a fonte simulada de velocidade, M alterna os dados simulados de motor e C alterna o relógio. A interface esconde leituras indisponíveis; a regra de alerta exibida nesses cenários é apenas simulada. Após uma lacuna de velocidade, distância e média permanecem desatualizadas até R iniciar uma nova viagem.
+Para testar falhas, V interrompe ou recupera a fonte principal simulada de velocidade, B ativa ou desativa uma fonte reserva simulada (inicialmente desativada), M alterna os dados simulados de motor e C alterna o relógio. Com a reserva ativa, a velocidade pode continuar disponível quando a principal falha; o estado sinaliza alerta. A interface esconde leituras indisponíveis; os valores e as regras de alerta são simulados. Após uma lacuna de velocidade, distância e média permanecem desatualizadas até R iniciar uma nova viagem.
 
-A tecla D imprime no terminal os contadores de diagnóstico do núcleo, incluindo iterações, entradas, renderizações e falhas de apresentação. Esses contadores são temporários e não medem tempo de execução nem consumo de energia.
+A tecla D imprime no terminal os contadores de diagnóstico do núcleo e a fonte simulada de velocidade selecionada. Esses contadores são temporários e não medem tempo de execução nem consumo de energia.
 
 Para gerar imagens fixas das três telas sem abrir uma janela, execute `cargo run -p axia-simulator -- --export-fixtures CAMINHO`. O diretório receberá `inicio.bmp`, `motor.bmp` e `viagem.bmp`, com dados simulados e relógio fixo. Use um diretório vazio: arquivos existentes não são substituídos e uma falha pode deixar uma exportação parcial.
 

@@ -9,6 +9,8 @@ use axia_hal::{
 use axia_kernel::{timers::Timers, Kernel};
 use axia_render::Rect;
 use axia_telemetry::{
+    aggregate::Timed,
+    arbitrate::{Selection, Selector},
     trip::{storage, ResumePolicy, Trip, TripMetrics},
     Quality, Reading, Sample, Status, Telemetry,
 };
@@ -21,7 +23,12 @@ use trip_store::FileSlots;
 
 struct Simulation {
     trip: Trip,
+    speed_sources: Selector<u16, 2>,
+    last_speed_sources: [Option<Timed<Reading<u16>>>; 2],
+    selected_speed_source: Option<usize>,
+    speed_conflict_ms: Option<u64>,
     speed_offline: bool,
+    backup_enabled: bool,
     engine_offline: bool,
     clock_offline: bool,
 }
@@ -29,7 +36,12 @@ impl Simulation {
     fn new() -> Self {
         Self {
             trip: Trip::new(3_000),
+            speed_sources: Selector::new([3_000, 3_000]),
+            last_speed_sources: [None; 2],
+            selected_speed_source: None,
+            speed_conflict_ms: None,
             speed_offline: false,
+            backup_enabled: false,
             engine_offline: false,
             clock_offline: false,
         }
@@ -41,10 +53,59 @@ impl Simulation {
         let seconds = elapsed_ms / 1000;
         let wave = seconds % 80;
         let speed = (60 + if wave < 40 { wave } else { 80 - wave }) as u16;
-        let speed_reading = if self.speed_offline {
-            Reading::unavailable(speed)
+        let source_values = [
+            simulated_reading(speed, self.speed_offline),
+            simulated_reading(speed, !self.backup_enabled),
+        ];
+        let mut accepted = true;
+        for (source, value) in source_values.into_iter().enumerate() {
+            let reading = Timed {
+                value,
+                captured_at_ms: elapsed_ms,
+            };
+            if self.last_speed_sources[source] == Some(reading) {
+                continue;
+            }
+            if self
+                .speed_sources
+                .observe(source, reading, Some(elapsed_ms))
+                .is_ok()
+            {
+                self.last_speed_sources[source] = Some(reading);
+            } else {
+                // Conflicting captures in the same millisecond, or a clock
+                // regression, must not preserve a previously valid selection.
+                accepted = false;
+            }
+        }
+        if !accepted {
+            self.speed_conflict_ms = Some(
+                self.speed_conflict_ms
+                    .map_or(elapsed_ms, |old| old.max(elapsed_ms)),
+            );
+        }
+        if self
+            .speed_conflict_ms
+            .is_some_and(|conflict| elapsed_ms <= conflict)
+        {
+            accepted = false;
         } else {
-            Reading::valid(speed)
+            self.speed_conflict_ms = None;
+        }
+        let selected = accepted
+            .then(|| self.speed_sources.select(Some(elapsed_ms)))
+            .and_then(Result::ok);
+        let speed_reading = match selected {
+            Some(Selection::Reading {
+                source, reading, ..
+            }) => {
+                self.selected_speed_source = Some(source);
+                reading.value
+            }
+            _ => {
+                self.selected_speed_source = None;
+                Reading::unavailable(speed)
+            }
         };
         let trip = if self.trip.observe(elapsed_ms, speed_reading).is_ok() {
             self.trip.metrics()
@@ -195,9 +256,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("Axia: iterações={}, entradas={}, limite de entradas={}, amostras={}, renderizações={}, apresentações={}, falhas de apresentação={}, esperas={}, falhas de espera={}",
                         d.iterations, d.inputs, d.input_limit_hits, d.telemetry_samples, d.renders,
                         d.presentations, d.presentation_errors, d.wait_calls, d.wait_errors);
+                    let source = match simulation.selected_speed_source {
+                        Some(0) => "principal",
+                        Some(1) => "reserva",
+                        _ => "indisponível",
+                    };
+                    eprintln!("Axia: fonte de velocidade simulada: {source}");
                 }
                 Key::V => {
                     simulation.speed_offline = !simulation.speed_offline;
+                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                }
+                Key::B => {
+                    simulation.backup_enabled = !simulation.backup_enabled;
                     timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
                 }
                 Key::M => {
@@ -354,6 +425,58 @@ mod tests {
         assert_eq!(simulation.trip.snapshot().distance_mm, distance);
         assert_eq!(recovered.distance_tenths.quality, Quality::Stale);
         assert_eq!(recovered.elapsed_seconds, Reading::valid(2));
+    }
+
+    #[test]
+    fn backup_speed_takes_over_and_primary_recovers() {
+        let mut simulation = Simulation::new();
+        let now = Local::now();
+        simulation.sample_at(0, now);
+        assert_eq!(simulation.selected_speed_source, Some(0));
+        simulation.backup_enabled = true;
+        simulation.sample_at(1_000, now);
+        assert_eq!(simulation.selected_speed_source, Some(0));
+        simulation.speed_offline = true;
+        let fallback = simulation.sample_at(2_000, now);
+        assert_eq!(simulation.selected_speed_source, Some(1));
+        assert_eq!(fallback.speed.quality, Quality::Valid);
+        assert_eq!(fallback.distance_tenths.quality, Quality::Valid);
+        assert_eq!(fallback.status, Status::Warning);
+        simulation.speed_offline = false;
+        let recovered = simulation.sample_at(3_000, now);
+        assert_eq!(simulation.selected_speed_source, Some(0));
+        assert_eq!(recovered.status, Status::Normal);
+        simulation.backup_enabled = false;
+        simulation.speed_offline = true;
+        let outage = simulation.sample_at(4_000, now);
+        assert_eq!(simulation.selected_speed_source, None);
+        assert_eq!(outage.speed.quality, Quality::Unavailable);
+        assert_eq!(outage.distance_tenths.quality, Quality::Stale);
+    }
+
+    #[test]
+    fn conflicting_speed_update_cannot_be_revalidated_in_same_millisecond() {
+        let mut simulation = Simulation::new();
+        let now = Local::now();
+        simulation.backup_enabled = true;
+        simulation.sample_at(100, now);
+        simulation.speed_offline = true;
+        assert_eq!(
+            simulation.sample_at(100, now).speed.quality,
+            Quality::Unavailable
+        );
+        simulation.speed_offline = false;
+        assert_eq!(
+            simulation.sample_at(100, now).speed.quality,
+            Quality::Unavailable
+        );
+        assert_eq!(simulation.selected_speed_source, None);
+        assert_eq!(simulation.sample_at(101, now).speed.quality, Quality::Valid);
+        assert_eq!(simulation.selected_speed_source, Some(0));
+        assert_eq!(
+            simulation.trip.metrics().distance_tenths.quality,
+            Quality::Stale
+        );
     }
 
     #[test]
