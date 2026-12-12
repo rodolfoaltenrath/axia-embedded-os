@@ -845,7 +845,7 @@ mod tests {
         supervisor.report(1, Some(50)).unwrap();
         platform.inner.now = Some(50);
         kernel
-            .drive_once_until(&mut platform, supervisor.next_deadline())
+            .drive_once_until(&mut platform, Some(supervisor.next_deadline().unwrap()))
             .unwrap();
         assert_eq!(platform.deadline, Some(100));
         platform.inner.now = Some(100);
@@ -857,6 +857,12 @@ mod tests {
             supervisor.report(0, Some(100)),
             Err(watchdog::Error::Fault(Fault::Expired { participant: 0 }))
         );
+        let calls = platform.calls;
+        let result = supervisor
+            .next_deadline()
+            .map(|deadline| kernel.drive_once_until(&mut platform, Some(deadline)));
+        assert_eq!(result, Err(Fault::Expired { participant: 0 }));
+        assert_eq!(platform.calls, calls);
     }
 
     #[test]

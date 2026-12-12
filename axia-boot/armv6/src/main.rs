@@ -575,7 +575,10 @@ extern "C" fn rust_main() -> ! {
             _ => panic!("watchdog supervision"),
         }
     }
-    if !fault_seen || supervisor.report(0, platform.monotonic_ms()).is_ok() {
+    if !fault_seen
+        || supervisor.report(0, platform.monotonic_ms()).is_ok()
+        || supervisor.next_deadline() != Err(Fault::Expired { participant: 0 })
+    {
         panic!("watchdog did not latch");
     }
     write0(b"AXIA: ARMv6 watchdog policy OK\n\0");

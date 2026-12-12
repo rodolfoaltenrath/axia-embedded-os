@@ -76,14 +76,14 @@ impl<const N: usize> Supervisor<N> {
         })
     }
 
-    /// The earliest deadline, or None after a latched fault. The owner must
-    /// handle the fault before waiting; None is not permission to sleep.
-    pub fn next_deadline(&self) -> Option<u64> {
-        if self.fault.is_some() {
-            None
-        } else {
-            self.deadline_ms.iter().copied().min()
+    /// The earliest deadline, or the latched fault. An owner must handle the
+    /// error before waiting; a fault cannot be mistaken for an empty schedule.
+    pub fn next_deadline(&self) -> Result<u64, Fault> {
+        if let Some(fault) = self.fault {
+            return Err(fault);
         }
+        // Construction rejects zero participants and these arrays are private.
+        Ok(*self.deadline_ms.iter().min().expect("participants"))
     }
 
     pub fn fault(&self) -> Option<Fault> {
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn all_participants_must_progress_for_every_permit() {
         let mut s = Supervisor::new(100, [10, 30]).unwrap();
-        assert_eq!(s.next_deadline(), Some(110));
+        assert_eq!(s.next_deadline(), Ok(110));
         assert_eq!(s.take_permit(Some(100)), Ok(false));
         s.report(0, Some(101)).unwrap();
         s.report(0, Some(102)).unwrap();
@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(s.status(Some(106)), Ok(Status::Waiting));
         s.report(0, Some(110)).unwrap();
         assert_eq!(s.take_permit(Some(110)), Ok(true));
-        assert_eq!(s.next_deadline(), Some(120));
+        assert_eq!(s.next_deadline(), Ok(120));
     }
 
     #[test]
@@ -189,7 +189,7 @@ mod tests {
             Err(Fault::Expired { participant: 0 })
         );
         assert_eq!(s.fault(), Some(Fault::Expired { participant: 0 }));
-        assert_eq!(s.next_deadline(), None);
+        assert_eq!(s.next_deadline(), Err(Fault::Expired { participant: 0 }));
     }
 
     #[test]
@@ -201,9 +201,11 @@ mod tests {
             Err(Error::Fault(Fault::ClockWentBackwards))
         );
         assert_eq!(s.status(Some(101)), Err(Fault::ClockWentBackwards));
+        assert_eq!(s.next_deadline(), Err(Fault::ClockWentBackwards));
         let mut s = Supervisor::new(0, [1]).unwrap();
         assert_eq!(s.status(None), Err(Fault::ClockUnavailable));
         assert_eq!(s.status(Some(0)), Err(Fault::ClockUnavailable));
+        assert_eq!(s.next_deadline(), Err(Fault::ClockUnavailable));
         let mut s = Supervisor::new(u64::MAX - 2, [2]).unwrap();
         assert_eq!(
             s.report(0, Some(u64::MAX - 1)),
@@ -211,6 +213,10 @@ mod tests {
         );
         assert_eq!(
             s.take_permit(Some(u64::MAX - 1)),
+            Err(Fault::DeadlineOverflow { participant: 0 })
+        );
+        assert_eq!(
+            s.next_deadline(),
             Err(Fault::DeadlineOverflow { participant: 0 })
         );
     }
@@ -231,7 +237,7 @@ mod tests {
         ));
         let mut s = Supervisor::new(0, [10]).unwrap();
         assert_eq!(s.report(1, Some(1)), Err(Error::InvalidParticipant));
-        assert_eq!(s.next_deadline(), Some(10));
+        assert_eq!(s.next_deadline(), Ok(10));
         assert_eq!(s.take_permit(Some(1)), Ok(false));
     }
 }

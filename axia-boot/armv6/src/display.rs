@@ -1471,8 +1471,11 @@ extern "C" fn rust_main() -> ! {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let deadline = match supervision.as_ref().and_then(Supervisor::next_deadline) {
-            Some(next) => Some(deadline.map_or(next, |old| old.min(next))),
+        let deadline = match supervision.as_ref() {
+            Some(supervisor) => {
+                let next = supervisor.next_deadline().expect("supervision clock");
+                Some(deadline.map_or(next, |old| old.min(next)))
+            }
             None => deadline,
         };
         #[cfg(feature = "qemu-display-storage")]
