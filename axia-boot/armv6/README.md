@@ -18,6 +18,8 @@ A mensagem `AXIA: ARMv6 retry recovery latch OK` confirma em memória que uma te
 
 `AXIA: ARMv6 dashboard clip preservation OK` verifica que o painel devolve o recorte anterior após a renderização e permite um desenho posterior no framebuffer de teste.
 
+`AXIA: ARMv6 affine touch and swipe OK` verifica três pontos de calibração sintéticos com inclinação, a rejeição de um ponto fora da área e um gesto de navegação. A prova não identifica nem calibra o touchscreen do dispositivo.
+
 ```sh
 cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
 timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6

@@ -356,6 +356,37 @@ extern "C" fn rust_main() -> ! {
         panic!("touch gesture");
     }
     write0(b"AXIA: ARMv6 pointer interruption and swipe OK\n\0");
+    use axia_hal::touch::{AffineTouchMapper, CalibrationPoint};
+    let affine = AffineTouchMapper::new(
+        [
+            CalibrationPoint {
+                raw: (100, 200),
+                pixel: (0, 0),
+            },
+            CalibrationPoint {
+                raw: (1100, 300),
+                pixel: (479, 0),
+            },
+            CalibrationPoint {
+                raw: (200, 2200),
+                pixel: (0, 271),
+            },
+        ],
+        viewport,
+    )
+    .unwrap();
+    if affine.map(1200, 2300) != Some((479, 271)) || affine.map(99, 200).is_some() {
+        panic!("affine touch mapping");
+    }
+    let mut calibrated_pointer = axia_ui::PointerGesture::default();
+    calibrated_pointer.sample(viewport, true, true, affine.map(900, 1275));
+    if !matches!(
+        calibrated_pointer.sample(viewport, true, false, affine.map(400, 1225)),
+        Some(axia_ui::Event::Next)
+    ) {
+        panic!("affine touch gesture");
+    }
+    write0(b"AXIA: ARMv6 affine touch and swipe OK\n\0");
     let limits = axia_telemetry::validation::Limits {
         speed: axia_telemetry::validation::Bounds::new(0, 200),
         ..Default::default()

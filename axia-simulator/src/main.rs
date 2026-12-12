@@ -747,6 +747,49 @@ mod tests {
     }
 
     #[test]
+    fn skew_calibration_drives_navigation_and_rejects_outside_gestures() {
+        use axia_hal::touch::{AffineTouchMapper, CalibrationPoint};
+        #[derive(Default)]
+        struct Headless;
+        impl platform::Presenter for Headless {
+            type Error = ();
+            fn present(&mut self, _: &[u32]) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+        let viewport = Rect::new(0, 0, 480, 272);
+        let point = |raw, pixel| CalibrationPoint { raw, pixel };
+        let mapper = AffineTouchMapper::new(
+            [
+                point((100, 200), (0, 0)),
+                point((1100, 300), (479, 0)),
+                point((200, 2200), (0, 271)),
+            ],
+            viewport,
+        )
+        .unwrap();
+        let mut pointer = PointerGesture::default();
+        let mut platform = DesktopPlatform::new(Headless);
+        let mut kernel = Kernel::new(viewport);
+        pointer.sample(viewport, true, true, mapper.map(900, 1275));
+        assert!(pointer
+            .sample(viewport, true, true, mapper.map(99, 200))
+            .is_none());
+        assert!(pointer
+            .sample(viewport, true, false, mapper.map(400, 1225))
+            .is_none());
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), axia_ui::Screen::Home);
+        pointer.sample(viewport, true, true, mapper.map(900, 1275));
+        let event = pointer
+            .sample(viewport, true, false, mapper.map(400, 1225))
+            .unwrap();
+        platform.enqueue(gesture_input(event));
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), axia_ui::Screen::Engine);
+    }
+
+    #[test]
     fn viewport_preview_preserves_custom_bounds_and_handles_small_regions() {
         let base = Rect::new(20, 30, 200, 100);
         let mut preview = ViewportPreview::new(base);
