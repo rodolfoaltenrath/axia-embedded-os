@@ -63,6 +63,8 @@ Para comparar preenchimento e bordas de retângulos arredondados, execute `cargo
 
 Para comparar a composição alfa de uma área grande com a referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_blend`. O resultado não estima o desempenho de pequenos glifos ou do aparelho físico.
 
+Para comparar a composição de uma máscara alfa mista com a referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_mask`. A medição é feita no computador de desenvolvimento e confere os quadros nos dois formatos.
+
 Para comparar no computador o redesenho parcial e o completo nas três telas, execute `cargo run --locked --release -p axia-ui --example bench_dashboard`. A medição informa os tempos e a área média de redesenho, e compara os quadros finais. Os números dependem do host e não medem desempenho ou consumo no dispositivo físico.
 
 Há também uma [bancada experimental ARMv6](axia-boot/armv6/README.md), compilada com nightly e executada no QEMU ARM11. Ela não identifica nem valida o processador do GP-430.

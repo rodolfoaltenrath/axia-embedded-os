@@ -418,13 +418,64 @@ impl<'a> Framebuffer<'a> {
         if region.w == 0 || region.h == 0 {
             return Ok(());
         }
-        let start_x = i64::from(region.x);
-        let start_y = i64::from(region.y);
-        for py in start_y..start_y + i64::from(region.h) {
-            let row = (py - i64::from(y)) as usize * stride;
-            for px in start_x..start_x + i64::from(region.w) {
-                let alpha = mask[row + (px - i64::from(x)) as usize];
-                self.blend_pixel(px as i32, py as i32, color, alpha);
+        let source_x = (i64::from(region.x) - i64::from(x)) as usize;
+        let source_y = (i64::from(region.y) - i64::from(y)) as usize;
+        let width = region.w as usize;
+        let blend = |fg: u8, bg: u8, alpha: u8| -> u8 {
+            let a = u32::from(alpha);
+            ((u32::from(fg) * a + u32::from(bg) * (255 - a) + 127) / 255) as u8
+        };
+        match self.format {
+            PixelFormat::Rgb565 => {
+                let encoded = (((u16::from(color.0) >> 3) << 11)
+                    | ((u16::from(color.1) >> 2) << 5)
+                    | (u16::from(color.2) >> 3))
+                    .to_le_bytes();
+                for row in 0..region.h as usize {
+                    let source = (source_y + row) * stride + source_x;
+                    let target = (region.y as usize + row) * self.stride + region.x as usize * 2;
+                    let pixels = self.data[target..target + width * 2].as_chunks_mut::<2>().0;
+                    for (pixel, &alpha) in pixels.iter_mut().zip(&mask[source..source + width]) {
+                        match alpha {
+                            0 => continue,
+                            255 => *pixel = encoded,
+                            _ => {
+                                let value = u16::from_le_bytes(*pixel);
+                                let red = ((value >> 11) & 31) as u8;
+                                let green = ((value >> 5) & 63) as u8;
+                                let blue = (value & 31) as u8;
+                                let red = blend(color.0, (red << 3) | (red >> 2), alpha);
+                                let green = blend(color.1, (green << 2) | (green >> 4), alpha);
+                                let blue = blend(color.2, (blue << 3) | (blue >> 2), alpha);
+                                *pixel = (((u16::from(red) >> 3) << 11)
+                                    | ((u16::from(green) >> 2) << 5)
+                                    | (u16::from(blue) >> 3))
+                                    .to_le_bytes();
+                            }
+                        }
+                    }
+                }
+            }
+            PixelFormat::Xrgb8888 => {
+                for row in 0..region.h as usize {
+                    let source = (source_y + row) * stride + source_x;
+                    let target = (region.y as usize + row) * self.stride + region.x as usize * 4;
+                    let pixels = self.data[target..target + width * 4].as_chunks_mut::<4>().0;
+                    for (pixel, &alpha) in pixels.iter_mut().zip(&mask[source..source + width]) {
+                        match alpha {
+                            0 => continue,
+                            255 => *pixel = [color.2, color.1, color.0, 0],
+                            _ => {
+                                *pixel = [
+                                    blend(color.2, pixel[0], alpha),
+                                    blend(color.1, pixel[1], alpha),
+                                    blend(color.0, pixel[2], alpha),
+                                    0,
+                                ]
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -836,6 +887,50 @@ mod tests {
         );
         assert_eq!(fb.blit_mask(0, 0, (3, 0), 0, &[], Color(1, 2, 3)), Ok(()));
         assert_eq!(fb.data, before);
+    }
+
+    #[test]
+    fn alpha_mask_rows_match_pixel_composition_for_all_alpha_values() {
+        let positions = [(-3, -2), (1, 2), (6, 5), (i32::MIN, 0), (i32::MAX, 0)];
+        let clips = [Rect::new(0, 0, 9, 7), Rect::new(2, 1, 4, 5)];
+        let color = Color(217, 81, 23);
+        for (format, bpp) in [(PixelFormat::Rgb565, 2), (PixelFormat::Xrgb8888, 4)] {
+            let stride = 9 * bpp + 3;
+            for phase in 0..=255usize {
+                let mut mask = [0u8; 7 * 4];
+                for (i, alpha) in mask.iter_mut().enumerate() {
+                    *alpha = i.wrapping_mul(37).wrapping_add(phase) as u8;
+                }
+                for &(x, y) in &positions {
+                    for &clip in &clips {
+                        let mut actual = [0u8; (9 * 4 + 3) * 7];
+                        for (i, byte) in actual.iter_mut().enumerate() {
+                            *byte = i.wrapping_mul(41).wrapping_add(phase) as u8;
+                        }
+                        let mut expected = actual;
+                        let mut fb = Framebuffer::new(&mut actual, 9, 7, stride, format).unwrap();
+                        fb.set_clip(clip);
+                        fb.blit_mask(x, y, (5, 4), 7, &mask, color).unwrap();
+                        let mut reference =
+                            Framebuffer::new(&mut expected, 9, 7, stride, format).unwrap();
+                        reference.set_clip(clip);
+                        for row in 0..4 {
+                            for column in 0..5 {
+                                let px = i64::from(x) + column as i64;
+                                let py = i64::from(y) + row as i64;
+                                if let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) {
+                                    reference.blend_pixel(px, py, color, mask[row * 7 + column]);
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            actual, expected,
+                            "phase {phase}, position ({x}, {y}), clip {clip:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn clipping_and_stride() {
