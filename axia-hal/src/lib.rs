@@ -75,6 +75,91 @@ impl<T: Copy, const N: usize> Default for Queue<T, N> {
         Self::new()
     }
 }
+
+/// A loss was detected; `discarded` counts queued items discarded during
+/// recovery, not bytes or events lost before they entered the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputLoss {
+    pub discarded: usize,
+}
+
+/// Bounded FIFO for streams that must be resynchronized after known loss.
+///
+/// A full queue latches loss and rejects subsequent input until `pop` reports
+/// it and discards every previously queued item. The producer may also call
+/// `mark_lost` for a peripheral error or another externally detected loss.
+/// This is a policy for a single ordered stream, not a synchronized queue or
+/// a guarantee that unreported loss can be detected. Protect every operation
+/// with the platform's critical section when sharing with interrupts.
+pub struct LossAwareQueue<T: Copy, const N: usize> {
+    queue: Queue<T, N>,
+    lost: bool,
+}
+impl<T: Copy, const N: usize> LossAwareQueue<T, N> {
+    pub const fn new() -> Self {
+        Self {
+            queue: Queue::new(),
+            lost: false,
+        }
+    }
+
+    /// A loss notification itself is pending work, even with an empty queue.
+    pub const fn has_pending(&self) -> bool {
+        self.lost || !self.queue.is_empty()
+    }
+
+    pub const fn has_loss(&self) -> bool {
+        self.lost
+    }
+
+    pub const fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub const fn capacity(&self) -> usize {
+        self.queue.capacity()
+    }
+
+    /// Reports queued items only; use `has_pending` to include a loss event.
+    pub const fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Returns the unaccepted item, including while loss is pending.
+    pub fn push(&mut self, item: T) -> Result<(), T> {
+        if self.lost {
+            return Err(item);
+        }
+        match self.queue.push(item) {
+            Ok(()) => Ok(()),
+            Err(item) => {
+                self.lost = true;
+                Err(item)
+            }
+        }
+    }
+
+    pub fn mark_lost(&mut self) {
+        self.lost = true;
+    }
+
+    /// Loss takes priority over queued data; discard the queue before
+    /// returning it. Subsequent calls can deliver newly accepted items.
+    pub fn pop(&mut self) -> Result<Option<T>, InputLoss> {
+        if self.lost {
+            let discarded = self.queue.len();
+            while self.queue.pop().is_some() {}
+            self.lost = false;
+            return Err(InputLoss { discarded });
+        }
+        Ok(self.queue.pop())
+    }
+}
+impl<T: Copy, const N: usize> Default for LossAwareQueue<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 /// A platform owns a persistent framebuffer and its input/telemetry queues.
 /// Polls must be nonblocking. `framebuffer` must expose the same retained contents
 /// between iterations, including after a failed presentation. Present must be
@@ -141,6 +226,48 @@ mod tests {
         assert_eq!(queue.push(Input::Home), Err(Input::Home));
         assert_eq!(queue.pop(), None);
         assert_eq!(queue.capacity(), 0);
+    }
+
+    #[test]
+    fn loss_aware_queue_discards_pre_loss_data_before_accepting_more() {
+        let mut queue = LossAwareQueue::<u8, 3>::new();
+        assert_eq!(queue.capacity(), 3);
+        assert!(!queue.has_pending());
+        assert_eq!(queue.push(1), Ok(()));
+        assert_eq!(queue.push(2), Ok(()));
+        assert_eq!(queue.pop(), Ok(Some(1)));
+        assert_eq!(queue.push(3), Ok(()));
+        assert_eq!(queue.push(4), Ok(()));
+        assert_eq!(queue.push(5), Err(5));
+        assert!(queue.has_loss());
+        assert_eq!(queue.push(6), Err(6));
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.pop(), Err(InputLoss { discarded: 3 }));
+        assert!(!queue.has_pending());
+        assert_eq!(queue.pop(), Ok(None));
+        assert_eq!(queue.push(7), Ok(()));
+        assert_eq!(queue.pop(), Ok(Some(7)));
+    }
+
+    #[test]
+    fn external_loss_and_zero_capacity_remain_visible_without_data() {
+        let mut queue = LossAwareQueue::<u8, 2>::new();
+        queue.mark_lost();
+        queue.mark_lost();
+        assert!(queue.is_empty());
+        assert!(queue.has_pending());
+        assert_eq!(queue.push(3), Err(3));
+        assert_eq!(queue.pop(), Err(InputLoss { discarded: 0 }));
+        assert_eq!(queue.push(4), Ok(()));
+        queue.mark_lost();
+        assert_eq!(queue.pop(), Err(InputLoss { discarded: 1 }));
+        assert_eq!(queue.pop(), Ok(None));
+
+        let mut empty = LossAwareQueue::<u8, 0>::new();
+        assert_eq!(empty.push(8), Err(8));
+        assert!(empty.has_pending());
+        assert_eq!(empty.pop(), Err(InputLoss { discarded: 0 }));
+        assert!(!empty.has_pending());
     }
     #[test]
     fn repeated_wraparound_preserves_fifo_order() {

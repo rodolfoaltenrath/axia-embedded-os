@@ -5,6 +5,8 @@
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 compile_error!("axia-qemu-mps2 requires --target thumbv7m-none-eabi");
 
+#[cfg(feature = "nmea-serial-smoke")]
+use axia_hal::LossAwareQueue;
 #[cfg(feature = "smoke")]
 use axia_hal::Queue;
 use axia_hal::{Input, Platform};
@@ -151,10 +153,8 @@ static TEST_CLOCK_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "smoke")]
 static TEST_CLOCK_TICKS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "nmea-serial-smoke")]
-static NMEA_BYTES: cortex_m::interrupt::Mutex<RefCell<Queue<(u8, u32), 128>>> =
-    cortex_m::interrupt::Mutex::new(RefCell::new(Queue::new()));
-#[cfg(feature = "nmea-serial-smoke")]
-static NMEA_LOST: AtomicBool = AtomicBool::new(false);
+static NMEA_BYTES: cortex_m::interrupt::Mutex<RefCell<LossAwareQueue<(u8, u32), 128>>> =
+    cortex_m::interrupt::Mutex::new(RefCell::new(LossAwareQueue::new()));
 #[cfg(feature = "nmea-serial-smoke")]
 static NMEA_IRQS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "nmea-serial-smoke")]
@@ -203,21 +203,14 @@ unsafe fn DefaultHandler(irqn: i16) {
     // deliver another byte, whose newly asserted interrupt must be preserved.
     unsafe { core::ptr::write_volatile(STATUS, 2) };
     if state & 8 != 0 {
-        NMEA_LOST.store(true, Ordering::Release);
+        cortex_m::interrupt::free(|cs| NMEA_BYTES.borrow(cs).borrow_mut().mark_lost());
         unsafe { core::ptr::write_volatile(STATE, 8) };
     }
     if state & 2 != 0 {
         let byte = unsafe { core::ptr::read_volatile(DATA) } as u8;
         let ticks = TEST_CLOCK_TICKS.load(Ordering::Acquire);
         cortex_m::interrupt::free(|cs| {
-            if NMEA_BYTES
-                .borrow(cs)
-                .borrow_mut()
-                .push((byte, ticks))
-                .is_err()
-            {
-                NMEA_LOST.store(true, Ordering::Release);
-            }
+            let _ = NMEA_BYTES.borrow(cs).borrow_mut().push((byte, ticks));
         });
         NMEA_IRQS.fetch_add(1, Ordering::Relaxed);
     }
@@ -305,8 +298,7 @@ impl axia_hal::WaitPlatform for MemoryPlatform<'_> {
             return cortex_m::interrupt::free(|cs| {
                 let now = self.monotonic_ms().ok_or("test clock unavailable")?;
                 #[cfg(feature = "nmea-serial-smoke")]
-                let nmea_pending =
-                    !NMEA_BYTES.borrow(cs).borrow().is_empty() || NMEA_LOST.load(Ordering::Acquire);
+                let nmea_pending = NMEA_BYTES.borrow(cs).borrow().has_pending();
                 #[cfg(not(feature = "nmea-serial-smoke"))]
                 let nmea_pending = false;
                 if !TEST_INPUTS.borrow(cs).borrow().is_empty()
@@ -868,18 +860,11 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
         if now >= end {
             panic!("NMEA serial probe timed out");
         }
-        let (lost, byte) = cortex_m::interrupt::free(|cs| {
-            let lost = NMEA_LOST.swap(false, Ordering::AcqRel);
-            let mut queue = NMEA_BYTES.borrow(cs).borrow_mut();
-            let byte = if lost {
-                while queue.pop().is_some() {}
-                None
-            } else {
-                queue.pop()
-            };
-            (lost, byte)
-        });
-        if lost {
+        let queued = cortex_m::interrupt::free(|cs| NMEA_BYTES.borrow(cs).borrow_mut().pop());
+        if let Err(loss_report) = queued {
+            if loss_report.discarded != 128 {
+                panic!("unexpected NMEA loss report");
+            }
             let loss = receiver.input_lost();
             if stage != 1 {
                 panic!("unexpected NMEA serial overrun");
@@ -907,6 +892,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
             hprintln!("AXIA: NMEA queue loss OK");
             continue;
         }
+        let byte = queued.expect("loss handled");
         let event = if let Some((byte, ticks)) = byte {
             let offset = ticks.wrapping_sub(start_ticks);
             if offset > 30_000 {
@@ -947,7 +933,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                     hprintln!("AXIA: NMEA serial speed OK");
                     cortex_m::interrupt::free(|cs| {
                         let mut queue = NMEA_BYTES.borrow(cs).borrow_mut();
-                        if !queue.is_empty() {
+                        if queue.has_pending() {
                             panic!("NMEA queue not empty before saturation");
                         }
                         for _ in 0..128 {
@@ -957,13 +943,14 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                     hprintln!("AXIA: NMEA queue overflow armed");
                     let overflow_deadline = now + 5_000;
                     loop {
-                        cortex_m::interrupt::free(|_| {
-                            if !NMEA_LOST.load(Ordering::Acquire) {
+                        let lost = cortex_m::interrupt::free(|cs| {
+                            if !NMEA_BYTES.borrow(cs).borrow().has_loss() {
                                 cortex_m::asm::dsb();
                                 cortex_m::asm::wfi();
                             }
+                            NMEA_BYTES.borrow(cs).borrow().has_loss()
                         });
-                        if NMEA_LOST.load(Ordering::Acquire) {
+                        if lost {
                             break;
                         }
                         if platform.monotonic_ms().unwrap() >= overflow_deadline {
