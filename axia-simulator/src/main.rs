@@ -74,6 +74,7 @@ struct Simulation {
     speed_sources: Selector<u16, 2>,
     last_speed_sources: [Option<Timed<Reading<u16>>>; 2],
     selected_speed_source: Option<usize>,
+    selected_speed_at_ms: Option<u64>,
     speed_conflict_ms: Option<u64>,
     speed_offline: bool,
     speed_out_of_range: bool,
@@ -89,6 +90,7 @@ impl Simulation {
             speed_sources: Selector::new([3_000, 3_000]),
             last_speed_sources: [None; 2],
             selected_speed_source: None,
+            selected_speed_at_ms: None,
             speed_conflict_ms: None,
             speed_offline: false,
             speed_out_of_range: false,
@@ -109,27 +111,33 @@ impl Simulation {
         let speed = (60 + if wave < 40 { wave } else { 80 - wave }) as u16;
         // Demonstration values only; this does not define a vehicle limit.
         let simulated_bounds = Bounds::new(0, 200).unwrap();
-        let replay_speed = self.replay.as_mut().map(nmea_replay::Replay::next_speed);
-        let primary = replay_speed.unwrap_or_else(|| Reading::valid(speed));
-        let replay_unavailable =
-            replay_speed.is_some_and(|reading| reading.quality != Quality::Valid);
+        let replay_event = self.replay.as_mut().map(nmea_replay::Replay::next_event);
+        let primary = match replay_event {
+            None => Some(Reading::valid(speed)),
+            Some(nmea_replay::Event::Speed(reading)) => Some(reading),
+            Some(nmea_replay::Event::Other) => None,
+            Some(nmea_replay::Event::Invalid | nmea_replay::Event::End) => {
+                Some(Reading::unavailable(0))
+            }
+        };
         let primary = if self.speed_offline {
-            Reading::unavailable(if self.speed_out_of_range {
+            Some(Reading::unavailable(if self.speed_out_of_range {
                 500
             } else {
-                primary.value
-            })
+                primary.map_or(0, |reading| reading.value)
+            }))
         } else if self.speed_out_of_range {
-            Reading::valid(500)
+            Some(Reading::valid(500))
         } else {
             primary
         };
         let source_values = [
-            simulated_bounds.check(primary),
-            simulated_bounds.check(simulated_reading(speed, !self.backup_enabled)),
+            primary.map(|reading| simulated_bounds.check(reading)),
+            Some(simulated_bounds.check(simulated_reading(speed, !self.backup_enabled))),
         ];
         let mut accepted = true;
         for (source, value) in source_values.into_iter().enumerate() {
+            let Some(value) = value else { continue };
             let reading = Timed {
                 value,
                 captured_at_ms: elapsed_ms,
@@ -171,10 +179,12 @@ impl Simulation {
                 source, reading, ..
             }) => {
                 self.selected_speed_source = Some(source);
+                self.selected_speed_at_ms = Some(reading.captured_at_ms);
                 reading.value
             }
             _ => {
                 self.selected_speed_source = None;
+                self.selected_speed_at_ms = None;
                 Reading::unavailable(speed)
             }
         };
@@ -220,13 +230,20 @@ impl Simulation {
             } else if self.speed_offline
                 || self.speed_out_of_range
                 || self.clock_offline
-                || replay_unavailable
+                || (self.replay.is_some() && self.selected_speed_source != Some(0))
             {
                 Status::Warning
             } else {
                 Status::Normal
             },
         }
+    }
+
+    fn sample_with_capture_at(&mut self, elapsed_ms: u64, now: chrono::DateTime<Local>) -> Sample {
+        let data = self.sample_at(elapsed_ms, now);
+        let mut sample = Sample::uniform(data, Some(elapsed_ms));
+        sample.captured_at_ms.speed = self.selected_speed_at_ms;
+        sample
     }
 }
 fn simulated_reading<T: Copy>(value: T, offline: bool) -> Reading<T> {
@@ -469,8 +486,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match expired.slot {
                 SAMPLE => {
                     let captured_at = platform.now_ms();
-                    let data = simulation.sample_at(captured_at, Local::now());
-                    platform.set_telemetry(Sample::uniform(data, Some(captured_at)));
+                    let sample = simulation.sample_with_capture_at(captured_at, Local::now());
+                    platform.set_telemetry(sample);
                 }
                 CHECKPOINT => {
                     if let Some(store) = &mut persistence {
@@ -712,6 +729,66 @@ mod tests {
         assert_eq!(simulation.selected_speed_source, Some(0));
         assert_eq!(recovered.status, Status::Normal);
     }
+
+    #[test]
+    fn other_nmea_sentences_do_not_refresh_speed_capture() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let other = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+        let mut bytes = valid.to_vec();
+        for _ in 0..3 {
+            bytes.extend_from_slice(other);
+        }
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        let mut freshness = axia_telemetry::Freshness::new(5_000);
+        let now = Local::now();
+        for time in [0, 1_000, 2_000] {
+            let sample = simulation.sample_with_capture_at(time, now);
+            assert_eq!(sample.data.speed, Reading::valid(41));
+            assert_eq!(sample.captured_at_ms.speed, Some(0));
+            assert_eq!(sample.data.status, Status::Normal);
+            freshness.observe(sample);
+            assert_eq!(freshness.update(Some(time)).speed, Reading::valid(41));
+            assert_eq!(freshness.deadline_ms(), Some(5_000));
+        }
+        let expired = simulation.sample_with_capture_at(3_000, now);
+        assert_eq!(expired.data.speed.quality, Quality::Unavailable);
+        assert_eq!(expired.captured_at_ms.speed, None);
+        assert_eq!(expired.data.status, Status::Warning);
+        assert!(simulation.trip.snapshot().distance_mm > 0);
+        assert_eq!(expired.data.distance_tenths.quality, Quality::Stale);
+        freshness.observe(expired);
+        assert_eq!(
+            freshness.update(Some(3_000)).speed.quality,
+            Quality::Unavailable
+        );
+    }
+    #[test]
+    fn replay_switches_to_backup_when_only_other_sentences_continue() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let other = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+        let mut bytes = valid.to_vec();
+        for _ in 0..3 {
+            bytes.extend_from_slice(other);
+        }
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        simulation.backup_enabled = true;
+        let now = Local::now();
+        for time in [0, 1_000, 2_000] {
+            assert_eq!(
+                simulation.sample_with_capture_at(time, now).data.speed,
+                Reading::valid(41)
+            );
+        }
+        let fallback = simulation.sample_with_capture_at(3_000, now);
+        assert_eq!(fallback.data.speed, Reading::valid(63));
+        assert_eq!(fallback.captured_at_ms.speed, Some(3_000));
+        assert_eq!(simulation.selected_speed_source, Some(1));
+        assert_eq!(fallback.data.status, Status::Warning);
+        assert_eq!(fallback.data.distance_tenths.quality, Quality::Valid);
+    }
+
     #[test]
     fn speed_outage_does_not_invent_distance_and_restoration_requires_reset() {
         let mut simulation = Simulation::new();

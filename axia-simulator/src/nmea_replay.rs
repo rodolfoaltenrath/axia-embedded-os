@@ -11,6 +11,14 @@ pub struct Replay {
     bytes: Vec<u8>,
     cursor: usize,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Speed(Reading<u16>),
+    Other,
+    Invalid,
+    End,
+}
 impl Replay {
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
@@ -36,12 +44,12 @@ impl Replay {
         Ok(Self { bytes, cursor: 0 })
     }
 
-    /// Consume one line per simulated sample. Invalid, unsupported, incomplete
-    /// or exhausted input immediately reports unavailable; no old value is
-    /// reused. CRLF and checksum are checked by the shared decoder.
-    pub fn next_speed(&mut self) -> Reading<u16> {
+    /// Consume one line per simulated sample. A non-RMC sentence with valid
+    /// framing, checksum and identifier is ignored without validating its
+    /// fields. Malformed or unsupported RMC data reports invalid input.
+    pub fn next_event(&mut self) -> Event {
         if self.cursor == self.bytes.len() {
-            return Reading::unavailable(0);
+            return Event::End;
         }
         let remaining = &self.bytes[self.cursor..];
         let length = remaining
@@ -50,14 +58,25 @@ impl Replay {
             .map_or(remaining.len(), |index| index + 1);
         let line = &remaining[..length];
         self.cursor += length;
-        nmea::rmc_speed(line).unwrap_or_else(|_| Reading::unavailable(0))
+        match nmea::rmc_speed(line) {
+            Ok(speed) => Event::Speed(speed),
+            Err(nmea::Error::Unsupported)
+                if line.len() > 6
+                    && line[0] == b'$'
+                    && line[6] == b','
+                    && line[1..6].iter().all(u8::is_ascii_uppercase)
+                    && &line[3..6] != b"RMC" =>
+            {
+                Event::Other
+            }
+            Err(_) => Event::Invalid,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axia_telemetry::Quality;
 
     #[test]
     fn valid_invalid_void_and_end_are_independent_samples() {
@@ -65,10 +84,10 @@ mod tests {
             bytes: b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n$GPRMC,broken*00\r\n$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n".to_vec(),
             cursor: 0,
         };
-        assert_eq!(replay.next_speed(), Reading::valid(41));
-        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
-        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
-        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
+        assert_eq!(replay.next_event(), Event::Speed(Reading::valid(41)));
+        assert_eq!(replay.next_event(), Event::Invalid);
+        assert_eq!(replay.next_event(), Event::Speed(Reading::unavailable(0)));
+        assert_eq!(replay.next_event(), Event::End);
     }
 
     #[test]
@@ -80,9 +99,17 @@ mod tests {
         );
         bytes.extend_from_slice(b"$GPRMC,incomplete");
         let mut replay = Replay::from_bytes(bytes);
-        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
-        assert_eq!(replay.next_speed(), Reading::valid(41));
-        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
-        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
+        assert_eq!(replay.next_event(), Event::Invalid);
+        assert_eq!(replay.next_event(), Event::Speed(Reading::valid(41)));
+        assert_eq!(replay.next_event(), Event::Invalid);
+        assert_eq!(replay.next_event(), Event::End);
+    }
+
+    #[test]
+    fn only_verified_non_rmc_sentences_are_ignored() {
+        let mut replay = Replay::from_bytes(b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*00\r\n".to_vec());
+        assert_eq!(replay.next_event(), Event::Other);
+        assert_eq!(replay.next_event(), Event::Invalid);
+        assert_eq!(replay.next_event(), Event::End);
     }
 }
