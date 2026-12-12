@@ -509,12 +509,14 @@ extern "C" fn rust_main() -> ! {
     for _ in 0..10_000_000 {
         let now = platform.monotonic_ms().unwrap();
         if let Some(expired) = timers.poll(now).unwrap() {
-            if expired.slot != 0 || !expired.rescheduled || timers.next_deadline() != Some(deadline)
+            if expired.slot != 0
+                || !expired.rescheduled
+                || timers.next_deadline() != Ok(Some(deadline))
             {
                 panic!("periodic timer");
             }
             if timers.poll(now).unwrap().map(|timer| timer.slot) != Some(1)
-                || timers.next_deadline().unwrap() <= now
+                || timers.next_deadline().unwrap().unwrap() <= now
             {
                 panic!("one-shot timer");
             }
@@ -525,6 +527,16 @@ extern "C" fn rust_main() -> ! {
     if !reached {
         panic!("timer did not advance");
     }
+    let mut broken = axia_kernel::timers::Timers::<1>::new();
+    broken.arm(0, 100, None).unwrap();
+    broken.poll(10).unwrap();
+    if broken.poll(9) != Err(axia_kernel::timers::TimerError::ClockWentBackwards)
+        || broken.poll(100) != Err(axia_kernel::timers::TimerError::ClockWentBackwards)
+        || broken.next_deadline() != Err(axia_kernel::timers::TimerError::ClockWentBackwards)
+    {
+        panic!("timer clock fault");
+    }
+    write0(b"AXIA: ARMv6 timer clock fault latched OK\n\0");
     let expired = timed_kernel.run_once(&mut platform).unwrap();
     if !expired.rendered
         || !expired.presented

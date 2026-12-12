@@ -380,7 +380,7 @@ fn main() -> ! {
         let mut telemetry_expired = false;
         let mut task_input_delivered = false;
         for _ in 0..2000 {
-            let external = tasks.next_deadline();
+            let external = tasks.next_deadline().expect("task timer clock");
             let step = task_kernel
                 .drive_once_until(&mut platform, external)
                 .expect("task wait");

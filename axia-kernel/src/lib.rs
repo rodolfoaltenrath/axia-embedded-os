@@ -755,23 +755,23 @@ mod tests {
         let mut timers = timers::Timers::<1>::new();
         timers.arm(0, 500, None).unwrap();
         kernel
-            .drive_once_until(&mut platform, timers.next_deadline())
+            .drive_once_until(&mut platform, timers.next_deadline().unwrap())
             .unwrap();
         assert_eq!(platform.deadline, Some(500));
         platform.inner.now = Some(500);
         assert_eq!(timers.poll(500).unwrap().unwrap().slot, 0);
         kernel
-            .drive_once_until(&mut platform, timers.next_deadline())
+            .drive_once_until(&mut platform, timers.next_deadline().unwrap())
             .unwrap();
         assert_eq!(platform.deadline, Some(1000));
         timers.arm(0, 1500, None).unwrap();
         kernel
-            .drive_once_until(&mut platform, timers.next_deadline())
+            .drive_once_until(&mut platform, timers.next_deadline().unwrap())
             .unwrap();
         assert_eq!(platform.deadline, Some(1000));
         platform.inner.now = Some(1000);
         kernel
-            .drive_once_until(&mut platform, timers.next_deadline())
+            .drive_once_until(&mut platform, timers.next_deadline().unwrap())
             .unwrap();
         assert_eq!(platform.deadline, Some(1500));
         platform.inner.remaining = 32;
@@ -783,6 +783,27 @@ mod tests {
                 .waited
         );
         assert_eq!(platform.calls, calls);
+    }
+    #[test]
+    fn timer_clock_failure_prevents_indefinite_wait_until_explicit_recovery() {
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut timers = timers::Timers::<1>::new();
+        timers.arm(0, 100, None).unwrap();
+        assert_eq!(timers.poll(10), Ok(None));
+        assert_eq!(timers.poll(9), Err(timers::TimerError::ClockWentBackwards));
+        let result = timers
+            .next_deadline()
+            .map(|deadline| kernel.drive_once_until(&mut platform, deadline));
+        assert_eq!(result, Err(timers::TimerError::ClockWentBackwards));
+        assert_eq!(platform.calls, 0);
+        let mut replacement = timers::Timers::<1>::new();
+        replacement.arm(0, 20, None).unwrap();
+        kernel
+            .drive_once_until(&mut platform, replacement.next_deadline().unwrap())
+            .unwrap();
+        assert_eq!(platform.deadline, Some(20));
+        assert_eq!(platform.calls, 1);
     }
 
     #[test]

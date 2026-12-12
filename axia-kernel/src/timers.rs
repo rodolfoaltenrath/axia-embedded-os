@@ -9,6 +9,7 @@ pub enum TimerError {
     InvalidSlot,
     ZeroPeriod,
     ClockWentBackwards,
+    ClockUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +33,7 @@ pub struct Expiration {
 pub struct Timers<const N: usize> {
     slots: [Option<Timer>; N],
     last_now: Option<u64>,
+    clock_fault: Option<TimerError>,
 }
 
 impl<const N: usize> Default for Timers<N> {
@@ -45,6 +47,7 @@ impl<const N: usize> Timers<N> {
         Self {
             slots: [None; N],
             last_now: None,
+            clock_fault: None,
         }
     }
 
@@ -57,6 +60,9 @@ impl<const N: usize> Timers<N> {
         deadline_ms: u64,
         period_ms: Option<u64>,
     ) -> Result<(), TimerError> {
+        if let Some(fault) = self.clock_fault {
+            return Err(fault);
+        }
         let timer = self.slots.get_mut(slot).ok_or(TimerError::InvalidSlot)?;
         if period_ms == Some(0) {
             return Err(TimerError::ZeroPeriod);
@@ -69,6 +75,9 @@ impl<const N: usize> Timers<N> {
     }
 
     pub fn cancel(&mut self, slot: usize) -> Result<bool, TimerError> {
+        if let Some(fault) = self.clock_fault {
+            return Err(fault);
+        }
         Ok(self
             .slots
             .get_mut(slot)
@@ -77,14 +86,36 @@ impl<const N: usize> Timers<N> {
             .is_some())
     }
 
-    pub fn next_deadline(&self) -> Option<u64> {
-        self.slots.iter().flatten().map(|t| t.deadline).min()
+    /// A fault is not an empty table and must not be treated as permission to
+    /// wait indefinitely. Recover by constructing a table for a trusted epoch.
+    pub fn next_deadline(&self) -> Result<Option<u64>, TimerError> {
+        if let Some(fault) = self.clock_fault {
+            return Err(fault);
+        }
+        Ok(self.slots.iter().flatten().map(|t| t.deadline).min())
+    }
+
+    /// Report an unavailable clock. Faults latch until a new table is created;
+    /// pending timers cannot be safely translated to a replacement epoch here.
+    pub fn clock_unavailable(&mut self) {
+        if self.clock_fault.is_none() {
+            self.clock_fault = Some(TimerError::ClockUnavailable);
+        }
+    }
+
+    pub fn clock_fault(&self) -> Option<TimerError> {
+        self.clock_fault
     }
 
     /// Return at most one due timer. Repeated calls drain other due slots.
-    /// A backward clock leaves both timers and the high-water mark unchanged.
+    /// A backward clock leaves timers unchanged and latches a fault, even if
+    /// a later timestamp reaches the previous high-water mark.
     pub fn poll(&mut self, now_ms: u64) -> Result<Option<Expiration>, TimerError> {
+        if let Some(fault) = self.clock_fault {
+            return Err(fault);
+        }
         if self.last_now.is_some_and(|last| now_ms < last) {
+            self.clock_fault = Some(TimerError::ClockWentBackwards);
             return Err(TimerError::ClockWentBackwards);
         }
         self.last_now = Some(now_ms);
@@ -131,7 +162,7 @@ mod tests {
         timers.arm(2, 10, Some(5)).unwrap();
         timers.arm(1, 10, None).unwrap();
         timers.arm(0, 12, None).unwrap();
-        assert_eq!(timers.next_deadline(), Some(10));
+        assert_eq!(timers.next_deadline(), Ok(Some(10)));
         assert_eq!(timers.poll(9), Ok(None));
         assert_eq!(
             timers.poll(22).unwrap().unwrap(),
@@ -152,26 +183,47 @@ mod tests {
             }
         );
         assert_eq!(timers.poll(22).unwrap().unwrap().slot, 0);
-        assert_eq!(timers.next_deadline(), Some(25));
+        assert_eq!(timers.next_deadline(), Ok(Some(25)));
         assert_eq!(timers.poll(22), Ok(None));
         assert_eq!(timers.poll(25).unwrap().unwrap().missed, 0);
-        assert_eq!(timers.next_deadline(), Some(30));
+        assert_eq!(timers.next_deadline(), Ok(Some(30)));
     }
 
     #[test]
-    fn rejects_invalid_requests_and_clock_regression_without_losing_timers() {
+    fn rejects_invalid_requests_and_latches_clock_regression() {
         let mut timers = Timers::<1>::new();
         timers.arm(0, 100, Some(10)).unwrap();
         assert_eq!(timers.arm(0, 0, Some(0)), Err(TimerError::ZeroPeriod));
         assert_eq!(timers.arm(1, 0, None), Err(TimerError::InvalidSlot));
         assert_eq!(timers.poll(99), Ok(None));
         assert_eq!(timers.poll(98), Err(TimerError::ClockWentBackwards));
-        assert_eq!(timers.next_deadline(), Some(100));
-        assert_eq!(timers.poll(100).unwrap().unwrap().slot, 0);
-        assert_eq!(timers.cancel(0), Ok(true));
-        assert_eq!(timers.cancel(0), Ok(false));
-        assert_eq!(timers.cancel(1), Err(TimerError::InvalidSlot));
-        assert_eq!(Timers::<0>::new().next_deadline(), None);
+        assert_eq!(timers.clock_fault(), Some(TimerError::ClockWentBackwards));
+        assert_eq!(timers.next_deadline(), Err(TimerError::ClockWentBackwards));
+        assert_eq!(timers.poll(100), Err(TimerError::ClockWentBackwards));
+        assert_eq!(
+            timers.arm(0, 100, None),
+            Err(TimerError::ClockWentBackwards)
+        );
+        assert_eq!(timers.cancel(0), Err(TimerError::ClockWentBackwards));
+        timers.clock_unavailable();
+        assert_eq!(timers.clock_fault(), Some(TimerError::ClockWentBackwards));
+        let mut replacement = Timers::<1>::new();
+        replacement.arm(0, 100, None).unwrap();
+        assert_eq!(replacement.poll(100).unwrap().unwrap().slot, 0);
+        assert_eq!(replacement.cancel(0), Ok(false));
+        assert_eq!(replacement.cancel(1), Err(TimerError::InvalidSlot));
+        assert_eq!(Timers::<0>::new().next_deadline(), Ok(None));
+    }
+
+    #[test]
+    fn unavailable_clock_never_looks_like_an_empty_table() {
+        let mut timers = Timers::<1>::new();
+        timers.arm(0, 100, None).unwrap();
+        timers.clock_unavailable();
+        assert_eq!(timers.clock_fault(), Some(TimerError::ClockUnavailable));
+        assert_eq!(timers.next_deadline(), Err(TimerError::ClockUnavailable));
+        assert_eq!(timers.poll(100), Err(TimerError::ClockUnavailable));
+        assert_eq!(timers.arm(0, 200, None), Err(TimerError::ClockUnavailable));
     }
 
     #[test]
@@ -185,6 +237,6 @@ mod tests {
         let event = timers.poll(u64::MAX).unwrap().unwrap();
         assert_eq!(event.missed, u64::MAX);
         assert!(!event.rescheduled);
-        assert_eq!(timers.next_deadline(), None);
+        assert_eq!(timers.next_deadline(), Ok(None));
     }
 }

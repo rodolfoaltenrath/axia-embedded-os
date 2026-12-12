@@ -1464,7 +1464,10 @@ extern "C" fn rust_main() -> ! {
             }
         }
         platform.sample = Some(selected.sample);
-        let deadline = match (timers.next_deadline(), selected.next_deadline_ms) {
+        let deadline = match (
+            timers.next_deadline().expect("timer clock"),
+            selected.next_deadline_ms,
+        ) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
