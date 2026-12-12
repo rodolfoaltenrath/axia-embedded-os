@@ -756,14 +756,46 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
             panic!("NMEA serial probe timed out");
         }
         let (lost, byte) = cortex_m::interrupt::free(|cs| {
-            (
-                NMEA_LOST.swap(false, Ordering::AcqRel),
-                NMEA_BYTES.borrow(cs).borrow_mut().pop(),
-            )
+            let lost = NMEA_LOST.swap(false, Ordering::AcqRel);
+            let mut queue = NMEA_BYTES.borrow(cs).borrow_mut();
+            let byte = if lost {
+                while queue.pop().is_some() {}
+                None
+            } else {
+                queue.pop()
+            };
+            (lost, byte)
         });
         if lost {
             receiver.input_lost();
-            panic!("NMEA serial overrun");
+            if stage != 1 {
+                panic!("unexpected NMEA serial overrun");
+            }
+            sources
+                .observe(
+                    0,
+                    Update {
+                        speed: Some(Timed {
+                            value: Reading::unavailable(0),
+                            captured_at_ms: now,
+                        }),
+                        ..Update::default()
+                    },
+                    Some(now),
+                )
+                .unwrap();
+            let sample = sources.evaluate(Some(now)).sample;
+            trip.observe(now, sample.data.speed).unwrap();
+            platform.sample = Some(sample);
+            if sample.data.speed.quality != Quality::Unavailable
+                || !loop_kernel.run_once(platform).unwrap().rendered
+                || trip.metrics().distance_tenths.quality != Quality::Stale
+            {
+                panic!("NMEA loss did not invalidate speed and trip");
+            }
+            stage = 2;
+            hprintln!("AXIA: NMEA queue loss OK");
+            continue;
         }
         let event = if let Some((byte, ticks)) = byte {
             let offset = ticks.wrapping_sub(start_ticks);
@@ -806,75 +838,6 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                     }
                     stage = 1;
                     hprintln!("AXIA: NMEA serial speed OK");
-                }
-                (1, ReceiverEvent::Other) => {
-                    let sample = sources.evaluate(Some(now)).sample;
-                    if sample.data.speed != Reading::valid(41)
-                        || sample.captured_at_ms.speed != speed_captured
-                    {
-                        panic!("other NMEA sentence changed speed");
-                    }
-                    stage = 2;
-                    hprintln!("AXIA: NMEA serial other OK");
-                }
-                (2, ReceiverEvent::Rejected(axia_telemetry::nmea::Error::Checksum)) => {
-                    sources
-                        .observe(
-                            0,
-                            Update {
-                                speed: Some(Timed {
-                                    value: Reading::unavailable(0),
-                                    captured_at_ms: now,
-                                }),
-                                ..Update::default()
-                            },
-                            Some(now),
-                        )
-                        .unwrap();
-                    let sample = sources.evaluate(Some(now)).sample;
-                    trip.observe(now, sample.data.speed).unwrap();
-                    platform.sample = Some(sample);
-                    if !loop_kernel.run_once(platform).unwrap().rendered
-                        || sample.data.speed.quality != Quality::Unavailable
-                    {
-                        panic!("bad NMEA did not invalidate speed");
-                    }
-                    stage = 3;
-                    hprintln!("AXIA: NMEA serial checksum loss OK");
-                }
-                (3, ReceiverEvent::Speed { reading, .. })
-                    if reading.quality == Quality::Unavailable =>
-                {
-                    sources
-                        .observe(
-                            0,
-                            Update {
-                                speed: Some(Timed {
-                                    value: reading,
-                                    captured_at_ms: now,
-                                }),
-                                ..Update::default()
-                            },
-                            Some(now),
-                        )
-                        .unwrap();
-                    let sample = sources.evaluate(Some(now)).sample;
-                    trip.observe(now, sample.data.speed).unwrap();
-                    platform.sample = Some(sample);
-                    loop_kernel.run_once(platform).unwrap();
-                    if trip.metrics().distance_tenths.quality != Quality::Stale {
-                        panic!("trip did not record gap");
-                    }
-                    stage = 4;
-                    hprintln!("AXIA: NMEA serial no-fix OK");
-                }
-                (4, ReceiverEvent::FrameTimeout) => {
-                    if NMEA_IRQS.load(Ordering::Acquire) == 0 {
-                        panic!("NMEA RX interrupt was not handled");
-                    }
-                    hprintln!("AXIA: NMEA serial RX IRQ OK");
-                    hprintln!("AXIA: NMEA pending IRQ WFI OK");
-                    hprintln!("AXIA: NMEA serial partial timeout OK");
                     cortex_m::interrupt::free(|cs| {
                         let mut queue = NMEA_BYTES.borrow(cs).borrow_mut();
                         if !queue.is_empty() {
@@ -900,26 +863,73 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                             panic!("NMEA queue saturation did not signal loss");
                         }
                     }
-                    cortex_m::interrupt::free(|cs| {
-                        let mut queue = NMEA_BYTES.borrow(cs).borrow_mut();
-                        while queue.pop().is_some() {}
-                        NMEA_LOST.store(false, Ordering::Release);
-                    });
-                    receiver.input_lost();
-                    if sources
-                        .evaluate(platform.monotonic_ms())
-                        .sample
-                        .data
-                        .speed
-                        .quality
-                        != Quality::Unavailable
+                    continue;
+                }
+                (2, ReceiverEvent::Speed { reading, .. }) if reading == Reading::valid(41) => {
+                    sources
+                        .observe(
+                            0,
+                            Update {
+                                speed: Some(Timed {
+                                    value: reading,
+                                    captured_at_ms: now,
+                                }),
+                                ..Update::default()
+                            },
+                            Some(now),
+                        )
+                        .unwrap();
+                    let sample = sources.evaluate(Some(now)).sample;
+                    speed_captured = sample.captured_at_ms.speed;
+                    trip.observe(now, sample.data.speed).unwrap();
+                    platform.sample = Some(sample);
+                    if sample.data.speed != Reading::valid(41)
+                        || !loop_kernel.run_once(platform).unwrap().rendered
+                        || trip.metrics().distance_tenths.quality != Quality::Stale
                     {
-                        panic!("NMEA speed unexpectedly available after loss");
+                        panic!("NMEA recovery did not preserve trip gap");
+                    }
+                    stage = 3;
+                    hprintln!("AXIA: NMEA serial recovery OK");
+                }
+                (3, ReceiverEvent::Other) => {
+                    let sample = sources.evaluate(Some(now)).sample;
+                    if sample.data.speed != Reading::valid(41)
+                        || sample.captured_at_ms.speed != speed_captured
+                    {
+                        panic!("other NMEA sentence changed speed");
+                    }
+                    stage = 4;
+                    hprintln!("AXIA: NMEA serial other OK");
+                }
+                (4, ReceiverEvent::Rejected(axia_telemetry::nmea::Error::Checksum)) => {
+                    sources
+                        .observe(
+                            0,
+                            Update {
+                                speed: Some(Timed {
+                                    value: Reading::unavailable(0),
+                                    captured_at_ms: now,
+                                }),
+                                ..Update::default()
+                            },
+                            Some(now),
+                        )
+                        .unwrap();
+                    let sample = sources.evaluate(Some(now)).sample;
+                    trip.observe(now, sample.data.speed).unwrap();
+                    platform.sample = Some(sample);
+                    if !loop_kernel.run_once(platform).unwrap().rendered
+                        || sample.data.speed.quality != Quality::Unavailable
+                    {
+                        panic!("bad NMEA did not invalidate speed");
                     }
                     stage = 5;
-                    hprintln!("AXIA: NMEA queue loss OK");
+                    hprintln!("AXIA: NMEA serial checksum loss OK");
                 }
-                (5, ReceiverEvent::Speed { reading, .. }) if reading == Reading::valid(41) => {
+                (5, ReceiverEvent::Speed { reading, .. })
+                    if reading.quality == Quality::Unavailable =>
+                {
                     sources
                         .observe(
                             0,
@@ -936,17 +946,25 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                     let sample = sources.evaluate(Some(now)).sample;
                     trip.observe(now, sample.data.speed).unwrap();
                     platform.sample = Some(sample);
-                    if !loop_kernel.run_once(platform).unwrap().rendered
-                        || trip.metrics().distance_tenths.quality != Quality::Stale
-                    {
-                        panic!("NMEA recovery did not preserve trip gap");
+                    loop_kernel.run_once(platform).unwrap();
+                    if trip.metrics().distance_tenths.quality != Quality::Stale {
+                        panic!("trip did not record gap");
                     }
+                    stage = 6;
+                    hprintln!("AXIA: NMEA serial no-fix OK");
+                }
+                (6, ReceiverEvent::FrameTimeout) => {
+                    if NMEA_IRQS.load(Ordering::Acquire) == 0 {
+                        panic!("NMEA RX interrupt was not handled");
+                    }
+                    hprintln!("AXIA: NMEA serial RX IRQ OK");
+                    hprintln!("AXIA: NMEA pending IRQ WFI OK");
+                    hprintln!("AXIA: NMEA serial partial timeout OK");
                     cortex_m::interrupt::free(|_| unsafe {
                         core::ptr::write_volatile(CTRL, 0);
                         core::ptr::write_volatile(NVIC_DISABLE, 1);
                         core::ptr::write_volatile(NVIC_CLEAR, 1);
                     });
-                    hprintln!("AXIA: NMEA serial recovery OK");
                     return;
                 }
                 _ => panic!("unexpected NMEA serial event"),
