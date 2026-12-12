@@ -557,6 +557,10 @@ impl Platform for DisplayPlatform<'_> {
                     b'1' | b'2' | b'3' | b'[' | b']' | b'n' | b'N' | b'k' | b'K' | b'v' | b'V'
                 )
             {
+                #[cfg(feature = "qemu-display-probe")]
+                if data == b't' {
+                    self.force_pending = true;
+                }
                 continue;
             }
             match data {
@@ -1030,6 +1034,7 @@ fn clock_fault_mode(
     });
     write0(b"AXIA: QEMU clock fault mode\n\0");
     let mut announced = false;
+    let mut viewport_report = None;
     loop {
         if core::mem::take(&mut platform.viewport_toggle) {
             *inset = !*inset;
@@ -1038,12 +1043,20 @@ fn clock_fault_mode(
             } else {
                 Rect::new(0, 0, WIDTH as u32, HEIGHT as u32)
             });
+            viewport_report = Some(*inset);
         }
         platform.control_pending = false;
         let iteration = kernel.run_once(platform).unwrap();
         if !announced {
             announced = true;
             write0(b"AXIA: QEMU clock fault interface ready\n\0");
+        }
+        if iteration.presented {
+            match viewport_report.take() {
+                Some(true) => write0(b"AXIA: QEMU viewport inset\n\0"),
+                Some(false) => write0(b"AXIA: QEMU viewport full\n\0"),
+                None => {}
+            }
         }
         if iteration.presented && iteration.inputs > 0 {
             match kernel.screen() {
@@ -1062,7 +1075,24 @@ fn clock_fault_mode(
                 && core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
             {
                 #[cfg(feature = "qemu-display-probe")]
-                write0(b"AXIA: QEMU clock fault idle\n\0");
+                {
+                    if core::mem::take(&mut platform.force_pending) {
+                        // Test the masked empty-check/WFI window using QEMU's
+                        // PL011 loopback to make a receive interrupt pending.
+                        core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x381);
+                        core::ptr::write_volatile(UART_DATA as *mut u32, u32::from(b'2'));
+                        core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
+                        if core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
+                            || core::ptr::read_volatile(IRQ_PENDING_2 as *const u32)
+                                & (1 << (57 - 32))
+                                == 0
+                        {
+                            panic!("forced clock-fault UART interrupt");
+                        }
+                        write0(b"AXIA: QEMU clock fault pending UART IRQ\n\0");
+                    }
+                    write0(b"AXIA: QEMU clock fault idle\n\0");
+                }
                 asm!("wfi", options(nostack));
             }
         });

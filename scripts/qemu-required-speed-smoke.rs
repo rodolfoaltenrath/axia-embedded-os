@@ -336,11 +336,43 @@ fn main() -> Result<()> {
         return Err("reset não deve ser confirmado sem relógio confiável".into());
     }
     let engine_count = guest.check()?.matches(engine).count();
-    serial.write_all(b"2")?;
+    serial.write_all(b"t")?;
+    guest.wait_marker("AXIA: QEMU clock fault pending UART IRQ\n", 0)?;
     guest.wait_marker(engine, engine_count)?;
     wait_frame(&mut guest, &mut monitor, |pixels| pixels != unavailable)?;
     let home_count = guest.check()?.matches(home).count();
     serial.write_all(b"1")?;
+    guest.wait_marker(home, home_count)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels == unavailable)?;
+    let home_count = guest.check()?.matches(home).count();
+    serial.write_all(b"k")?;
+    guest.wait_marker(home, home_count)?;
+    let high_fault = wait_frame(&mut guest, &mut monitor, |pixels| {
+        title_sum(pixels) > title_sum(&unavailable)
+    })?;
+    let inset_count = guest
+        .check()?
+        .matches("AXIA: QEMU viewport inset\n")
+        .count();
+    serial.write_all(b"v")?;
+    guest.wait_marker("AXIA: QEMU viewport inset\n", inset_count)?;
+    let fault_inset = wait_frame(&mut guest, &mut monitor, |pixels| {
+        pixels[marker_offset..marker_offset + 3] == [0, 0, 0] && pixels != high_fault
+    })?;
+    let engine_count = guest.check()?.matches(engine).count();
+    serial.write_all(b"2")?;
+    guest.wait_marker(engine, engine_count)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels != fault_inset)?;
+    let home_count = guest.check()?.matches(home).count();
+    serial.write_all(b"1")?;
+    guest.wait_marker(home, home_count)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels == fault_inset)?;
+    let full_count = guest.check()?.matches("AXIA: QEMU viewport full\n").count();
+    serial.write_all(b"v")?;
+    guest.wait_marker("AXIA: QEMU viewport full\n", full_count)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels == high_fault)?;
+    let home_count = guest.check()?.matches(home).count();
+    serial.write_all(b"k")?;
     guest.wait_marker(home, home_count)?;
     wait_frame(&mut guest, &mut monitor, |pixels| pixels == unavailable)?;
     println!("AXIA: viewport, contrast, telemetry, input loss and clock fault mode OK");
