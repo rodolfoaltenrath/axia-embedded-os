@@ -303,6 +303,10 @@ def main():
             first.wait(b"AXIA: QEMU dashboard checkpoint empty")
             if not first.service.sync_started.wait(timeout=15):
                 raise TimeoutError("sincronização não foi iniciada")
+            first.input.sendall(b"v")
+            first.wait(b"AXIA: QEMU viewport inset", timeout=1.5)
+            first.input.sendall(b"v")
+            first.wait(b"AXIA: QEMU viewport full", timeout=1.5)
             first.input.sendall(b"3")
             first.wait(b"AXIA: QEMU screen trip", timeout=1.5)
             first.input.sendall(b"r")

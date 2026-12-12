@@ -152,6 +152,22 @@ def main():
                     # before WFI, with the IRQ already pending and masked.
                     print("AXIA: QEMU serial navigation and theme OK")
                     if args.probe:
+                        input_conn.sendall(b"v")
+                        wait_for_marker(b"AXIA: QEMU viewport inset\n")
+                        inset_home = wait_for_pixels(home, False)
+                        # The original red marker is outside the inset and must
+                        # be cleared when the viewport changes.
+                        offset = (71 * 480 + 14) * 3
+                        if inset_home[offset:offset + 3] != b"\x00\x00\x00":
+                            raise RuntimeError("área fora do viewport não foi limpa")
+                        wait_for_screen(b"2", "engine")
+                        wait_for_pixels(inset_home, False)
+                        wait_for_screen(b"1", "home")
+                        wait_for_pixels(inset_home, True)
+                        input_conn.sendall(b"v")
+                        wait_for_marker(b"AXIA: QEMU viewport full\n")
+                        wait_for_pixels(home, True)
+                        print("AXIA: QEMU viewport change, navigation and restoration OK")
                         with open(log_path, "rb") as reader:
                             if b"AXIA: QEMU partial copy boundaries OK" not in reader.read():
                                 raise RuntimeError("prova dos limites da cópia parcial não foi executada")

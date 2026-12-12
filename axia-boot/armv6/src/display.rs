@@ -539,6 +539,7 @@ struct DisplayPlatform<'a> {
     backup_speed: bool,
     invalid_primary_speed: bool,
     source_change: bool,
+    viewport_toggle: bool,
     control_pending: bool,
     #[cfg(feature = "qemu-display-probe")]
     partial_reported: bool,
@@ -565,6 +566,12 @@ impl Platform for DisplayPlatform<'_> {
                 b'[' => return Some(Input::Previous),
                 b']' => return Some(Input::Next),
                 b'n' | b'N' => return Some(Input::ToggleTheme),
+                b'v' | b'V' => {
+                    // Preserve toggle parity if several bytes are drained in
+                    // one kernel iteration before the outer loop handles them.
+                    self.viewport_toggle = !self.viewport_toggle;
+                    self.control_pending = true;
+                }
                 b's' | b'S' => {
                     self.paused = !self.paused;
                     self.control_pending = true;
@@ -1069,6 +1076,7 @@ extern "C" fn rust_main() -> ! {
         backup_speed: true,
         invalid_primary_speed: false,
         source_change: false,
+        viewport_toggle: false,
         control_pending: false,
         #[cfg(feature = "qemu-display-probe")]
         partial_reported: false,
@@ -1101,6 +1109,8 @@ extern "C" fn rust_main() -> ! {
         .unwrap();
     write0(b"AXIA: QEMU raspi0 display ready\n\0");
     let mut sampling = true;
+    let mut inset_viewport = false;
+    let mut viewport_report = None;
     let mut reported_drops = 0;
     let mut startup_history = Some(startup_history);
     let mut startup_permits = 0u8;
@@ -1126,6 +1136,15 @@ extern "C" fn rust_main() -> ! {
             write0(b"AXIA: QEMU UART input lost\n\0");
         }
         let now = platform.clock.sample().expect("QEMU clock").1;
+        if core::mem::take(&mut platform.viewport_toggle) {
+            inset_viewport = !inset_viewport;
+            kernel.set_viewport(if inset_viewport {
+                Rect::new(48, 27, 384, 218)
+            } else {
+                Rect::new(0, 0, WIDTH as u32, HEIGHT as u32)
+            });
+            viewport_report = Some(inset_viewport);
+        }
         if sampling == platform.paused {
             sampling = !platform.paused;
             if sampling {
@@ -1434,6 +1453,13 @@ extern "C" fn rust_main() -> ! {
             deadline
         };
         let result = kernel.drive_once_until(&mut platform, deadline).unwrap();
+        if result.iteration.presented {
+            match viewport_report.take() {
+                Some(true) => write0(b"AXIA: QEMU viewport inset\n\0"),
+                Some(false) => write0(b"AXIA: QEMU viewport full\n\0"),
+                None => {}
+            }
+        }
         let now = platform.clock.sample().map(|(_, ms)| ms);
         report_supervision(&mut supervision, 0, now);
         if let Some(supervisor) = supervision.as_mut() {
