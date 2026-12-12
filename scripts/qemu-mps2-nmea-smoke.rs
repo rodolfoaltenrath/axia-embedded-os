@@ -123,14 +123,18 @@ fn main() -> Result<()> {
     guest.wait_for("AXIA: NMEA serial recovery OK")?;
     guest.send(b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n")?;
     guest.wait_for("AXIA: NMEA serial other OK")?;
-    guest.send(b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*00\r\n")?;
-    guest.wait_for("AXIA: NMEA serial checksum loss OK")?;
-    guest.send(b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n")?;
-    guest.wait_for("AXIA: NMEA serial no-fix OK")?;
     guest.send(b"$GPRMC,123519")?;
     guest.wait_for("AXIA: NMEA serial RX IRQ OK")?;
     guest.wait_for("AXIA: NMEA pending IRQ WFI OK")?;
     guest.wait_for("AXIA: NMEA serial partial timeout OK")?;
+    guest.send(b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n")?;
+    guest.wait_for("AXIA: NMEA timeout recovery OK")?;
+    guest.send(b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*00\r\n")?;
+    guest.wait_for("AXIA: NMEA serial checksum loss OK")?;
+    guest.send(b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n")?;
+    guest.wait_for("AXIA: NMEA checksum recovery OK")?;
+    guest.send(b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n")?;
+    guest.wait_for("AXIA: NMEA serial no-fix OK")?;
     guest.wait_for("AXIA: timer deadline OK; telemetry expired OK; idle OK")?;
     let until = Instant::now() + Duration::from_secs(5);
     loop {
