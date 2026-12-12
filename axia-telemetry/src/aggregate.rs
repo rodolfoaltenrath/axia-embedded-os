@@ -48,6 +48,15 @@ pub struct Aggregator {
     data: Telemetry,
     captured_at_ms: CaptureTimes,
     last_now_ms: Option<u64>,
+    pending_clock_error: bool,
+}
+
+/// A complete aggregate and whether a clock failure occurred since the last
+/// snapshot. The caller must deliver the sample even when the flag is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub sample: Sample,
+    pub clock_error: bool,
 }
 
 impl Aggregator {
@@ -58,6 +67,8 @@ impl Aggregator {
     /// Reject missing/regressing clocks, future times and duplicate or older
     /// captures. A conflicting duplicate invalidates the affected field until
     /// a newer capture; older or identical duplicates leave it unchanged.
+    /// A clock failure invalidates all fields and is reported by the next
+    /// snapshot, even if the clock recovers before it is taken.
     pub fn merge(&mut self, update: Update, now_ms: Option<u64>) -> MergeResult {
         let usable_now = match (self.last_now_ms, now_ms) {
             (_, None) => None,
@@ -67,6 +78,10 @@ impl Aggregator {
                 Some(now)
             }
         };
+        if usable_now.is_none() {
+            self.invalidate();
+            self.pending_clock_error = true;
+        }
         let mut result = MergeResult::default();
         fn accept<T>(item: &Timed<T>, old: Option<u64>, now: Option<u64>) -> bool {
             matches!(now, Some(now) if item.captured_at_ms <= now)
@@ -156,11 +171,39 @@ impl Aggregator {
         result
     }
 
-    pub fn snapshot(&self) -> Sample {
-        Sample {
-            data: self.data,
-            captured_at_ms: self.captured_at_ms,
+    fn invalidate(&mut self) {
+        self.data.speed.quality = Quality::Unavailable;
+        self.data.rpm.quality = Quality::Unavailable;
+        self.data.engine_temp.quality = Quality::Unavailable;
+        self.data.voltage_tenths.quality = Quality::Unavailable;
+        self.data.outside_temp.quality = Quality::Unavailable;
+        self.data.distance_tenths.quality = Quality::Unavailable;
+        self.data.elapsed_seconds.quality = Quality::Unavailable;
+        self.data.average_tenths.quality = Quality::Unavailable;
+        self.data.clock_quality = Quality::Unavailable;
+        self.data.status = Status::Unavailable;
+    }
+
+    /// Consume a pending fault and return the complete aggregate. If a clock
+    /// failure is pending, intervening captures are invalidated as well; new
+    /// captures are required after this snapshot. Callers must serialize access.
+    pub fn evaluate(&mut self) -> Snapshot {
+        let clock_error = core::mem::take(&mut self.pending_clock_error);
+        if clock_error {
+            self.invalidate();
         }
+        Snapshot {
+            sample: Sample {
+                data: self.data,
+                captured_at_ms: self.captured_at_ms,
+            },
+            clock_error,
+        }
+    }
+
+    /// Convenience form for callers that only need the complete sample.
+    pub fn snapshot(&mut self) -> Sample {
+        self.evaluate().sample
     }
 }
 
@@ -229,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_old_duplicate_future_and_untrusted_clock_without_poisoning_state() {
+    fn rejects_old_duplicate_and_future_without_poisoning_state() {
         let mut aggregate = Aggregator::new();
         aggregate.merge(
             Update {
@@ -242,8 +285,6 @@ mod tests {
             (99, 99, Some(101)),
             (50, 100, Some(102)),
             (99, 200, Some(103)),
-            (99, 104, None),
-            (99, 104, Some(99)),
         ] {
             let result = aggregate.merge(
                 Update {
@@ -274,6 +315,74 @@ mod tests {
             1
         );
         assert_eq!(aggregate.snapshot().data.speed, Reading::valid(51));
+    }
+
+    #[test]
+    fn clock_failure_is_reported_after_intervening_updates_and_requires_new_captures() {
+        let mut aggregate = Aggregator::new();
+        aggregate.merge(
+            Update {
+                speed: at(Reading::valid(50), 10),
+                rpm: at(Reading::valid(2000), 10),
+                status: at(Status::Normal, 10),
+                ..Update::default()
+            },
+            Some(10),
+        );
+        assert_eq!(aggregate.snapshot().data.speed, Reading::valid(50));
+        assert_eq!(
+            aggregate.merge(Update::default(), None),
+            MergeResult::default()
+        );
+        assert_eq!(
+            aggregate
+                .merge(
+                    Update {
+                        speed: at(Reading::valid(51), 11),
+                        ..Update::default()
+                    },
+                    Some(11)
+                )
+                .accepted,
+            1
+        );
+        let failed = aggregate.evaluate();
+        assert!(failed.clock_error);
+        assert_eq!(failed.sample.data.speed.quality, Quality::Unavailable);
+        assert_eq!(failed.sample.data.rpm.quality, Quality::Unavailable);
+        assert_eq!(failed.sample.data.status, Status::Unavailable);
+        assert_eq!(failed.sample.captured_at_ms.speed, Some(11));
+        assert!(!aggregate.evaluate().clock_error);
+        assert_eq!(
+            aggregate
+                .merge(
+                    Update {
+                        speed: at(Reading::valid(51), 11),
+                        ..Update::default()
+                    },
+                    Some(11)
+                )
+                .rejected,
+            1
+        );
+        assert_ne!(aggregate.snapshot().data.speed.quality, Quality::Valid);
+        aggregate.merge(
+            Update {
+                speed: at(Reading::valid(52), 12),
+                ..Update::default()
+            },
+            Some(12),
+        );
+        assert_eq!(aggregate.snapshot().data.speed, Reading::valid(52));
+        assert_eq!(
+            aggregate.merge(Update::default(), Some(11)),
+            MergeResult::default()
+        );
+        assert!(aggregate.evaluate().clock_error);
+        assert_eq!(
+            aggregate.snapshot().data.speed.quality,
+            Quality::Unavailable
+        );
     }
 
     #[test]

@@ -1134,6 +1134,43 @@ mod tests {
         assert_eq!(final_expiry.next_telemetry_deadline_ms, None);
     }
     #[test]
+    fn aggregated_clock_failure_survives_until_the_kernel_receives_it() {
+        use axia_telemetry::aggregate::{Aggregator, Timed, Update};
+        let speed = |at| Update {
+            speed: Some(Timed {
+                value: Reading::valid(42),
+                captured_at_ms: at,
+            }),
+            ..Update::default()
+        };
+        let mut aggregate = Aggregator::new();
+        aggregate.merge(speed(1), Some(1));
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: Some(aggregate.snapshot()),
+            now: Some(1),
+        };
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        kernel.run_once(&mut platform).unwrap();
+        let normal = platform.pixels;
+        aggregate.merge(Update::default(), None);
+        aggregate.merge(speed(2), Some(2));
+        let failed = aggregate.evaluate();
+        assert!(failed.clock_error);
+        platform.sample = Some(failed.sample);
+        platform.now = Some(2);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_ne!(platform.pixels, normal);
+        aggregate.merge(speed(3), Some(3));
+        platform.sample = Some(aggregate.snapshot());
+        platform.now = Some(3);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(platform.pixels, normal);
+    }
+    #[test]
     fn aggregated_source_updates_keep_independent_kernel_deadlines() {
         use axia_telemetry::aggregate::{Aggregator, Timed, Update};
         let mut sources = Aggregator::new();
