@@ -10,6 +10,19 @@ Controles: arraste com o botão esquerdo do mouse dentro da área da interface e
 
 A tecla F alterna uma prévia com margens de 10% em cada lado da área configurada e retorna à área original. Isso permite experimentar tamanhos de área visível sem reiniciar o simulador; um arrasto em andamento é cancelado ao mudar a área. A prévia não calibra nem identifica a moldura do aparelho real.
 
+Para experimentar uma calibração afim do mouse no simulador, crie um arquivo de texto como este:
+
+```text
+axia-touch-v1
+point 0 0 0 0
+point 479 0 479 0
+point 0 271 0 271
+check 240 136 240 136
+tolerance 1
+```
+
+Execute `cargo run --locked -p axia-simulator -- --touch-calibration arquivo.txt`. As três linhas `point` contêm coordenadas de entrada e pixels de saída; uma ou mais linhas `check` verificam pontos adicionais, com tolerância por eixo em pixels. Comentários começam com `#`. O simulador recusa arquivos inválidos, acima de 8192 bytes ou com verificação reprovada antes de abrir a janela. As coordenadas de entrada são as do mouse na janela, não leituras de um touchscreen físico; a configuração é experimental e não grava nem calibra o GP-430.
+
 A tecla H alterna uma paleta de contraste reforçado. Ela usa as mesmas cores nos modos dia e noite; ao desativá-la, o tema escolhido com N reaparece. A paleta é experimental e ainda precisa ser avaliada no display físico, inclusive quanto ao brilho em ambiente escuro.
 
 Para testar falhas, V interrompe ou recupera a fonte principal simulada de velocidade, I alterna uma leitura principal fora da faixa de demonstração, B ativa ou desativa uma fonte reserva simulada (inicialmente desativada), M alterna os dados simulados de motor e C alterna o relógio. Com a reserva ativa, a velocidade pode continuar disponível quando a principal falha; o estado sinaliza alerta. A interface esconde leituras indisponíveis; os valores e as regras de alerta são simulados. Após uma lacuna de velocidade, distância e média permanecem desatualizadas até R iniciar uma nova viagem. Os limites da demonstração não definem limites para o veículo real.

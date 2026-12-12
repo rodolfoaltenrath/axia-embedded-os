@@ -1,10 +1,11 @@
+mod calibration;
 mod fixtures;
 mod persistence;
 mod platform;
 mod trip_store;
 
 use axia_hal::{
-    touch::{Axis, TouchMapper},
+    touch::{AffineTouchMapper, Axis, TouchMapper},
     Input,
 };
 use axia_kernel::{timers::Timers, Kernel};
@@ -23,6 +24,19 @@ use persistence::Persistence;
 use platform::{gesture_input, DesktopPlatform};
 use std::path::PathBuf;
 use trip_store::FileSlots;
+
+enum PointerMap {
+    Linear(TouchMapper),
+    Affine(AffineTouchMapper),
+}
+impl PointerMap {
+    fn map(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        match self {
+            Self::Linear(mapper) => mapper.map(x, y),
+            Self::Affine(mapper) => mapper.map(x, y),
+        }
+    }
+}
 
 /// Preview a smaller visible region within the user-specified viewport.
 struct ViewportPreview {
@@ -228,6 +242,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let calibration_path =
+        if let Some(index) = args.iter().position(|arg| arg == "--touch-calibration") {
+            if index + 1 >= args.len() {
+                return Err("--touch-calibration exige um arquivo".into());
+            }
+            args.remove(index);
+            Some(PathBuf::from(args.remove(index)))
+        } else {
+            None
+        };
     let viewport = if args.len() == 4 {
         Rect::new(
             args[0].parse()?,
@@ -238,7 +262,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if args.is_empty() {
         Rect::new(0, 0, 480, 272)
     } else {
-        return Err("uso: axia-simulator [--trip-store diretório] [x y largura altura]".into());
+        return Err("uso: axia-simulator [--trip-store diretório] [--touch-calibration arquivo] [x y largura altura]".into());
     };
     if viewport.x < 0
         || viewport.y < 0
@@ -249,6 +273,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("viewport deve estar dentro de 480 × 272".into());
     }
+    let pointer_map = match calibration_path {
+        Some(path) => PointerMap::Affine(calibration::load(&path, Rect::new(0, 0, 480, 272))?),
+        None => PointerMap::Linear(
+            TouchMapper::new(
+                Axis { start: 0, end: 479 },
+                Axis { start: 0, end: 271 },
+                Rect::new(0, 0, 480, 272),
+                false,
+            )
+            .expect("calibração da janela válida"),
+        ),
+    };
     let mut simulation = Simulation::new();
     let mut store = store_path.as_deref().map(FileSlots::open).transpose()?;
     let checkpoint = if let Some(store) = &mut store {
@@ -288,13 +324,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     timers.arm(SAMPLE, 0, Some(1_000)).unwrap();
     timers.arm(CHECKPOINT, 10_000, Some(10_000)).unwrap();
     let mut pointer = PointerGesture::default();
-    let pointer_map = TouchMapper::new(
-        Axis { start: 0, end: 479 },
-        Axis { start: 0, end: 271 },
-        Rect::new(0, 0, 480, 272),
-        false,
-    )
-    .expect("calibração da janela válida");
     let mut reported_dropped_inputs = 0;
     while platform.presenter.is_open() && !platform.presenter.is_key_down(Key::Escape) {
         for key in platform.presenter.get_keys_pressed(KeyRepeat::No) {
@@ -748,7 +777,6 @@ mod tests {
 
     #[test]
     fn skew_calibration_drives_navigation_and_rejects_outside_gestures() {
-        use axia_hal::touch::{AffineTouchMapper, CalibrationPoint};
         #[derive(Default)]
         struct Headless;
         impl platform::Presenter for Headless {
@@ -758,18 +786,8 @@ mod tests {
             }
         }
         let viewport = Rect::new(0, 0, 480, 272);
-        let point = |raw, pixel| CalibrationPoint { raw, pixel };
-        let mapper = AffineTouchMapper::new(
-            [
-                point((100, 200), (0, 0)),
-                point((1100, 300), (479, 0)),
-                point((200, 2200), (0, 271)),
-            ],
-            viewport,
-        )
-        .unwrap();
-        let verification = mapper.verify(&[point((650, 1250), (240, 136))], 0).unwrap();
-        assert_eq!((verification.checked, verification.max_axis_error), (1, 0));
+        let config = "axia-touch-v1\npoint 100 200 0 0\npoint 1100 300 479 0\npoint 200 2200 0 271\ncheck 650 1250 240 136\ntolerance 0\n";
+        let mapper = PointerMap::Affine(calibration::parse(config, viewport).unwrap());
         let mut pointer = PointerGesture::default();
         let mut platform = DesktopPlatform::new(Headless);
         let mut kernel = Kernel::new(viewport);
