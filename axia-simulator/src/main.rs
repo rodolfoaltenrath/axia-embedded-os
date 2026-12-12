@@ -810,6 +810,38 @@ mod tests {
     }
 
     #[test]
+    fn debounced_signal_loss_cancels_swipe_until_a_new_release_and_press() {
+        use axia_hal::button::{Debouncer, State};
+        let viewport = Rect::new(0, 0, 480, 272);
+        let mut input = Debouncer::new(10);
+        let mut pointer = PointerGesture::default();
+        let mut sample = |time, raw, position| {
+            let state = input.sample(Some(time), raw).unwrap();
+            pointer.sample(
+                viewport,
+                state != State::Unknown,
+                state == State::Pressed,
+                position,
+            )
+        };
+        assert!(sample(0, Some(false), Some((350, 130))).is_none());
+        assert!(sample(10, Some(false), Some((350, 130))).is_none());
+        assert!(sample(20, Some(true), Some((350, 130))).is_none());
+        assert!(sample(30, Some(true), Some((350, 130))).is_none());
+        assert!(sample(40, None, None).is_none());
+        assert!(sample(50, Some(true), Some((100, 130))).is_none());
+        assert!(sample(60, Some(false), Some((100, 130))).is_none());
+        assert!(sample(70, Some(false), Some((100, 130))).is_none());
+        assert!(sample(80, Some(true), Some((350, 130))).is_none());
+        assert!(sample(90, Some(true), Some((350, 130))).is_none());
+        assert!(sample(100, Some(false), Some((100, 130))).is_none());
+        assert!(matches!(
+            sample(110, Some(false), Some((100, 130))),
+            Some(axia_ui::Event::Next)
+        ));
+    }
+
+    #[test]
     fn viewport_preview_preserves_custom_bounds_and_handles_small_regions() {
         let base = Rect::new(20, 30, 200, 100);
         let mut preview = ViewportPreview::new(base);

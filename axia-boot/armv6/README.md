@@ -22,6 +22,8 @@ A mensagem `AXIA: ARMv6 retry recovery latch OK` confirma em memória que uma te
 
 `AXIA: ARMv6 affine touch verification OK` compara um ponto independente sintético com duas tolerâncias, aceitando uma e rejeitando a outra; não define uma tolerância para o aparelho.
 
+`AXIA: ARMv6 button stabilization OK` verifica uma sequência sintética de oscilações e perda de sinal em uma entrada digital. A prova não lê um pino físico nem define tempos de estabilização para o aparelho.
+
 ```sh
 cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
 timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6

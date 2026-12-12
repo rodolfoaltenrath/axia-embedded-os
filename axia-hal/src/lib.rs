@@ -1,5 +1,6 @@
 //! Platform contracts; no hardware addresses or concrete drivers.
 #![no_std]
+pub mod button;
 pub mod clock;
 pub mod touch;
 use axia_render::{Framebuffer, Rect};

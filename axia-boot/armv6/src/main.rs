@@ -400,6 +400,21 @@ extern "C" fn rust_main() -> ! {
         panic!("affine touch verification");
     }
     write0(b"AXIA: ARMv6 affine touch verification OK\n\0");
+    use axia_hal::button::{Debouncer, State as ButtonState};
+    let mut button = Debouncer::new(5);
+    if button.sample(Some(0), Some(false)) != Ok(ButtonState::Unknown)
+        || button.next_deadline() != Ok(Some(5))
+        || button.sample(Some(5), Some(false)) != Ok(ButtonState::Released)
+        || button.sample(Some(6), Some(true)) != Ok(ButtonState::Released)
+        || button.sample(Some(9), Some(false)) != Ok(ButtonState::Released)
+        || button.sample(Some(10), Some(true)) != Ok(ButtonState::Released)
+        || button.sample(Some(15), Some(true)) != Ok(ButtonState::Pressed)
+        || button.sample(Some(16), None) != Ok(ButtonState::Unknown)
+        || button.sample(Some(20), Some(true)) != Ok(ButtonState::Unknown)
+    {
+        panic!("button stabilization");
+    }
+    write0(b"AXIA: ARMv6 button stabilization OK\n\0");
     let limits = axia_telemetry::validation::Limits {
         speed: axia_telemetry::validation::Bounds::new(0, 200),
         ..Default::default()
