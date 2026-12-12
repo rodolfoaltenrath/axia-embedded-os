@@ -14,6 +14,9 @@ pub struct FileSlots {
     // Failed writes/syncs may have modified either slot. A later successful
     // sync must cover every write since the last confirmed sync.
     dirty: [bool; 2],
+    // Retain the actual dirty objects so a replaced path cannot be mistaken
+    // for the file whose writes need synchronizing (or reuse its inode).
+    dirty_files: [Option<File>; 2],
 }
 
 impl FileSlots {
@@ -37,6 +40,7 @@ impl FileSlots {
             lock,
             pending: None,
             dirty: [false; 2],
+            dirty_files: [None, None],
         })
     }
 
@@ -146,6 +150,58 @@ impl FileSlots {
         }
         Ok(file)
     }
+
+    fn same_file(left: &File, right: &File) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let left = left.metadata()?;
+            let right = right.metadata()?;
+            Ok(left.dev() == right.dev() && left.ino() == right.ino())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            };
+            let identity = |file: &File| -> io::Result<(u32, u32, u32)> {
+                let mut information = BY_HANDLE_FILE_INFORMATION::default();
+                // SAFETY: the owned file handle and output buffer remain valid.
+                if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) }
+                    == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if information.nFileIndexHigh == 0 && information.nFileIndexLow == 0 {
+                    return Err(io::Error::other("checkpoint file identity unavailable"));
+                }
+                Ok((
+                    information.dwVolumeSerialNumber,
+                    information.nFileIndexHigh,
+                    information.nFileIndexLow,
+                ))
+            };
+            Ok(identity(left)? == identity(right)?)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (left, right);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "checkpoint file identity unavailable",
+            ))
+        }
+    }
+
+    fn ensure_same_file(expected: &File, actual: &File) -> io::Result<()> {
+        if !Self::same_file(expected, actual)? {
+            return Err(io::Error::other(
+                "checkpoint slot replaced before synchronization",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for FileSlots {
@@ -199,7 +255,14 @@ impl Slots for FileSlots {
         // required by the checkpoint protocol even when targeting the other.
         Self::validate_slot(&self.path(1 - slot)?)?;
         Self::validate_slot(&path)?;
-        let mut file = Self::open_checked(&path, true, true)?;
+        // Never recreate an unsynchronized slot: its original object must
+        // still occupy the path before any further write can be accepted.
+        let mut file = Self::open_checked(&path, true, self.dirty_files[slot].is_none())?;
+        if let Some(original) = &self.dirty_files[slot] {
+            Self::ensure_same_file(original, &file)?;
+        } else {
+            self.dirty_files[slot] = Some(file.try_clone()?);
+        }
         // Truncation or writing can modify the slot even when an error occurs.
         self.dirty[slot] = true;
         file.set_len(0)?;
@@ -217,12 +280,18 @@ impl Slots for FileSlots {
         for slot in 0..2 {
             if self.dirty[slot] {
                 Self::validate_slot(&self.path(slot)?)?;
-                Self::open_checked(&self.path(slot)?, true, false)?.sync_all()?;
+                let file = Self::open_checked(&self.path(slot)?, true, false)?;
+                let original = self.dirty_files[slot]
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("missing dirty checkpoint handle"))?;
+                Self::ensure_same_file(original, &file)?;
+                file.sync_all()?;
             }
         }
         #[cfg(unix)]
         File::open(&self.directory)?.sync_all()?;
         self.dirty = [false; 2];
+        self.dirty_files = [None, None];
         Ok(())
     }
 }
@@ -387,17 +456,43 @@ mod tests {
         // Model a prior operation ending without a successful sync.
         drop(store.pending.take());
         let first = directory.0.join("trip-0.axtr");
+        let backup = directory.0.join("original.axtr");
         store.write(1, &bytes).unwrap();
-        fs::remove_file(&first).unwrap();
+        fs::rename(&first, &backup).unwrap();
         fs::create_dir(&first).unwrap();
         // Syncing only the new slot would incorrectly succeed here.
         assert!(store.sync().is_err());
         assert_eq!(store.dirty, [true, true]);
         fs::remove_dir(&first).unwrap();
-        fs::write(&first, bytes).unwrap();
+        fs::rename(&backup, &first).unwrap();
         store.write(1, &bytes).unwrap();
         store.sync().unwrap();
         assert_eq!(store.dirty, [false, false]);
+    }
+
+    #[test]
+    fn replacement_of_dirty_regular_slot_cannot_be_confirmed_or_truncated() {
+        let directory = TestDirectory::new();
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        let first = directory.0.join("trip-0.axtr");
+        let backup = directory.0.join("original.axtr");
+        let bytes = [0x42; RECORD_SIZE];
+        let replacement = [0x77; RECORD_SIZE];
+        store.write(0, &bytes).unwrap();
+        fs::rename(&first, &backup).unwrap();
+        fs::write(&first, replacement).unwrap();
+        assert!(store.sync().is_err());
+        assert_eq!(store.dirty, [true, false]);
+        assert!(store.write(0, &[0x99; RECORD_SIZE]).is_err());
+        assert_eq!(fs::read(&first).unwrap(), replacement);
+        store.write(1, &bytes).unwrap();
+        assert!(store.sync().is_err());
+        fs::remove_file(&first).unwrap();
+        fs::rename(&backup, &first).unwrap();
+        store.write(1, &bytes).unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.dirty, [false, false]);
+        assert_eq!(fs::read(&first).unwrap(), bytes);
     }
 
     #[cfg(unix)]
@@ -487,9 +582,12 @@ mod tests {
         store.write(1, &bytes).unwrap();
         assert_eq!(store.sync().unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(store.dirty, [true, true]);
-        store.write(0, &bytes).unwrap();
-        store.sync().unwrap();
-        assert_eq!(store.dirty, [false, false]);
+        assert!(store.write(0, &bytes).is_err());
+        assert!(!directory.0.join("trip-0.axtr").exists());
+        drop(store);
+        let mut reopened = FileSlots::open(&directory.0).unwrap();
+        reopened.write(0, &bytes).unwrap();
+        reopened.sync().unwrap();
     }
 
     #[test]

@@ -105,6 +105,8 @@ O protocolo pressupõe que uma falha de escrita ou sincronização não danifiqu
 
 O backend do simulador verifica os dois caminhos antes de truncar e valida o arquivo efetivamente aberto antes de ler, truncar ou sincronizar. Em Unix, a abertura não segue o último componente se for link simbólico e não bloqueia em FIFO; a verificação do descritor rejeita arquivos não regulares e múltiplos links físicos. Um teste em Rust substitui o caminho após a checagem e verifica a rejeição. No Windows, a contagem de links do handle é consultada usando [`GetFileInformationByHandle`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle); erro ou contagem desconhecida impede a operação. O teste Windows foi compilado, mas ainda precisa ser executado nessa plataforma. Isso não impede toda alteração concorrente: diretórios podem ser substituídos, um arquivo regular diferente pode ocupar o caminho e novos links podem surgir após a verificação. O diretório deve ser dedicado e não ser alterado por processos externos durante o uso.
 
+Enquanto há escritas sem sincronização confirmada, o backend conserva um handle para cada arquivo alterado e compara sua identidade com o arquivo aberto no caminho, tanto antes de regravá-lo quanto antes de confirmar o sync. Uma substituição ou ausência impede a confirmação; restaurar o arquivo original permite repetir a operação. Fechar e reabrir o backend exige carregar novamente os checkpoints antes de escrever. O teste cobre substituição por outro arquivo regular e desaparecimento. A identidade não detecta alteração do conteúdo no mesmo arquivo nem elimina trocas após a comparação; o diretório continua exigindo uso exclusivo por processos cooperantes.
+
 
 
 ## Próxima etapa do núcleo
