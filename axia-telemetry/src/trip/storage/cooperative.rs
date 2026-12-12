@@ -24,11 +24,12 @@ pub enum Response {
 pub trait AsyncSlots {
     type Error;
     /// True only when there is no outstanding operation or delayed response
-    /// that could be confused with a subsequent request. Must be true after
-    /// every successful `poll`, and checked after an error before reuse.
-    /// This concerns transport sequencing, not storage durability. If false,
-    /// the owner must reinitialize the transport and reload both slots. This
-    /// query must not block or perform I/O.
+    /// that could be confused with a subsequent request. Must be false after
+    /// a successful `begin` and while `poll` returns `Pending`, and true after
+    /// a successful `poll`. Checked after an error before reuse.
+    /// This concerns transport sequencing, not storage durability. If false
+    /// after an error, the owner must reinitialize the transport and reload
+    /// both slots. This query must not block or perform I/O.
     fn is_synchronized(&self) -> bool;
     /// Start one operation. There is at most one outstanding operation.
     fn begin(&mut self, request: Request, now_ms: u64) -> Result<(), Self::Error>;
@@ -47,6 +48,34 @@ pub enum BeginError {
 pub enum Failure<E> {
     Storage(Error<E>),
     Protocol,
+}
+
+fn begin_operation<S: AsyncSlots>(
+    slots: &mut S,
+    request: Request,
+    now: u64,
+) -> Result<(), Failure<S::Error>> {
+    slots
+        .begin(request, now)
+        .map_err(|e| Failure::Storage(Error::Io(e)))?;
+    if slots.is_synchronized() {
+        Err(Failure::Protocol)
+    } else {
+        Ok(())
+    }
+}
+
+fn poll_operation<S: AsyncSlots>(
+    slots: &mut S,
+    now: u64,
+) -> Result<Option<Response>, Failure<S::Error>> {
+    match slots.poll(now) {
+        Poll::Pending if !slots.is_synchronized() => Ok(None),
+        Poll::Pending => Err(Failure::Protocol),
+        Poll::Ready(Ok(response)) if slots.is_synchronized() => Ok(Some(response)),
+        Poll::Ready(Ok(_)) => Err(Failure::Protocol),
+        Poll::Ready(Err(error)) => Err(Failure::Storage(Error::Io(error))),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -190,26 +219,19 @@ impl Loader {
         now_ms: u64,
     ) -> Poll<Result<Option<Checkpoint>, Failure<S::Error>>> {
         let result = match self.phase {
-            LoadPhase::Start0 => slots
-                .begin(Request::Read(0), now_ms)
-                .map(|()| {
-                    self.phase = LoadPhase::Read0;
-                    None
-                })
-                .map_err(|e| Failure::Storage(Error::Io(e))),
-            LoadPhase::Start1 => slots
-                .begin(Request::Read(1), now_ms)
-                .map(|()| {
-                    self.phase = LoadPhase::Read1;
-                    None
-                })
-                .map_err(|e| Failure::Storage(Error::Io(e))),
-            LoadPhase::Read0 | LoadPhase::Read1 => match slots.poll(now_ms) {
-                Poll::Pending => Ok(None),
-                Poll::Ready(Err(e)) => Err(Failure::Storage(Error::Io(e))),
-                Poll::Ready(Ok(_)) if !slots.is_synchronized() => Err(Failure::Protocol),
-                Poll::Ready(Ok(Response::Done)) => Err(Failure::Protocol),
-                Poll::Ready(Ok(Response::Read(data))) => {
+            LoadPhase::Start0 => begin_operation(slots, Request::Read(0), now_ms).map(|()| {
+                self.phase = LoadPhase::Read0;
+                None
+            }),
+            LoadPhase::Start1 => begin_operation(slots, Request::Read(1), now_ms).map(|()| {
+                self.phase = LoadPhase::Read1;
+                None
+            }),
+            LoadPhase::Read0 | LoadPhase::Read1 => match poll_operation(slots, now_ms) {
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+                Ok(Some(Response::Done)) => Err(Failure::Protocol),
+                Ok(Some(Response::Read(data))) => {
                     let decoded = decode(&data);
                     if matches!(decoded, Decoded::Unsupported) {
                         Err(Failure::Storage(Error::UnsupportedVersion))
@@ -348,29 +370,12 @@ fn advance<S: AsyncSlots>(
     slots: &mut S,
     now: u64,
 ) -> Result<Option<Checkpoint>, Failure<S::Error>> {
-    fn begin<S: AsyncSlots>(
-        slots: &mut S,
-        request: Request,
-        now: u64,
-    ) -> Result<(), Failure<S::Error>> {
-        slots
-            .begin(request, now)
-            .map_err(|error| Failure::Storage(Error::Io(error)))
-    }
-    fn poll<S: AsyncSlots>(slots: &mut S, now: u64) -> Result<Option<Response>, Failure<S::Error>> {
-        match slots.poll(now) {
-            Poll::Pending => Ok(None),
-            Poll::Ready(Ok(response)) if slots.is_synchronized() => Ok(Some(response)),
-            Poll::Ready(Ok(_)) => Err(Failure::Protocol),
-            Poll::Ready(Err(error)) => Err(Failure::Storage(Error::Io(error))),
-        }
-    }
     match save.phase {
         Phase::StartRead0 => {
-            begin(slots, Request::Read(0), now)?;
+            begin_operation(slots, Request::Read(0), now)?;
             save.phase = Phase::Read0;
         }
-        Phase::Read0 => match poll(slots, now)? {
+        Phase::Read0 => match poll_operation(slots, now)? {
             None => {}
             Some(Response::Read(data)) => {
                 if matches!(decode(&data), Decoded::Unsupported) {
@@ -382,10 +387,10 @@ fn advance<S: AsyncSlots>(
             Some(_) => return Err(Failure::Protocol),
         },
         Phase::StartRead1 => {
-            begin(slots, Request::Read(1), now)?;
+            begin_operation(slots, Request::Read(1), now)?;
             save.phase = Phase::Read1;
         }
-        Phase::Read1 => match poll(slots, now)? {
+        Phase::Read1 => match poll_operation(slots, now)? {
             None => {}
             Some(Response::Read(data)) => {
                 save.records[1] = data;
@@ -413,23 +418,23 @@ fn advance<S: AsyncSlots>(
             Some(_) => return Err(Failure::Protocol),
         },
         Phase::StartWrite => {
-            begin(
+            begin_operation(
                 slots,
                 Request::Write(save.target, encode(save.state, save.generation)),
                 now,
             )?;
             save.phase = Phase::Write;
         }
-        Phase::Write => match poll(slots, now)? {
+        Phase::Write => match poll_operation(slots, now)? {
             None => {}
             Some(Response::Done) => save.phase = Phase::StartSync,
             Some(_) => return Err(Failure::Protocol),
         },
         Phase::StartSync => {
-            begin(slots, Request::Sync, now)?;
+            begin_operation(slots, Request::Sync, now)?;
             save.phase = Phase::Sync;
         }
-        Phase::Sync => match poll(slots, now)? {
+        Phase::Sync => match poll_operation(slots, now)? {
             None => {}
             Some(Response::Done) => {
                 return Ok(Some(Checkpoint {
@@ -740,6 +745,81 @@ mod tests {
             assert_eq!(result, Err(Failure::Protocol));
             assert!(loader.poll(&mut backend, 1).is_pending());
             assert_eq!(backend.count, fail_at);
+        }
+    }
+
+    #[test]
+    fn vanished_operation_is_a_protocol_fault_instead_of_an_endless_wait() {
+        struct Vanishing {
+            pending: Option<Request>,
+            count: usize,
+            fail_at: usize,
+            fail_on_begin: bool,
+        }
+        impl AsyncSlots for Vanishing {
+            type Error = ();
+            fn is_synchronized(&self) -> bool {
+                self.pending.is_none()
+            }
+            fn begin(&mut self, request: Request, _: u64) -> Result<(), ()> {
+                self.count += 1;
+                if self.count != self.fail_at || !self.fail_on_begin {
+                    self.pending = Some(request);
+                }
+                Ok(())
+            }
+            fn poll(&mut self, _: u64) -> Poll<Result<Response, ()>> {
+                if self.count == self.fail_at {
+                    self.pending = None;
+                    return Poll::Pending;
+                }
+                let response = match self.pending.take().unwrap() {
+                    Request::Read(_) => Response::Read([0xff; RECORD_SIZE]),
+                    Request::Write(..) | Request::Sync => Response::Done,
+                };
+                Poll::Ready(Ok(response))
+            }
+        }
+        for fail_on_begin in [true, false] {
+            for fail_at in 1..=4 {
+                let mut backend = Vanishing {
+                    pending: None,
+                    count: 0,
+                    fail_at,
+                    fail_on_begin,
+                };
+                let mut writer = Writer::new(None);
+                assert_eq!(writer.begin(state(), false), Ok(true));
+                let result = loop {
+                    if let Poll::Ready(result) = writer.poll(&mut backend, 0) {
+                        break result;
+                    }
+                };
+                assert_eq!(result, Err(Failure::Protocol));
+                assert!(writer.is_uncertain());
+                assert_eq!(
+                    writer.begin(state(), true),
+                    Err(BeginError::ProtocolDesynchronized)
+                );
+                assert_eq!(backend.count, fail_at);
+            }
+            for fail_at in 1..=2 {
+                let mut backend = Vanishing {
+                    pending: None,
+                    count: 0,
+                    fail_at,
+                    fail_on_begin,
+                };
+                let mut loader = Loader::new();
+                let result = loop {
+                    if let Poll::Ready(result) = loader.poll(&mut backend, 0) {
+                        break result;
+                    }
+                };
+                assert_eq!(result, Err(Failure::Protocol));
+                assert!(loader.poll(&mut backend, 1).is_pending());
+                assert_eq!(backend.count, fail_at);
+            }
         }
     }
 
