@@ -38,6 +38,19 @@ impl PointerMap {
             Self::Affine(mapper) => mapper.map(x, y),
         }
     }
+
+    /// Validate window coordinates before float-to-integer conversion: Rust
+    /// casts NaN to zero and saturates infinities, neither of which is a real
+    /// pointer position. Fractional positions inside the window use the
+    /// containing pixel, matching the previous conversion for valid inputs.
+    fn map_mouse(&self, x: f32, y: f32) -> Option<(i32, i32)> {
+        if !(0.0..platform::WIDTH as f32).contains(&x)
+            || !(0.0..platform::HEIGHT as f32).contains(&y)
+        {
+            return None;
+        }
+        self.map(x as i32, y as i32)
+    }
 }
 
 /// Preview a smaller visible region within the user-specified viewport.
@@ -468,7 +481,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let position = platform
             .presenter
             .get_mouse_pos(MouseMode::Discard)
-            .and_then(|(x, y)| pointer_map.map(x as i32, y as i32));
+            .and_then(|(x, y)| pointer_map.map_mouse(x, y));
         if let Some(event) =
             pointer.sample(viewport_preview.current(), active, mouse_down, position)
         {
@@ -1067,6 +1080,64 @@ mod tests {
             Some(axia_ui::Event::Next)
         ));
         assert_eq!(mapper.map(4001, 1000), None);
+    }
+
+    #[test]
+    fn mouse_coordinates_are_validated_before_either_calibration() {
+        use axia_hal::touch::CalibrationPoint;
+        let output = Rect::new(0, 0, 480, 272);
+        let linear = PointerMap::Linear(
+            TouchMapper::new(
+                Axis { start: 0, end: 479 },
+                Axis { start: 0, end: 271 },
+                output,
+                false,
+            )
+            .unwrap(),
+        );
+        let point = |raw, pixel| CalibrationPoint { raw, pixel };
+        let affine = PointerMap::Affine(
+            AffineTouchMapper::new(
+                [
+                    point((0, 0), (0, 0)),
+                    point((479, 0), (479, 0)),
+                    point((0, 271), (0, 271)),
+                ],
+                output,
+            )
+            .unwrap(),
+        );
+        for mapper in [&linear, &affine] {
+            assert_eq!(mapper.map_mouse(0.0, 0.0), Some((0, 0)));
+            assert_eq!(mapper.map_mouse(479.9, 271.9), Some((479, 271)));
+            for (x, y) in [
+                (f32::NAN, 1.0),
+                (1.0, f32::NAN),
+                (f32::INFINITY, 1.0),
+                (1.0, f32::NEG_INFINITY),
+                (-0.1, 1.0),
+                (1.0, -0.1),
+                (480.0, 1.0),
+                (1.0, 272.0),
+                (f32::MAX, 1.0),
+            ] {
+                assert_eq!(mapper.map_mouse(x, y), None, "({x}, {y})");
+            }
+            let mut pointer = PointerGesture::default();
+            pointer.sample(output, true, false, mapper.map_mouse(350.0, 130.0));
+            pointer.sample(output, true, true, mapper.map_mouse(350.0, 130.0));
+            assert!(pointer
+                .sample(output, true, true, mapper.map_mouse(f32::NAN, 130.0))
+                .is_none());
+            assert!(pointer
+                .sample(output, true, false, mapper.map_mouse(100.0, 130.0))
+                .is_none());
+            pointer.sample(output, true, true, mapper.map_mouse(350.0, 130.0));
+            assert!(matches!(
+                pointer.sample(output, true, false, mapper.map_mouse(100.0, 130.0)),
+                Some(axia_ui::Event::Next)
+            ));
+        }
     }
 
     #[test]
