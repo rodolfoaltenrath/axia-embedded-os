@@ -12,7 +12,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** workflow de CI para Windows e bancadas ARM no QEMU. A [execução 31](https://github.com/rodolfoaltenrath/axia-embedded-os/actions/runs/48865705658), no commit `697c592`, passou nos três jobs após corrigir divergência de Clippy e a dependência desnecessária de ROM de rede no QEMU ARMv7.
 - **Entregue:** a matriz com testes nativos em Linux e Windows, incluindo bloqueio Unix, e comandos com `Cargo.lock` passou na [execução 48988675091](https://github.com/rodolfoaltenrath/axia-embedded-os/actions/runs/48988675091), no commit `aad3651`. Alterações posteriores ainda precisam de sua própria execução no CI. O lockfile fixa dependências do workspace, não a versão das ferramentas ou a reprodutibilidade binária.
 - **Entregue:** relatório reproduzível de seções ELF das três bancadas e verificações de alinhamento e limites das imagens ARMv6 e ARMv7-A.
-- **Entregue:** observação da profundidade de pilha nas bancadas QEMU ARMv6 e ARMv7-A por preenchimento e leitura do ponteiro; valores limitados aos cenários executados.
+- **Entregue:** observação da profundidade de pilha nas bancadas QEMU ARMv6, ARMv7-A e Cortex-M3 por preenchimento e leitura do ponteiro; valores limitados aos cenários executados e às regiões efetivamente escritas.
 - **Planejado:** versões mínimas de ferramentas, builds reproduzíveis, medição de uso máximo de pilha e consumo de memória no dispositivo.
 
 ## 2. Núcleo e inicialização

@@ -21,7 +21,7 @@ impl Drop for Guest {
     }
 }
 impl Guest {
-    fn wait_for(&mut self, marker: &str) -> Result<()> {
+    fn wait_for(&mut self, marker: &str) -> Result<String> {
         let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until {
             match self.lines.recv_timeout(Duration::from_millis(100)) {
@@ -32,7 +32,7 @@ impl Guest {
                         return Err(format!("QEMU falhou: {}", self.log).into());
                     }
                     if line.contains(marker) {
-                        return Ok(());
+                        return Ok(line);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -135,6 +135,15 @@ fn main() -> Result<()> {
     guest.wait_for("AXIA: NMEA checksum recovery OK")?;
     guest.send(b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n")?;
     guest.wait_for("AXIA: NMEA serial no-fix OK")?;
+    let stack = guest.wait_for("AXIA: Cortex-M3 observed stack:")?;
+    let used: usize = stack
+        .strip_prefix("AXIA: Cortex-M3 observed stack: ")
+        .and_then(|text| text.strip_suffix(" bytes"))
+        .ok_or("relatório de pilha inválido")?
+        .parse()?;
+    if !(1..65_536).contains(&used) {
+        return Err(format!("observação de pilha fora do intervalo: {used}").into());
+    }
     guest.wait_for("AXIA: timer deadline OK; telemetry expired OK; idle OK")?;
     let until = Instant::now() + Duration::from_secs(5);
     loop {

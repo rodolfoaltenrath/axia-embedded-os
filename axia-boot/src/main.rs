@@ -25,6 +25,97 @@ use cortex_m_semihosting::hprintln;
 const WIDTH: usize = 480;
 const HEIGHT: usize = 272;
 
+// The reset hook is assembly because cortex-m-rt calls it before Rust memory
+// initialization. It paints only unused stack RAM in this QEMU smoke image.
+#[cfg(feature = "smoke")]
+core::arch::global_asm!(
+    ".syntax unified",
+    ".thumb",
+    ".global __pre_init",
+    ".type __pre_init,%function",
+    ".thumb_func",
+    "__pre_init:",
+    "mrs r3, PRIMASK",
+    "cpsid i",
+    "ldr r1, =_stack_start",
+    "ldr r2, =65536",
+    "subs r1, r1, r2",
+    "ldr r12, =_stack_end",
+    "cmp r1, r12",
+    "blo 3f",
+    "mov r0, sp",
+    "cmp r0, r1",
+    "blo 3f",
+    "ldr r12, =_stack_start",
+    "cmp r0, r12",
+    "bhi 3f",
+    "ldr r2, =0xa5a5a5a5",
+    "1:",
+    "cmp r1, r0",
+    "bhs 2f",
+    "str r2, [r1], #4",
+    "b 1b",
+    "2:",
+    "msr PRIMASK, r3",
+    "bx lr",
+    "3:",
+    "bkpt #0",
+    "b 3b",
+    ".size __pre_init, .-__pre_init",
+);
+
+#[cfg(feature = "smoke")]
+fn report_stack_usage() {
+    unsafe extern "C" {
+        static _stack_start: u8;
+        static _stack_end: u8;
+    }
+    let top = core::ptr::addr_of!(_stack_start) as usize;
+    let bottom = top.checked_sub(65_536).expect("stack region");
+    let stack_end = core::ptr::addr_of!(_stack_end) as usize;
+    assert!(bottom >= stack_end && bottom.is_multiple_of(4) && top.is_multiple_of(8));
+    let (sp, first) = cortex_m::interrupt::free(|_| {
+        let sp: usize;
+        let first: usize;
+        // SAFETY: __pre_init paints this QEMU-only RAM region. The scan is
+        // bounded below the sampled SP and runs without calls or stack writes;
+        // maskable interrupts stay disabled for the scan.
+        unsafe {
+            core::arch::asm!(
+                "mov {sp}, sp",
+                "mov {first}, {bottom}",
+                "cmp {sp}, {bottom}",
+                "blo 3f",
+                "cmp {sp}, {top}",
+                "bhi 3f",
+                "bic {end}, {sp}, #3",
+                "2:",
+                "cmp {first}, {end}",
+                "bhs 3f",
+                "ldr {word}, [{first}]",
+                "cmp {word}, {paint}",
+                "bne 3f",
+                "adds {first}, #4",
+                "b 2b",
+                "3:",
+                sp = out(reg) sp,
+                first = out(reg) first,
+                end = out(reg) _,
+                word = out(reg) _,
+                bottom = in(reg) bottom,
+                top = in(reg) top,
+                paint = in(reg) 0xa5a5_a5a5u32,
+                options(nostack),
+            );
+        }
+        (sp, first)
+    });
+    assert!(bottom <= sp && sp <= top && first > bottom);
+    let used = top - first.min(sp);
+    assert!(used > 0 && used < 65_536);
+    hprintln!("AXIA: Cortex-M3 observed stack: {} bytes", used);
+}
+
 // QEMU-only synthetic input queue; IRQ and main both use a Cortex-M critical section.
 #[cfg(feature = "smoke")]
 static TEST_INPUTS: cortex_m::interrupt::Mutex<RefCell<Queue<Input, 8>>> =
@@ -700,6 +791,7 @@ fn main() -> ! {
             panic!("trip integration");
         }
         hprintln!("AXIA: trip integration OK");
+        report_stack_usage();
         hprintln!("AXIA: timer deadline OK; telemetry expired OK; idle OK");
         cortex_m_semihosting::debug::exit(cortex_m_semihosting::debug::EXIT_SUCCESS);
     }
