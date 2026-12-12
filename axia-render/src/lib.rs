@@ -65,6 +65,7 @@ pub enum MaskError {
 
 // Pixel-center coverage of a rectangle whose quarter-circle corners have the
 // same radius. Coordinates and extents use i64 to accommodate extreme inputs.
+#[cfg(test)]
 fn rounded_contains(x: i64, y: i64, bounds: (i64, i64, i64, i64), radius: u32) -> bool {
     let (left, top, right, bottom) = bounds;
     if x < left || x >= right || y < top || y >= bottom {
@@ -93,6 +94,29 @@ fn rounded_contains(x: i64, y: i64, bounds: (i64, i64, i64, i64), radius: u32) -
     let diameter = u64::from(radius) * 2;
     // Each square fits u64; subtracting avoids overflow in the sum.
     dy <= diameter && dx <= diameter && dx * dx <= diameter * diameter - dy * dy
+}
+
+// Horizontal interval [left, right) covered on this pixel-center row.
+// The radius is already clamped to half of both dimensions.
+fn rounded_span(bounds: (i64, i64, i64, i64), radius: u32, y: i64) -> Option<(i64, i64)> {
+    let (left, top, right, bottom) = bounds;
+    if y < top || y >= bottom {
+        return None;
+    }
+    let r = i64::from(radius);
+    let py = y * 2 + 1;
+    let dy = if py < (top + r) * 2 {
+        (top + r) * 2 - py
+    } else if py > (bottom - r) * 2 {
+        py - (bottom - r) * 2
+    } else {
+        0
+    } as u64;
+    let diameter = u64::from(radius) * 2;
+    let half_width = (diameter * diameter - dy * dy).isqrt();
+    // ceil((diameter - half_width - 1) / 2) for integer centers.
+    let inset = ((diameter - half_width) / 2) as i64;
+    Some((left + inset, right - inset))
 }
 
 pub struct Framebuffer<'a> {
@@ -300,13 +324,25 @@ impl<'a> Framebuffer<'a> {
             }
         });
         let end_y = i64::from(clipped.y) + i64::from(clipped.h);
-        let end_x = i64::from(clipped.x) + i64::from(clipped.w);
+        let clip_left = i64::from(clipped.x);
+        let clip_right = clip_left + i64::from(clipped.w);
         for y in i64::from(clipped.y)..end_y {
-            for x in i64::from(clipped.x)..end_x {
-                if rounded_contains(x, y, outer, radius)
-                    && !inner.is_some_and(|(bounds, radius)| rounded_contains(x, y, bounds, radius))
-                {
-                    self.pixel(x as i32, y as i32, color);
+            let (row_left, row_right) = rounded_span(outer, radius, y).expect("clipped row");
+            let start = row_left.max(clip_left);
+            let end = row_right.min(clip_right);
+            if start >= end {
+                continue;
+            }
+            let cut = inner.and_then(|(bounds, radius)| rounded_span(bounds, radius, y));
+            let (cut_start, cut_end) = cut.map_or((end, end), |(left, right)| {
+                (left.clamp(start, end), right.clamp(start, end))
+            });
+            for (left, right) in [(start, cut_start), (cut_end, end)] {
+                if left < right {
+                    self.fill(
+                        Rect::new(left as i32, y as i32, (right - left) as u32, 1),
+                        color,
+                    );
                 }
             }
         }
@@ -528,6 +564,89 @@ mod tests {
                     border[index] == 255,
                     expected_border[y].as_bytes()[x] == b'#'
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_row_spans_match_pixel_geometry_with_extremes_and_padding() {
+        extern crate std;
+        let mut rectangles = std::vec::Vec::new();
+        for x in [-3, 0, 4] {
+            for y in [-2, 0, 3] {
+                for w in [1, 3, 6, 10] {
+                    for h in [1, 4, 8] {
+                        rectangles.push(Rect::new(x, y, w, h));
+                    }
+                }
+            }
+        }
+        rectangles.extend([
+            Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX),
+            Rect::new(i32::MIN, -2, u32::MAX, 8),
+            Rect::new(-2, i32::MIN, 8, u32::MAX),
+            Rect::new(i32::MAX, 0, u32::MAX, 8),
+            Rect::new(0, 0, 0, 8),
+        ]);
+        let clips = [Rect::new(0, 0, 9, 7), Rect::new(2, 1, 4, 5)];
+        for (format, bpp) in [(PixelFormat::Rgb565, 2), (PixelFormat::Xrgb8888, 4)] {
+            let stride = 9 * bpp + 3;
+            for &rect in &rectangles {
+                for &radius in &[0, 1, 3, 9, u32::MAX] {
+                    for thickness in [None, Some(0), Some(1), Some(3), Some(u32::MAX)] {
+                        for &clip in &clips {
+                            let mut actual = [0xa5; (9 * 4 + 3) * 7];
+                            let mut expected = actual;
+                            let color = Color(217, 81, 23);
+                            let mut fb =
+                                Framebuffer::new(&mut actual, 9, 7, stride, format).unwrap();
+                            fb.set_clip(clip);
+                            match thickness {
+                                Some(t) => fb.stroke_rounded(rect, radius, t, color),
+                                None => fb.fill_rounded(rect, radius, color),
+                            }
+                            let mut reference =
+                                Framebuffer::new(&mut expected, 9, 7, stride, format).unwrap();
+                            reference.set_clip(clip);
+                            let outer = (
+                                i64::from(rect.x),
+                                i64::from(rect.y),
+                                i64::from(rect.x) + i64::from(rect.w),
+                                i64::from(rect.y) + i64::from(rect.h),
+                            );
+                            let r = radius.min(rect.w / 2).min(rect.h / 2);
+                            let inner = thickness.filter(|&t| t != 0).and_then(|t| {
+                                let inset = i64::from(t);
+                                let bounds = (
+                                    outer.0 + inset,
+                                    outer.1 + inset,
+                                    outer.2 - inset,
+                                    outer.3 - inset,
+                                );
+                                (bounds.0 < bounds.2 && bounds.1 < bounds.3)
+                                    .then_some((bounds, r.saturating_sub(t)))
+                            });
+                            for y in 0..7i32 {
+                                for x in 0..9i32 {
+                                    let x64 = i64::from(x);
+                                    let y64 = i64::from(y);
+                                    if thickness != Some(0)
+                                        && rounded_contains(x64, y64, outer, r)
+                                        && !inner.is_some_and(|(bounds, r)| {
+                                            rounded_contains(x64, y64, bounds, r)
+                                        })
+                                    {
+                                        reference.pixel(x, y, color);
+                                    }
+                                }
+                            }
+                            assert_eq!(
+                                actual, expected,
+                                "{rect:?} radius {radius}, thickness {thickness:?}, clip {clip:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
