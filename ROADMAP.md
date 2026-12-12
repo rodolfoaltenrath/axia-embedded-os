@@ -91,6 +91,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 ## 4. Telemetria e viagem
 
 - **Entregue:** decodificador `no_std` de velocidade de mensagens NMEA RMC GP/GN, com framing limitado, checksum, validação sintática do fix, conversão inteira de nós para km/h e leitura indisponível para perda de fix ou modos não aceitos. Testes em Rust cobrem fluxo interrompido, mensagens inválidas e efeito na viagem; a bancada ARMv6 usa mensagens sintéticas. Não há driver serial nem evidência de que o GP-430 forneça esse protocolo.
+- **Entregue:** o simulador pode reproduzir um arquivo limitado de sentenças RMC como fonte primária de velocidade, tratando fim de arquivo, erros e perda de fix como indisponibilidade; a reserva continua simulada. Testes em Rust cobrem perda, recuperação, fallback e validação do arquivo. O ritmo e os horários são da simulação, não medem a idade real dos dados.
 - **Entregue:** leituras inicialmente indisponíveis; qualidade e expiração por campo; proteção contra horários ausentes, futuros e fora de ordem; simulação de dados.
 - **Entregue:** validação de data e hora civil, incluindo anos bissextos, antes da exibição; amostras corrigidas precisam de um novo horário de aquisição.
 - **Entregue:** a composição por fontes verifica também o calendário antes da seleção, permitindo usar uma reserva válida mais recente quando a fonte prioritária publica uma data impossível. Testes cobrem reserva antiga, recuperação com nova captura e execução ARMv6 no QEMU; a validade civil não garante precisão ou sincronização.

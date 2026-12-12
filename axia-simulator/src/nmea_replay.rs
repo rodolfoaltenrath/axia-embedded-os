@@ -1,0 +1,88 @@
+//! File-based test input; this never opens a device or supplies live GPS time.
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::Path;
+
+use axia_telemetry::{nmea, Reading};
+
+const MAX_BYTES: u64 = 65_536;
+
+pub struct Replay {
+    bytes: Vec<u8>,
+    cursor: usize,
+}
+impl Replay {
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self { bytes, cursor: 0 }
+    }
+    pub fn load(path: &Path) -> io::Result<Self> {
+        if !fs::metadata(path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reprodução NMEA exige um arquivo regular",
+            ));
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "arquivo NMEA excede 65536 bytes",
+            ));
+        }
+        Ok(Self { bytes, cursor: 0 })
+    }
+
+    /// Consume one line per simulated sample. Invalid, unsupported, incomplete
+    /// or exhausted input immediately reports unavailable; no old value is
+    /// reused. CRLF and checksum are checked by the shared decoder.
+    pub fn next_speed(&mut self) -> Reading<u16> {
+        if self.cursor == self.bytes.len() {
+            return Reading::unavailable(0);
+        }
+        let remaining = &self.bytes[self.cursor..];
+        let length = remaining
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(remaining.len(), |index| index + 1);
+        let line = &remaining[..length];
+        self.cursor += length;
+        nmea::rmc_speed(line).unwrap_or_else(|_| Reading::unavailable(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axia_telemetry::Quality;
+
+    #[test]
+    fn valid_invalid_void_and_end_are_independent_samples() {
+        let mut replay = Replay {
+            bytes: b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n$GPRMC,broken*00\r\n$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n".to_vec(),
+            cursor: 0,
+        };
+        assert_eq!(replay.next_speed(), Reading::valid(41));
+        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
+        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
+        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
+    }
+
+    #[test]
+    fn oversized_or_incomplete_line_cannot_contaminate_the_next_sample() {
+        let mut bytes = vec![b'X'; nmea::MAX_SENTENCE + 1];
+        bytes.push(b'\n');
+        bytes.extend_from_slice(
+            b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n",
+        );
+        bytes.extend_from_slice(b"$GPRMC,incomplete");
+        let mut replay = Replay::from_bytes(bytes);
+        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
+        assert_eq!(replay.next_speed(), Reading::valid(41));
+        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
+        assert_eq!(replay.next_speed().quality, Quality::Unavailable);
+    }
+}

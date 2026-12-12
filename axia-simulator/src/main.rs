@@ -1,5 +1,6 @@
 mod calibration;
 mod fixtures;
+mod nmea_replay;
 mod persistence;
 mod platform;
 mod trip_store;
@@ -69,6 +70,7 @@ impl ViewportPreview {
 
 struct Simulation {
     trip: Trip,
+    replay: Option<nmea_replay::Replay>,
     speed_sources: Selector<u16, 2>,
     last_speed_sources: [Option<Timed<Reading<u16>>>; 2],
     selected_speed_source: Option<usize>,
@@ -83,6 +85,7 @@ impl Simulation {
     fn new() -> Self {
         Self {
             trip: Trip::new(3_000),
+            replay: None,
             speed_sources: Selector::new([3_000, 3_000]),
             last_speed_sources: [None; 2],
             selected_speed_source: None,
@@ -106,9 +109,23 @@ impl Simulation {
         let speed = (60 + if wave < 40 { wave } else { 80 - wave }) as u16;
         // Demonstration values only; this does not define a vehicle limit.
         let simulated_bounds = Bounds::new(0, 200).unwrap();
-        let primary_speed = if self.speed_out_of_range { 500 } else { speed };
+        let replay_speed = self.replay.as_mut().map(nmea_replay::Replay::next_speed);
+        let primary = replay_speed.unwrap_or_else(|| Reading::valid(speed));
+        let replay_unavailable =
+            replay_speed.is_some_and(|reading| reading.quality != Quality::Valid);
+        let primary = if self.speed_offline {
+            Reading::unavailable(if self.speed_out_of_range {
+                500
+            } else {
+                primary.value
+            })
+        } else if self.speed_out_of_range {
+            Reading::valid(500)
+        } else {
+            primary
+        };
         let source_values = [
-            simulated_bounds.check(simulated_reading(primary_speed, self.speed_offline)),
+            simulated_bounds.check(primary),
             simulated_bounds.check(simulated_reading(speed, !self.backup_enabled)),
         ];
         let mut accepted = true;
@@ -200,7 +217,11 @@ impl Simulation {
             },
             status: if self.engine_offline {
                 Status::Unavailable
-            } else if self.speed_offline || self.speed_out_of_range || self.clock_offline {
+            } else if self.speed_offline
+                || self.speed_out_of_range
+                || self.clock_offline
+                || replay_unavailable
+            {
                 Status::Warning
             } else {
                 Status::Normal
@@ -252,6 +273,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
+    let replay_path = if let Some(index) = args.iter().position(|arg| arg == "--nmea-replay") {
+        if index + 1 >= args.len() {
+            return Err("--nmea-replay exige um arquivo".into());
+        }
+        args.remove(index);
+        Some(PathBuf::from(args.remove(index)))
+    } else {
+        None
+    };
     let viewport = if args.len() == 4 {
         Rect::new(
             args[0].parse()?,
@@ -262,7 +292,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if args.is_empty() {
         Rect::new(0, 0, 480, 272)
     } else {
-        return Err("uso: axia-simulator [--trip-store diretório] [--touch-calibration arquivo] [x y largura altura]".into());
+        return Err("uso: axia-simulator [--trip-store diretório] [--touch-calibration arquivo] [--nmea-replay arquivo] [x y largura altura]".into());
     };
     if viewport.x < 0
         || viewport.y < 0
@@ -286,6 +316,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     };
     let mut simulation = Simulation::new();
+    simulation.replay = replay_path
+        .as_deref()
+        .map(nmea_replay::Replay::load)
+        .transpose()?;
+    if simulation.replay.is_some() {
+        eprintln!("Axia: velocidade primária usa reprodução NMEA; os tempos são simulados.");
+    }
     let mut store = store_path.as_deref().map(FileSlots::open).transpose()?;
     let checkpoint = if let Some(store) = &mut store {
         storage::load(store).map_err(|error| format!("falha ao carregar viagem: {error:?}"))?
@@ -343,6 +380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         d.iterations, d.inputs, d.input_limit_hits, d.telemetry_samples, d.renders,
                         d.presentations, d.presentation_errors, d.wait_calls, d.wait_errors);
                     let source = match simulation.selected_speed_source {
+                        Some(0) if simulation.replay.is_some() => "principal (reprodução NMEA)",
                         Some(0) => "principal",
                         Some(1) => "reserva",
                         _ => "indisponível",
@@ -624,6 +662,55 @@ mod tests {
         assert_eq!(reset.distance_tenths, Reading::valid(0));
         assert_eq!(reset.elapsed_seconds, Reading::valid(0));
         assert_eq!(reset.average_tenths.quality, Quality::Unavailable);
+    }
+
+    #[test]
+    fn replay_drives_speed_and_trip_without_inventing_distance_across_fix_loss() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let no_fix = b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(valid);
+        bytes.extend_from_slice(no_fix);
+        bytes.extend_from_slice(valid);
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        let now = Local::now();
+        let initial = simulation.sample_at(0, now);
+        assert_eq!(initial.speed, Reading::valid(41));
+        assert_eq!(initial.status, Status::Normal);
+        let lost = simulation.sample_at(1_000, now);
+        assert_eq!(lost.speed.quality, Quality::Unavailable);
+        assert_eq!(lost.status, Status::Warning);
+        let recovered = simulation.sample_at(2_000, now);
+        assert_eq!(recovered.speed, Reading::valid(41));
+        assert_eq!(recovered.status, Status::Normal);
+        assert_eq!(simulation.trip.snapshot().distance_mm, 0);
+        assert_eq!(recovered.distance_tenths.quality, Quality::Stale);
+        let end = simulation.sample_at(3_000, now);
+        assert_eq!(end.speed.quality, Quality::Unavailable);
+        assert_eq!(end.status, Status::Warning);
+    }
+
+    #[test]
+    fn replay_failure_can_use_simulated_backup_and_then_recover() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(valid);
+        bytes.extend_from_slice(b"$GPRMC,broken*00\r\n");
+        bytes.extend_from_slice(valid);
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        simulation.backup_enabled = true;
+        let now = Local::now();
+        assert_eq!(simulation.sample_at(0, now).speed, Reading::valid(41));
+        let fallback = simulation.sample_at(1_000, now);
+        assert_eq!(fallback.speed, Reading::valid(61));
+        assert_eq!(simulation.selected_speed_source, Some(1));
+        assert_eq!(fallback.status, Status::Warning);
+        let recovered = simulation.sample_at(2_000, now);
+        assert_eq!(recovered.speed, Reading::valid(41));
+        assert_eq!(simulation.selected_speed_source, Some(0));
+        assert_eq!(recovered.status, Status::Normal);
     }
     #[test]
     fn speed_outage_does_not_invent_distance_and_restoration_requires_reset() {
