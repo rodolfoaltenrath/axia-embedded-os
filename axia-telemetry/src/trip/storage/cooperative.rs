@@ -726,6 +726,16 @@ mod tests {
         );
         assert_eq!(backend.deadline(), TimedDeadline::Faulted);
         assert_eq!(backend.inner.records, [[0xff; RECORD_SIZE]; 2]);
+        // The device may still complete the write after the timeout. Its
+        // eventual response must not make this writer or transport reusable.
+        assert_eq!(backend.inner.poll(10), Poll::Ready(Ok(Response::Done)));
+        assert_ne!(backend.inner.records, [[0xff; RECORD_SIZE]; 2]);
+        assert_eq!(backend.deadline(), TimedDeadline::Faulted);
+        assert_eq!(
+            writer.begin(state(), true),
+            Err(BeginError::ProtocolDesynchronized)
+        );
+        assert_eq!(backend.begin(Request::Sync, 10), Err(TimedError::Faulted));
     }
 
     #[test]
@@ -747,6 +757,13 @@ mod tests {
             Err(BeginError::ProtocolDesynchronized)
         );
         assert_eq!(backend.deadline(), TimedDeadline::Faulted);
+        // A late sync confirmation cannot retroactively confirm the commit.
+        assert_eq!(backend.inner.poll(12), Poll::Ready(Ok(Response::Done)));
+        assert!(writer.is_uncertain());
+        assert_eq!(
+            writer.begin(state(), false),
+            Err(BeginError::ProtocolDesynchronized)
+        );
     }
 
     #[test]

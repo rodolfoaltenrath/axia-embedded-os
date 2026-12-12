@@ -11,7 +11,6 @@ const AUX_LSR: usize = 0x2021_5054;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    Timeout,
     Remote,
     InvalidData,
 }
@@ -23,11 +22,11 @@ struct Transaction {
     rx: [u8; RECORD_SIZE + 1],
     rx_len: usize,
     expected: usize,
-    deadline_ms: u64,
 }
 
 /// The guest never waits for a response in this backend. QEMU's auxiliary UART
 /// implementation may still block inside an individual host-side TX write.
+/// `TimedSlots` owns the operation deadline and must wrap this transport.
 pub struct AsyncHostSlots {
     transaction: Option<Transaction>,
     desynchronized: bool,
@@ -41,7 +40,7 @@ impl AsyncHostSlots {
     }
     fn fail(&mut self, error: Error) -> Poll<Result<Response, Error>> {
         self.transaction = None;
-        if matches!(error, Error::Timeout | Error::InvalidData) {
+        if matches!(error, Error::InvalidData) {
             self.desynchronized = true;
         }
         Poll::Ready(Err(error))
@@ -52,7 +51,7 @@ impl AsyncSlots for AsyncHostSlots {
     fn is_synchronized(&self) -> bool {
         !self.desynchronized && self.transaction.is_none()
     }
-    fn begin(&mut self, request: Request, now_ms: u64) -> Result<(), Error> {
+    fn begin(&mut self, request: Request, _now_ms: u64) -> Result<(), Error> {
         if self.desynchronized || self.transaction.is_some() {
             return Err(Error::InvalidData);
         }
@@ -75,7 +74,6 @@ impl AsyncSlots for AsyncHostSlots {
             }
             _ => return Err(Error::InvalidData),
         };
-        let deadline_ms = now_ms.checked_add(3_000).ok_or(Error::InvalidData)?;
         self.transaction = Some(Transaction {
             tx,
             tx_len,
@@ -83,17 +81,13 @@ impl AsyncSlots for AsyncHostSlots {
             rx: [0; RECORD_SIZE + 1],
             rx_len: 0,
             expected,
-            deadline_ms,
         });
         Ok(())
     }
-    fn poll(&mut self, now_ms: u64) -> Poll<Result<Response, Error>> {
+    fn poll(&mut self, _now_ms: u64) -> Poll<Result<Response, Error>> {
         let Some(txn) = self.transaction.as_mut() else {
             return Poll::Ready(Err(Error::InvalidData));
         };
-        if now_ms >= txn.deadline_ms {
-            return self.fail(Error::Timeout);
-        }
         // SAFETY: only the main loop accesses the emulated auxiliary UART.
         unsafe {
             for _ in 0..8 {
