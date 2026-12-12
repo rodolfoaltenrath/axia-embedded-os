@@ -278,6 +278,13 @@ impl Kernel {
     pub fn diagnostics(&self) -> Diagnostics {
         self.diagnostics
     }
+    /// Inspect a clock fault retained after an iteration failed to present.
+    /// Reading it does not acknowledge it; a later successful iteration still
+    /// reports the fault. `begin_clock_epoch` explicitly discards it as part
+    /// of a coordinated recovery. This does not inspect the platform clock.
+    pub fn pending_clock_fault(&self) -> Option<ClockStatus> {
+        self.pending_clock_fault
+    }
     pub fn reset_diagnostics(&mut self) {
         self.diagnostics = Diagnostics::default();
     }
@@ -845,6 +852,7 @@ mod tests {
                 kernel.drive_once(&mut platform),
                 Err(DriveError::Present(()))
             );
+            assert_eq!(kernel.pending_clock_fault(), Some(expected));
             assert_eq!(platform.calls, 0);
             // Another error after clock recovery must not erase the failure.
             platform.inner.now = Some(11);
@@ -853,10 +861,12 @@ mod tests {
                 kernel.drive_once(&mut platform),
                 Err(DriveError::Present(()))
             );
+            assert_eq!(kernel.pending_clock_fault(), Some(expected));
             assert_eq!(platform.calls, 0);
             platform.inner.fail = false;
             let report = kernel.drive_once(&mut platform).unwrap();
             assert_eq!(report.iteration.clock_status, expected);
+            assert_eq!(kernel.pending_clock_fault(), None);
             assert_eq!(report.iteration.next_telemetry_deadline_ms, None);
             assert!(report.iteration.presented);
             assert!(!report.waited);
@@ -868,6 +878,29 @@ mod tests {
             assert!(recovered.waited);
             assert!(platform.inner.pixels == normal);
         }
+    }
+
+    #[test]
+    fn coordinated_new_epoch_can_clear_a_fault_without_a_working_display() {
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        platform.inner.now = Some(10);
+        kernel.run_once(&mut platform).unwrap();
+        platform.inner.now = None;
+        platform.inner.fail = true;
+        // Trigger presentation on a clock failure even though the initial
+        // telemetry was already unavailable.
+        platform.inner.remaining = 1;
+        assert_eq!(kernel.run_once(&mut platform), Err(()));
+        assert_eq!(kernel.pending_clock_fault(), Some(ClockStatus::Unavailable));
+        kernel.begin_clock_epoch();
+        assert_eq!(kernel.pending_clock_fault(), None);
+        platform.inner.now = Some(1);
+        platform.inner.fail = false;
+        let recovered = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(recovered.clock_status, ClockStatus::Available);
+        assert!(recovered.presented);
+        assert_eq!(kernel.screen(), Screen::Engine);
     }
 
     #[test]
