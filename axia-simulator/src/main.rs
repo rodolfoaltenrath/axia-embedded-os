@@ -474,6 +474,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             platform.enqueue(gesture_input(event));
         }
+        if platform.take_input_loss() {
+            pointer.cancel();
+        }
         if platform.dropped_inputs() != reported_dropped_inputs {
             reported_dropped_inputs = platform.dropped_inputs();
             eprintln!(
@@ -984,6 +987,48 @@ mod tests {
             platform.enqueue(gesture_input(event));
         }
         kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), axia_ui::Screen::Home);
+        pointer.sample(viewport, true, true, Some((350, 130)));
+        let event = pointer
+            .sample(viewport, true, false, Some((100, 130)))
+            .unwrap();
+        platform.enqueue(gesture_input(event));
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), axia_ui::Screen::Engine);
+    }
+
+    #[test]
+    fn lost_command_cancels_active_swipe_without_discarding_accepted_commands() {
+        #[derive(Default)]
+        struct Headless;
+        impl platform::Presenter for Headless {
+            type Error = ();
+            fn present(&mut self, _: &[u32]) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+        let viewport = Rect::new(0, 0, 480, 272);
+        let mut pointer = PointerGesture::default();
+        let mut platform = DesktopPlatform::new(Headless);
+        let mut kernel = Kernel::new(viewport);
+        pointer.sample(viewport, true, false, Some((350, 130)));
+        pointer.sample(viewport, true, true, Some((350, 130)));
+        for _ in 0..64 {
+            platform.enqueue(Input::Home);
+        }
+        platform.enqueue(Input::Trip);
+        assert_eq!(platform.dropped_inputs(), 1);
+        if platform.take_input_loss() {
+            pointer.cancel();
+        }
+        assert!(pointer
+            .sample(viewport, true, true, Some((100, 130)))
+            .is_none());
+        assert!(pointer
+            .sample(viewport, true, false, Some((100, 130)))
+            .is_none());
+        assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 32);
+        assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 32);
         assert_eq!(kernel.screen(), axia_ui::Screen::Home);
         pointer.sample(viewport, true, true, Some((350, 130)));
         let event = pointer

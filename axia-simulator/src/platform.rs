@@ -27,6 +27,7 @@ pub struct DesktopPlatform<P> {
     pixels: Vec<u32>,
     inputs: Queue<Input, 64>,
     dropped_inputs: u32,
+    input_loss_pending: bool,
     telemetry: Option<Sample>,
     started: Instant,
 }
@@ -38,6 +39,7 @@ impl<P> DesktopPlatform<P> {
             pixels: vec![0; WIDTH * HEIGHT],
             inputs: Queue::new(),
             dropped_inputs: 0,
+            input_loss_pending: false,
             telemetry: None,
             started: Instant::now(),
         }
@@ -51,10 +53,15 @@ impl<P> DesktopPlatform<P> {
     pub fn enqueue(&mut self, input: Input) {
         if self.push(input).is_err() {
             self.dropped_inputs = self.dropped_inputs.saturating_add(1);
+            self.input_loss_pending = true;
         }
     }
     pub fn dropped_inputs(&self) -> u32 {
         self.dropped_inputs
+    }
+    /// Take the loss indication independently of the saturated diagnostic count.
+    pub fn take_input_loss(&mut self) -> bool {
+        std::mem::take(&mut self.input_loss_pending)
     }
     /// All simulator deadlines and capture times use this same epoch.
     pub fn now_ms(&self) -> u64 {
@@ -250,5 +257,22 @@ mod tests {
         assert_eq!(kernel.run_once(&mut platform).unwrap().inputs, 1);
         assert_eq!(kernel.screen(), Screen::Home);
         assert_eq!(platform.dropped_inputs(), 2);
+    }
+
+    #[test]
+    fn input_loss_remains_observable_after_diagnostic_count_saturates() {
+        let mut platform = DesktopPlatform::new(TestPresenter::default());
+        for _ in 0..64 {
+            platform.push(Input::Next).unwrap();
+        }
+        platform.dropped_inputs = u32::MAX;
+        assert!(!platform.take_input_loss());
+        platform.enqueue(Input::Home);
+        assert_eq!(platform.dropped_inputs(), u32::MAX);
+        assert!(platform.take_input_loss());
+        assert!(!platform.take_input_loss());
+        platform.enqueue(Input::Trip);
+        assert!(platform.take_input_loss());
+        assert_eq!(platform.dropped_inputs(), u32::MAX);
     }
 }

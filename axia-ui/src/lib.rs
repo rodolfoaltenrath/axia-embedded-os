@@ -194,6 +194,15 @@ impl Default for PointerGesture {
     }
 }
 impl PointerGesture {
+    /// Cancel the current gesture after lost input or another interruption.
+    /// A subsequent release is required before a new press can start one.
+    pub fn cancel(&mut self) {
+        self.swipe.cancel();
+        self.cancelled = true;
+        self.down = true;
+        self.viewport = None;
+    }
+
     /// `position` is None if the pointer is unavailable or outside the surface.
     /// `active` must be false while input focus is unavailable.
     pub fn sample(
@@ -204,9 +213,7 @@ impl PointerGesture {
         position: Option<(i32, i32)>,
     ) -> Option<Event> {
         if !active {
-            self.swipe.cancel();
-            self.cancelled = true;
-            self.down = true; // Require a release after focus returns.
+            self.cancel();
             return None;
         }
         if !pressed {
@@ -908,6 +915,25 @@ mod tests {
         assert!(pointer.sample(viewport, false, false, start).is_none());
         assert!(pointer.sample(viewport, true, true, start).is_none());
         assert!(pointer.sample(viewport, true, false, end).is_none());
+    }
+
+    #[test]
+    fn explicit_pointer_cancellation_requires_release_and_new_press() {
+        let viewport = Rect::new(0, 0, 480, 272);
+        let mut pointer = PointerGesture::default();
+        let start = Some((300, 100));
+        let end = Some((100, 100));
+        pointer.sample(viewport, true, false, start);
+        pointer.sample(viewport, true, true, start);
+        pointer.cancel();
+        pointer.cancel();
+        assert!(pointer.sample(viewport, true, true, end).is_none());
+        assert!(pointer.sample(viewport, true, false, end).is_none());
+        assert!(pointer.sample(viewport, true, true, start).is_none());
+        assert!(matches!(
+            pointer.sample(viewport, true, false, end),
+            Some(Event::Next)
+        ));
     }
 
     #[test]
