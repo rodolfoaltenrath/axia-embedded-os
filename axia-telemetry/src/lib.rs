@@ -198,6 +198,14 @@ impl Freshness {
             timeouts,
         }
     }
+    /// Start a separately established clock epoch, discarding the current and
+    /// pending samples and their capture-time high-water marks. Timeouts are
+    /// retained. The caller must first discard old-epoch samples elsewhere and
+    /// coordinate every other clock consumer; timestamps alone cannot identify
+    /// which epoch a delayed sample belongs to.
+    pub fn begin_clock_epoch(&mut self) {
+        *self = Self::with_timeouts(self.timeouts);
+    }
     /// Queue the latest complete aggregate for validation on the next update.
     pub fn observe(&mut self, sample: Sample) {
         self.pending = Some(sample);
@@ -430,6 +438,24 @@ mod tests {
         assert_eq!(t.average_tenths.quality, Quality::Unavailable);
         assert_eq!(t.clock_quality, Quality::Unavailable);
         assert_eq!(t.status, Status::Unavailable);
+    }
+    #[test]
+    fn replacement_epoch_discards_pending_and_prior_data_but_keeps_timeouts() {
+        let mut limits = Timeouts::uniform(500);
+        limits.speed = 5;
+        let mut monitor = Freshness::with_timeouts(limits);
+        monitor.observe(Sample::uniform(snapshot(), Some(100)));
+        assert_eq!(monitor.update(Some(100)).speed.quality, Quality::Valid);
+        monitor.observe(Sample::uniform(snapshot(), Some(101)));
+        monitor.begin_clock_epoch();
+        assert_eq!(monitor.deadline_ms(), None);
+        let empty = monitor.update(Some(1));
+        assert_eq!(empty.speed.quality, Quality::Unavailable);
+        assert_eq!(empty.status, Status::Unavailable);
+        monitor.observe(Sample::uniform(snapshot(), Some(2)));
+        assert_eq!(monitor.update(Some(2)).speed.quality, Quality::Valid);
+        assert_eq!(monitor.deadline_ms(), Some(7));
+        assert_eq!(monitor.update(Some(7)).speed.quality, Quality::Stale);
     }
     #[test]
     fn deadlines_beyond_clock_range_do_not_cause_a_false_immediate_wakeup() {

@@ -226,6 +226,18 @@ impl Kernel {
     pub fn set_viewport(&mut self, viewport: Rect) {
         self.dashboard.set_viewport(viewport);
     }
+    /// Adopt a separately established clock epoch. Discard existing telemetry
+    /// and capture-time history while retaining UI state and timeout policy.
+    /// Before calling, the platform must stop producers, discard old queued
+    /// samples and deadlines, and coordinate all other consumers (including
+    /// timers, source selectors, trip state and watchdog). Resume producers
+    /// only with timestamps from the new trustworthy epoch. Schedule another
+    /// iteration to display unavailable data, and wake the platform if needed.
+    /// This method cannot distinguish delayed old samples from new captures.
+    pub fn begin_clock_epoch(&mut self) {
+        self.freshness.begin_clock_epoch();
+        self.last_now_ms = None;
+    }
     /// Call when the framebuffer is replaced or its retained contents are lost.
     /// The next iteration clears, redraws and presents the whole new buffer,
     /// retaining the UI and telemetry state. Synchronize the swap with all
@@ -781,6 +793,52 @@ mod tests {
         assert_eq!(recovered.iteration.clock_status, ClockStatus::Available);
         assert!(recovered.waited);
         assert_eq!(platform.calls, calls + 1);
+    }
+
+    #[test]
+    fn explicit_clock_epoch_recovery_preserves_navigation_and_clears_telemetry() {
+        use axia_telemetry::Sample;
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 50);
+        platform.inner.now = Some(100);
+        platform.inner.remaining = 1;
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                rpm: Reading::valid(2_400),
+                ..Telemetry::default()
+            },
+            Some(100),
+        ));
+        let initial = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(initial.iteration.next_telemetry_deadline_ms, Some(150));
+        assert_eq!(kernel.screen(), Screen::Engine);
+        let with_data = platform.inner.pixels;
+
+        platform.inner.now = Some(1);
+        let bad_clock = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(bad_clock.iteration.clock_status, ClockStatus::WentBackwards);
+        assert!(!bad_clock.waited);
+        // The platform has discarded old-epoch input and coordinated the
+        // other consumers before explicitly adopting the replacement epoch.
+        kernel.begin_clock_epoch();
+        let recovered = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(recovered.iteration.clock_status, ClockStatus::Available);
+        assert_eq!(recovered.iteration.next_telemetry_deadline_ms, None);
+        assert!(recovered.waited);
+        assert_eq!(kernel.screen(), Screen::Engine);
+        assert_ne!(platform.inner.pixels, with_data);
+
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                rpm: Reading::valid(2_400),
+                ..Telemetry::default()
+            },
+            Some(2),
+        ));
+        platform.inner.now = Some(2);
+        let fresh = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(fresh.iteration.next_telemetry_deadline_ms, Some(52));
+        assert_eq!(platform.inner.pixels, with_data);
     }
 
     #[test]

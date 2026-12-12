@@ -210,6 +210,42 @@ fn main() -> ! {
         {
             panic!("kernel waited without a clock");
         }
+        // Separate synthetic epoch-recovery probe; no producer or other clock
+        // consumer is active in this scenario.
+        let mut epoch_kernel =
+            Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 50);
+        platform.now_ms = Some(100);
+        platform.sample = Some(Sample::uniform(
+            axia_telemetry::Telemetry {
+                rpm: axia_telemetry::Reading::valid(2400),
+                ..axia_telemetry::Telemetry::default()
+            },
+            Some(100),
+        ));
+        if epoch_kernel
+            .run_once(&mut platform)
+            .unwrap()
+            .next_telemetry_deadline_ms
+            != Some(150)
+        {
+            panic!("epoch initial deadline");
+        }
+        platform.now_ms = Some(5);
+        if epoch_kernel.run_once(&mut platform).unwrap().clock_status
+            != axia_kernel::ClockStatus::WentBackwards
+        {
+            panic!("epoch regression not detected");
+        }
+        epoch_kernel.begin_clock_epoch();
+        let recovered = epoch_kernel.run_once(&mut platform).unwrap();
+        if recovered.clock_status != axia_kernel::ClockStatus::Available
+            || recovered.next_telemetry_deadline_ms.is_some()
+        {
+            panic!("epoch recovery retained old telemetry");
+        }
+        // Both kernels used the same RAM framebuffer in this probe.
+        kernel.invalidate_framebuffer();
+        hprintln!("AXIA: explicit clock epoch recovery OK");
         // A fixed logical time suffices for the input-only WFI test below;
         // it does not measure elapsed time or support a timed wait.
         platform.now_ms = Some(0);
