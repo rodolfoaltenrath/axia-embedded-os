@@ -81,20 +81,23 @@ impl Telemetry {
     /// Calendar validity only; this does not establish clock accuracy,
     /// timezone or whether the source has synchronized with a trusted clock.
     fn valid_calendar(&self) -> bool {
-        if !(1..=9999).contains(&self.year) || self.hour > 23 || self.minute > 59 {
-            return false;
-        }
-        let leap = self.year.is_multiple_of(4)
-            && (!self.year.is_multiple_of(100) || self.year.is_multiple_of(400));
-        let days = match self.month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 if leap => 29,
-            2 => 28,
-            _ => return false,
-        };
-        (1..=days).contains(&self.day)
+        valid_calendar(self.day, self.month, self.year, self.hour, self.minute)
     }
+}
+
+fn valid_calendar(day: u8, month: u8, year: u16, hour: u8, minute: u8) -> bool {
+    if !(1..=9999).contains(&year) || hour > 23 || minute > 59 {
+        return false;
+    }
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
 }
 /// Capture times share the platform's monotonic clock domain. A missing time
 /// means the corresponding reading's age is unknown and cannot be trusted.

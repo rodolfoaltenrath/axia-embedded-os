@@ -69,6 +69,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 
 - **Entregue:** leituras inicialmente indisponíveis; qualidade e expiração por campo; proteção contra horários ausentes, futuros e fora de ordem; simulação de dados.
 - **Entregue:** validação de data e hora civil, incluindo anos bissextos, antes da exibição; amostras corrigidas precisam de um novo horário de aquisição.
+- **Entregue:** a composição por fontes verifica também o calendário antes da seleção, permitindo usar uma reserva válida mais recente quando a fonte prioritária publica uma data impossível. Testes cobrem reserva antiga, recuperação com nova captura e execução ARMv6 no QEMU; a validade civil não garante precisão ou sincronização.
 - **Entregue:** manutenção do maior horário observado após regressão ou ausência de relógio e rejeição de valores conflitantes que reutilizem o mesmo instante de captura, com verificação até a renderização.
 - **Entregue:** conflitos de dados com o mesmo horário invalidam o campo no agregador ou a fonte afetada no seletor, sem invalidar os demais; uma captura mais recente permite recuperação. Testes verificam apresentação, continuidade conservadora da viagem e execução ARMv6 no QEMU.
 - **Entregue:** agregação `no_std` de atualizações parciais, preservando horários por campo e rejeitando horários duplicados, antigos, futuros ou com relógio indisponível/regressivo; integração testada com expiração no núcleo.

@@ -274,6 +274,42 @@ extern "C" fn rust_main() -> ! {
         panic!("invalid calendar");
     }
     write0(b"AXIA: ARMv6 invalid calendar rejected\n\0");
+    let mut clocks =
+        axia_telemetry::sources::Sources::new(axia_telemetry::sources::SourceTimeouts::uniform([
+            100, 100,
+        ]));
+    let calendar = |day, year, captured_at_ms| axia_telemetry::aggregate::Update {
+        clock: Some(axia_telemetry::aggregate::Timed {
+            value: axia_telemetry::aggregate::Clock {
+                day,
+                month: 2,
+                year,
+                hour: 12,
+                minute: 0,
+                quality: axia_telemetry::Quality::Valid,
+            },
+            captured_at_ms,
+        }),
+        ..Default::default()
+    };
+    clocks.observe(0, calendar(28, 2025, 1), Some(1)).unwrap();
+    if clocks.evaluate(Some(1)).sources.clock != Some(0) {
+        panic!("primary calendar source");
+    }
+    clocks.observe(1, calendar(29, 2024, 2), Some(2)).unwrap();
+    clocks.observe(0, calendar(29, 2025, 3), Some(3)).unwrap();
+    let fallback = clocks.evaluate(Some(3));
+    if fallback.sources.clock != Some(1)
+        || fallback.sample.data.clock_quality != axia_telemetry::Quality::Valid
+        || fallback.sample.captured_at_ms.clock != Some(2)
+    {
+        panic!("calendar source fallback");
+    }
+    clocks.observe(0, calendar(28, 2025, 4), Some(4)).unwrap();
+    if clocks.evaluate(Some(4)).sources.clock != Some(0) {
+        panic!("calendar source recovery");
+    }
+    write0(b"AXIA: ARMv6 calendar source fallback OK\n\0");
     let mut counter = axia_hal::clock::CounterClock::new(8, 1000, 100).unwrap();
     let captured = counter.sample(250).unwrap();
     let mut freshness = axia_telemetry::Freshness::new(8);

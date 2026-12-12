@@ -99,6 +99,7 @@ impl<const N: usize> Sources<N> {
     /// Publish a partial source update. Each populated field is independently
     /// accepted or rejected; invalid source indexes leave all fields untouched.
     /// A conflicting duplicate is rejected but invalidates that source's field.
+    /// An impossible valid calendar is marked invalid before source selection.
     /// Always evaluate after an update, even if all fields were rejected.
     pub fn observe(
         &mut self,
@@ -131,12 +132,20 @@ impl<const N: usize> Sources<N> {
         put!(average_tenths, update.average_tenths);
         put!(
             clock,
-            update.clock.map(|item| Timed {
-                value: Reading {
-                    value: item.value,
-                    quality: item.value.quality
-                },
-                captured_at_ms: item.captured_at_ms,
+            update.clock.map(|mut item| {
+                let c = &mut item.value;
+                if c.quality == Quality::Valid
+                    && !crate::valid_calendar(c.day, c.month, c.year, c.hour, c.minute)
+                {
+                    c.quality = Quality::Invalid;
+                }
+                Timed {
+                    value: Reading {
+                        value: *c,
+                        quality: c.quality,
+                    },
+                    captured_at_ms: item.captured_at_ms,
+                }
             })
         );
         put!(
@@ -274,6 +283,98 @@ mod tests {
             }),
             ..Update::default()
         }
+    }
+
+    #[test]
+    fn invalid_calendar_uses_newer_backup_and_primary_recovers_on_new_capture() {
+        let clock = |day, month, year, time| Update {
+            clock: Some(Timed {
+                value: Clock {
+                    day,
+                    month,
+                    year,
+                    hour: 12,
+                    minute: 34,
+                    quality: Quality::Valid,
+                },
+                captured_at_ms: time,
+            }),
+            ..Update::default()
+        };
+        let mut sources = Sources::new(SourceTimeouts::uniform([100, 100]));
+        sources
+            .observe(0, clock(28, 2, 2025, 10), Some(10))
+            .unwrap();
+        let first = sources.evaluate(Some(10));
+        assert_eq!(first.sources.clock, Some(0));
+        sources
+            .observe(1, clock(29, 2, 2024, 11), Some(11))
+            .unwrap();
+        // February 29 in a common year is impossible; the backup was captured
+        // after the previously published clock and is eligible for selection.
+        sources
+            .observe(0, clock(29, 2, 2025, 12), Some(12))
+            .unwrap();
+        let fallback = sources.evaluate(Some(12));
+        assert_eq!(fallback.sources.clock, Some(1));
+        assert_eq!(fallback.sample.captured_at_ms.clock, Some(11));
+        assert_eq!(fallback.sample.data.clock_quality, Quality::Valid);
+        assert_eq!(
+            (fallback.sample.data.day, fallback.sample.data.year),
+            (29, 2024)
+        );
+        let mut freshness = Freshness::new(100);
+        freshness.observe(first.sample);
+        freshness.update(Some(10));
+        freshness.observe(fallback.sample);
+        assert_eq!(freshness.update(Some(12)).clock_quality, Quality::Valid);
+        // Correcting a capture without a new timestamp cannot rehabilitate it.
+        sources
+            .observe(0, clock(28, 2, 2025, 12), Some(12))
+            .unwrap();
+        assert_eq!(sources.evaluate(Some(12)).sources.clock, Some(1));
+        sources.observe(0, clock(1, 3, 2025, 13), Some(13)).unwrap();
+        let recovered = sources.evaluate(Some(13));
+        assert_eq!(recovered.sources.clock, Some(0));
+        assert_eq!(recovered.sample.captured_at_ms.clock, Some(13));
+        freshness.observe(recovered.sample);
+        assert_eq!(freshness.update(Some(13)).clock_quality, Quality::Valid);
+        assert_eq!(
+            (
+                freshness.update(Some(13)).month,
+                freshness.update(Some(13)).day
+            ),
+            (3, 1)
+        );
+    }
+
+    #[test]
+    fn impossible_calendar_does_not_displace_newer_published_clock_with_old_backup() {
+        let mut sources = Sources::new(SourceTimeouts::uniform([100, 100]));
+        let clock = |day, time| Update {
+            clock: Some(Timed {
+                value: Clock {
+                    day,
+                    month: 4,
+                    year: 2026,
+                    hour: 0,
+                    minute: 0,
+                    quality: Quality::Valid,
+                },
+                captured_at_ms: time,
+            }),
+            ..Update::default()
+        };
+        sources.observe(1, clock(1, 1), Some(1)).unwrap();
+        sources.observe(0, clock(2, 5), Some(5)).unwrap();
+        assert_eq!(sources.evaluate(Some(5)).sources.clock, Some(0));
+        sources.observe(0, clock(31, 6), Some(6)).unwrap();
+        let lost = sources.evaluate(Some(6));
+        assert_eq!(lost.sources.clock, None);
+        assert_eq!(lost.sample.data.clock_quality, Quality::Unavailable);
+        assert_eq!(lost.sample.captured_at_ms.clock, None);
+        sources.observe(1, clock(3, 7), Some(7)).unwrap();
+        assert_eq!(sources.evaluate(Some(7)).sources.clock, Some(1));
     }
 
     #[test]
