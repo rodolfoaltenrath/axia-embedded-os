@@ -390,6 +390,70 @@ mod tests {
         assert!(!kernel.run_once(&mut platform).unwrap().rendered);
         assert_eq!(platform.pixels, unavailable);
     }
+
+    #[test]
+    fn missing_required_source_warns_even_if_reported_status_is_normal() {
+        use axia_telemetry::{
+            aggregate::{Timed, Update},
+            sources::{RequiredFields, SourceTimeouts, Sources},
+            Status,
+        };
+        let mut timeouts = SourceTimeouts::uniform([100]);
+        timeouts.speed = [10];
+        let mut sources = Sources::new(timeouts);
+        let speed = |time| Update {
+            speed: Some(Timed {
+                value: Reading::valid(42),
+                captured_at_ms: time,
+            }),
+            ..Update::default()
+        };
+        let status = |time| Update {
+            status: Some(Timed {
+                value: Status::Normal,
+                captured_at_ms: time,
+            }),
+            ..Update::default()
+        };
+        sources.observe(0, speed(1), Some(1)).unwrap();
+        sources.observe(0, status(1), Some(1)).unwrap();
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: None,
+            now: Some(1),
+        };
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let normal = sources.evaluate(Some(1));
+        assert!(normal.missing_required(RequiredFields::SPEED).is_empty());
+        platform.sample = Some(normal.sample);
+        kernel.run_once(&mut platform).unwrap();
+        let normal_pixels = platform.pixels;
+
+        sources.observe(0, status(11), Some(11)).unwrap();
+        let failed = sources.evaluate(Some(11));
+        assert_eq!(failed.sample.data.status, Status::Normal);
+        assert_eq!(
+            failed.missing_required(RequiredFields::SPEED),
+            RequiredFields::SPEED
+        );
+        kernel.set_local_warning(!failed.missing_required(RequiredFields::SPEED).is_empty());
+        platform.sample = Some(failed.sample);
+        platform.now = Some(11);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_ne!(platform.pixels, normal_pixels);
+
+        sources.observe(0, speed(12), Some(12)).unwrap();
+        let recovered = sources.evaluate(Some(12));
+        assert!(recovered.missing_required(RequiredFields::SPEED).is_empty());
+        kernel.set_local_warning(false);
+        platform.sample = Some(recovered.sample);
+        platform.now = Some(12);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(platform.pixels, normal_pixels);
+    }
     impl Platform for TestPlatform {
         type PresentError = ();
         fn poll_input(&mut self) -> Option<Input> {

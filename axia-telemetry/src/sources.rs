@@ -65,6 +65,62 @@ pub struct SourceIndices {
     pub status: Option<usize>,
 }
 
+/// Fields an application requires for its own health policy. These flags do
+/// not define which sensors are appropriate for a particular device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequiredFields(u16);
+impl RequiredFields {
+    pub const SPEED: Self = Self(1 << 0);
+    pub const RPM: Self = Self(1 << 1);
+    pub const ENGINE_TEMP: Self = Self(1 << 2);
+    pub const VOLTAGE: Self = Self(1 << 3);
+    pub const OUTSIDE_TEMP: Self = Self(1 << 4);
+    pub const DISTANCE: Self = Self(1 << 5);
+    pub const ELAPSED: Self = Self(1 << 6);
+    pub const AVERAGE: Self = Self(1 << 7);
+    pub const CLOCK: Self = Self(1 << 8);
+    pub const STATUS: Self = Self(1 << 9);
+    pub const ALL: Self = Self((1 << 10) - 1);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl Evaluation {
+    /// Return the required fields for which no eligible source was selected.
+    /// A selected warning status is still present: this checks availability,
+    /// not the meaning or plausibility of a selected value. Reevaluate after
+    /// updates and at `next_deadline_ms` before relying on the result.
+    pub fn missing_required(&self, required: RequiredFields) -> RequiredFields {
+        let fields = [
+            self.sources.speed,
+            self.sources.rpm,
+            self.sources.engine_temp,
+            self.sources.voltage_tenths,
+            self.sources.outside_temp,
+            self.sources.distance_tenths,
+            self.sources.elapsed_seconds,
+            self.sources.average_tenths,
+            self.sources.clock,
+            self.sources.status,
+        ];
+        let mut missing = 0;
+        for (index, source) in fields.iter().enumerate() {
+            if source.is_none() {
+                missing |= 1 << index;
+            }
+        }
+        RequiredFields(required.0 & missing)
+    }
+}
+
 /// Each field is selected independently; lower source indexes have priority.
 /// Invalid/stale/unavailable readings are not eligible. A fallback or recovery
 /// must have a capture newer than the last published value for that field.
@@ -283,6 +339,59 @@ mod tests {
             }),
             ..Update::default()
         }
+    }
+
+    #[test]
+    fn required_fields_report_absence_failover_expiry_and_clock_failure() {
+        let required = RequiredFields::SPEED
+            .union(RequiredFields::RPM)
+            .union(RequiredFields::STATUS);
+        let mut sources = Sources::new(SourceTimeouts::uniform([10, 20]));
+        let empty = sources.evaluate(Some(0));
+        assert_eq!(
+            empty.missing_required(RequiredFields::ALL),
+            RequiredFields::ALL
+        );
+        assert!(empty.missing_required(RequiredFields::default()).is_empty());
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: speed(60, 1).speed,
+                    rpm: Some(Timed {
+                        value: Reading::valid(2_000),
+                        captured_at_ms: 1,
+                    }),
+                    status: Some(Timed {
+                        value: Status::Warning,
+                        captured_at_ms: 1,
+                    }),
+                    ..Update::default()
+                },
+                Some(1),
+            )
+            .unwrap();
+        assert!(sources
+            .evaluate(Some(1))
+            .missing_required(required)
+            .is_empty());
+        sources.observe(1, speed(62, 2), Some(2)).unwrap();
+        let expired = sources.evaluate(Some(11));
+        assert_eq!(expired.sources.speed, Some(1));
+        assert_eq!(
+            expired.missing_required(required),
+            RequiredFields::RPM.union(RequiredFields::STATUS)
+        );
+        let missing = sources.evaluate(Some(22)).missing_required(required);
+        assert_eq!(missing, required);
+        assert!(missing.contains(RequiredFields::SPEED));
+        assert!(!missing.contains(RequiredFields::CLOCK));
+        assert_eq!(sources.evaluate(None).missing_required(required), required);
+        sources.observe(0, speed(65, 23), Some(23)).unwrap();
+        assert_eq!(
+            sources.evaluate(Some(23)).missing_required(required),
+            RequiredFields::RPM.union(RequiredFields::STATUS)
+        );
     }
 
     #[test]

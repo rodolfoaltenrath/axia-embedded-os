@@ -75,6 +75,15 @@ A janela exige QEMU compilado com o backend gráfico escolhido e um ambiente gr�
 
 O comando serial `v` alterna o viewport completo e uma prévia com margens. A mudança é aplicada no laço principal após a entrada acordar a bancada; tela, tema e telemetria são preservados. A prova gráfica com `--probe` captura a área reduzida, navega e confirma a restauração da imagem original. Essa geometria é apenas demonstrativa.
 
+O painel considera a velocidade obrigatória como política de demonstração, independentemente do estado fornecido pela fonte. A imagem `qemu-display-probe` aceita `g` para suspender e retomar apenas as atualizações sintéticas de velocidade, mantendo a fonte de estado ativa. A prova em Rust abaixo verifica por captura que a expiração provoca alerta mesmo quando o estado recebido é normal, permite navegação e volta ao normal após a recuperação:
+
+```sh
+rustc --edition 2021 -D warnings scripts/qemu-required-speed-smoke.rs -o /tmp/axia-required-speed-smoke
+/tmp/axia-required-speed-smoke target/armv6-none-eabi/release/axia-qemu-raspi-display
+```
+
+Compile antes a imagem `qemu-display-probe`, como na prova gráfica. O teste usa sockets Unix e QEMU no host; não define quais campos são obrigatórios no GP-430.
+
 Na variante persistente, a prova também alterna o viewport enquanto uma confirmação de armazenamento está retida, antes de continuar a navegação e o reset. Isso verifica que essas ações são processadas durante a espera cooperativa, sem estabelecer um limite de latência no hardware real.
 
 Para verificar sem janela, execute `python3 scripts/qemu-raspi-display-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display`; o teste envia comandos seriais e usa o monitor do QEMU para capturar e comparar as telas e os temas. Passe `--save arquivo.ppm` para guardar a tela inicial sem sobrescrever outro arquivo. No Windows com QEMU e Python no WSL, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-raspi-display-smoke.ps1 -Distribution FedoraLinux-44`; omita `-Distribution` para usar a distribuição padrão.

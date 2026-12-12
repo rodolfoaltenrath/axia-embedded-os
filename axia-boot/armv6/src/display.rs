@@ -14,7 +14,7 @@ use axia_kernel::{
 use axia_render::{Framebuffer, PixelFormat, Rect};
 use axia_telemetry::{
     aggregate::{Clock, Timed, Update},
-    sources::{SourceTimeouts, Sources},
+    sources::{RequiredFields, SourceTimeouts, Sources},
     trip::Trip,
     Quality, Reading, Sample, Status, Telemetry,
 };
@@ -549,6 +549,8 @@ struct DisplayPlatform<'a> {
     force_timer_pending: bool,
     #[cfg(feature = "qemu-display-probe")]
     suppress_supervision_timer: bool,
+    #[cfg(feature = "qemu-display-probe")]
+    suppress_speed_updates: bool,
 }
 impl Platform for DisplayPlatform<'_> {
     type PresentError = Infallible;
@@ -614,6 +616,17 @@ impl Platform for DisplayPlatform<'_> {
                 b'h' => {
                     self.suppress_supervision_timer = true;
                     write0(b"AXIA: QEMU supervision timer reports suppressed\n\0");
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'g' => {
+                    self.suppress_speed_updates = !self.suppress_speed_updates;
+                    self.source_change = true;
+                    self.control_pending = true;
+                    write0(if self.suppress_speed_updates {
+                        b"AXIA: QEMU speed updates suppressed\n\0"
+                    } else {
+                        b"AXIA: QEMU speed updates resumed\n\0"
+                    });
                 }
                 #[cfg(feature = "qemu-display-probe")]
                 b'e' => {
@@ -1086,6 +1099,8 @@ extern "C" fn rust_main() -> ! {
         force_timer_pending: false,
         #[cfg(feature = "qemu-display-probe")]
         suppress_supervision_timer: false,
+        #[cfg(feature = "qemu-display-probe")]
+        suppress_speed_updates: false,
     };
     let mut kernel =
         Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 5_000);
@@ -1126,6 +1141,8 @@ extern "C" fn rust_main() -> ! {
     let mut save_kind: Option<SaveKind> = None;
     #[cfg(feature = "qemu-display-probe")]
     let mut previous_speed_source = Some(0);
+    #[cfg(feature = "qemu-display-probe")]
+    let mut previously_hidden_speed_fault = false;
     loop {
         // The IRQ handler never logs; report new loss in the main loop.
         let dropped = with_irq_masked(|| unsafe {
@@ -1207,14 +1224,20 @@ extern "C" fn rust_main() -> ! {
                     next.speed = Reading::valid(65 + ((now / 1_000) % 20) as u16);
                     next.rpm = Reading::valid(2_380 + ((now / 1_000) % 20) as u16 * 20);
                 }
-                publish_speeds(
-                    &mut sources,
-                    next.speed.value,
-                    now,
-                    platform.primary_speed,
-                    platform.backup_speed,
-                    platform.invalid_primary_speed,
-                );
+                #[cfg(feature = "qemu-display-probe")]
+                let publish_speed = !platform.suppress_speed_updates;
+                #[cfg(not(feature = "qemu-display-probe"))]
+                let publish_speed = true;
+                if publish_speed {
+                    publish_speeds(
+                        &mut sources,
+                        next.speed.value,
+                        now,
+                        platform.primary_speed,
+                        platform.backup_speed,
+                        platform.invalid_primary_speed,
+                    );
+                }
                 let speed = sources.evaluate(Some(now));
                 if speed.clock_error {
                     panic!("source clock");
@@ -1409,11 +1432,26 @@ extern "C" fn rust_main() -> ! {
         if selected.clock_error {
             panic!("source clock");
         }
+        // Demonstration policy only: a selected speed is required even if the
+        // independently published status still says normal.
+        let missing_speed = !selected.missing_required(RequiredFields::SPEED).is_empty();
         #[cfg(feature = "qemu-display-storage")]
-        let local_warning = supervision.is_none() || storage_fault;
+        let local_warning = supervision.is_none() || storage_fault || missing_speed;
         #[cfg(not(feature = "qemu-display-storage"))]
-        let local_warning = supervision.is_none();
+        let local_warning = supervision.is_none() || missing_speed;
         kernel.set_local_warning(local_warning);
+        #[cfg(feature = "qemu-display-probe")]
+        {
+            let hidden_fault = missing_speed && selected.sample.data.status == Status::Normal;
+            if hidden_fault != previously_hidden_speed_fault {
+                previously_hidden_speed_fault = hidden_fault;
+                write0(if hidden_fault {
+                    b"AXIA: QEMU required speed missing while source status normal\n\0"
+                } else {
+                    b"AXIA: QEMU required speed restored or source status changed\n\0"
+                });
+            }
+        }
         #[cfg(feature = "qemu-display-probe")]
         if selected.sources.speed != previous_speed_source {
             previous_speed_source = selected.sources.speed;

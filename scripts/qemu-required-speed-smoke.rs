@@ -1,0 +1,185 @@
+//! QEMU-only integration test, built with rustc and requiring no Rust dependencies.
+use std::env;
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+struct Guest {
+    process: Child,
+    dir: PathBuf,
+    log: PathBuf,
+}
+impl Drop for Guest {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+impl Guest {
+    fn check(&mut self) -> Result<String> {
+        let output = fs::read_to_string(&self.log)?;
+        if self.process.try_wait()?.is_some()
+            || output.contains("display FAILED")
+            || output.contains("QEMU fatal ")
+            || output.contains("supervision fault")
+            || output.contains("UART input lost")
+        {
+            return Err(format!("QEMU falhou: {output}").into());
+        }
+        Ok(output)
+    }
+    fn wait_marker(&mut self, marker: &str, previous: usize) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let output = self.check()?;
+            if output.matches(marker).count() > previous {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("mensagem ausente: {marker}; log: {output}").into());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+fn connect(path: &Path, guest: &mut Guest) -> Result<UnixStream> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match UnixStream::connect(path) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                return Ok(stream);
+            }
+            Err(error) if Instant::now() >= deadline => return Err(error.into()),
+            Err(_) => {
+                guest.check()?;
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+fn prompt(stream: &mut UnixStream) -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut byte = [0];
+    while !buffer.ends_with(b"(qemu) ") {
+        stream.read_exact(&mut byte)?;
+        buffer.push(byte[0]);
+        if buffer.len() > 65_536 {
+            return Err("resposta excessiva do monitor".into());
+        }
+    }
+    Ok(())
+}
+fn status_color(guest: &mut Guest, monitor: &mut UnixStream, red: bool) -> Result<()> {
+    let path = guest.dir.join("screen.ppm");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        guest.check()?;
+        write!(monitor, "screendump {}\n", path.display())?;
+        prompt(monitor)?;
+        let bytes = fs::read(&path)?;
+        let mut lines = bytes.splitn(4, |&byte| byte == b'\n');
+        if lines.next() != Some(&b"P6"[..])
+            || lines.next() != Some(&b"480 272"[..])
+            || lines.next() != Some(&b"255"[..])
+        {
+            return Err("captura de framebuffer inesperada".into());
+        }
+        let pixels = lines.next().ok_or("captura incompleta")?;
+        if pixels.len() != 480 * 272 * 3 {
+            return Err("captura incompleta".into());
+        }
+        let offset = (214 * 480 + 16) * 3;
+        let (r, g, b) = (
+            pixels[offset] as u16,
+            pixels[offset + 1] as u16,
+            pixels[offset + 2] as u16,
+        );
+        if if red {
+            2 * r > 3 * g && 2 * r > 3 * b
+        } else {
+            g > r && g > b
+        } {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("indicador não mudou de cor".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let image = args
+        .next()
+        .ok_or("uso: qemu-required-speed-smoke IMAGEM [QEMU]")?;
+    let qemu = args.next().unwrap_or_else(|| "qemu-system-arm".into());
+    if args.next().is_some() {
+        return Err("argumentos em excesso".into());
+    }
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = env::temp_dir().join(format!("axia-required-{}-{unique}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let log = dir.join("qemu.log");
+    let output = File::create(&log)?;
+    let serial_path = dir.join("serial.sock");
+    let monitor_path = dir.join("monitor.sock");
+    let process = match Command::new(qemu)
+        .args(["-M", "raspi0", "-display", "none", "-serial"])
+        .arg(format!("unix:{},server=on,wait=off", serial_path.display()))
+        .arg("-monitor")
+        .arg(format!(
+            "unix:{},server=on,wait=off",
+            monitor_path.display()
+        ))
+        .args(["-semihosting-config", "enable=on,target=native", "-kernel"])
+        .arg(image)
+        .stdout(Stdio::from(output.try_clone()?))
+        .stderr(Stdio::from(output))
+        .spawn()
+    {
+        Ok(process) => process,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(error.into());
+        }
+    };
+    let mut guest = Guest { process, dir, log };
+    guest.wait_marker("AXIA: QEMU raspi0 display ready\n", 0)?;
+    let mut serial = connect(&serial_path, &mut guest)?;
+    let mut monitor = connect(&monitor_path, &mut guest)?;
+    prompt(&mut monitor)?;
+    serial.write_all(b"l")?;
+    guest.wait_marker("AXIA: QEMU live telemetry enabled\n", 0)?;
+    guest.wait_marker("AXIA: QEMU telemetry update\n", 0)?;
+    status_color(&mut guest, &mut monitor, false)?;
+    serial.write_all(b"g")?;
+    guest.wait_marker("AXIA: QEMU speed updates suppressed\n", 0)?;
+    guest.wait_marker(
+        "AXIA: QEMU required speed missing while source status normal\n",
+        0,
+    )?;
+    status_color(&mut guest, &mut monitor, true)?;
+    serial.write_all(b"2")?;
+    guest.wait_marker("AXIA: QEMU screen engine\n", 0)?;
+    serial.write_all(b"1")?;
+    guest.wait_marker("AXIA: QEMU screen home\n", 0)?;
+    serial.write_all(b"g")?;
+    guest.wait_marker("AXIA: QEMU speed updates resumed\n", 0)?;
+    guest.wait_marker(
+        "AXIA: QEMU required speed restored or source status changed\n",
+        0,
+    )?;
+    status_color(&mut guest, &mut monitor, false)?;
+    println!("AXIA: required speed loss, warning, navigation and recovery OK");
+    Ok(())
+}
