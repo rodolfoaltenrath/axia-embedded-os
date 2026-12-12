@@ -276,6 +276,157 @@ impl Framer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiverFault {
+    ClockUnavailable,
+    ClockWentBackwards,
+    DeadlineOverflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiverEvent {
+    /// First-byte time describes transport receipt, not measurement time.
+    Speed {
+        reading: Reading<u16>,
+        first_byte_ms: u64,
+    },
+    Other,
+    Rejected(Error),
+    FrameTimeout,
+    InputLost,
+}
+
+/// Bounded NMEA framing with a platform-provided monotonic receipt clock.
+/// This does not read a UART, wake a CPU, or establish fix acquisition time.
+pub struct Receiver {
+    framer: Framer,
+    frame_timeout_ms: u64,
+    started_at: Option<u64>,
+    deadline: Option<u64>,
+    last_now: Option<u64>,
+    fault: Option<ReceiverFault>,
+}
+impl Receiver {
+    /// Timeout is exclusive: a byte at the deadline is too late. A zero
+    /// timeout cannot receive a sentence and is rejected.
+    pub fn new(frame_timeout_ms: u64) -> Option<Self> {
+        (frame_timeout_ms != 0).then_some(Self {
+            framer: Framer::new(),
+            frame_timeout_ms,
+            started_at: None,
+            deadline: None,
+            last_now: None,
+            fault: None,
+        })
+    }
+
+    /// A fault is not an empty schedule. Recover by coordinating consumers
+    /// and constructing a new receiver in a trusted clock epoch.
+    pub fn next_deadline(&self) -> Result<Option<u64>, ReceiverFault> {
+        self.fault.map_or(Ok(self.deadline), Err)
+    }
+
+    fn clear_frame(&mut self) {
+        self.framer.reset();
+        self.started_at = None;
+        self.deadline = None;
+    }
+
+    fn observe_clock(&mut self, now: Option<u64>) -> Result<u64, ReceiverFault> {
+        if let Some(fault) = self.fault {
+            return Err(fault);
+        }
+        let result = match now {
+            None => Err(ReceiverFault::ClockUnavailable),
+            Some(now) if self.last_now.is_some_and(|last| now < last) => {
+                Err(ReceiverFault::ClockWentBackwards)
+            }
+            Some(now) => Ok(now),
+        };
+        match result {
+            Ok(now) => {
+                self.last_now = Some(now);
+                Ok(now)
+            }
+            Err(fault) => {
+                self.clear_frame();
+                self.fault = Some(fault);
+                Err(fault)
+            }
+        }
+    }
+
+    /// Notify loss, overflow or disconnect. This discards any partial frame,
+    /// but does not itself invalidate a previously published speed or clear a
+    /// clock fault; the application must propagate the loss to its source.
+    pub fn input_lost(&mut self) -> ReceiverEvent {
+        self.clear_frame();
+        ReceiverEvent::InputLost
+    }
+
+    /// Call at `next_deadline`, even if no new byte arrives. The platform is
+    /// responsible for arranging a wakeup and reporting the event upstream.
+    pub fn expire(&mut self, now: Option<u64>) -> Result<Option<ReceiverEvent>, ReceiverFault> {
+        let now = self.observe_clock(now)?;
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.clear_frame();
+            Ok(Some(ReceiverEvent::FrameTimeout))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Feed one byte with a monotonic receipt time. Buffered input must carry
+    /// trustworthy timestamps from the platform; the time it is dequeued is
+    /// not proof of when it arrived. The first-byte receipt time is not proof
+    /// of when the receiver measured speed or of the fix's age.
+    pub fn push(
+        &mut self,
+        byte: u8,
+        now: Option<u64>,
+    ) -> Result<Option<ReceiverEvent>, ReceiverFault> {
+        let now = self.observe_clock(now)?;
+        let expired = self.deadline.is_some_and(|deadline| now >= deadline);
+        if expired {
+            self.clear_frame();
+        }
+        if byte == b'$' {
+            let Some(deadline) = now.checked_add(self.frame_timeout_ms) else {
+                self.clear_frame();
+                self.fault = Some(ReceiverFault::DeadlineOverflow);
+                return Err(ReceiverFault::DeadlineOverflow);
+            };
+            let event = self.framer.push_sentence(byte);
+            self.started_at = Some(now);
+            self.deadline = Some(deadline);
+            return Ok(if expired {
+                Some(ReceiverEvent::FrameTimeout)
+            } else {
+                event.map(|result| match result {
+                    Err(error) => ReceiverEvent::Rejected(error),
+                    Ok(_) => unreachable!(),
+                })
+            });
+        }
+        if expired {
+            return Ok(Some(ReceiverEvent::FrameTimeout));
+        }
+        let Some(result) = self.framer.push_sentence(byte) else {
+            return Ok(None);
+        };
+        let start = self.started_at.take();
+        self.deadline = None;
+        Ok(Some(match result {
+            Ok(Sentence::Speed(reading)) => ReceiverEvent::Speed {
+                reading,
+                first_byte_ms: start.expect("framer starts with a timestamp"),
+            },
+            Ok(Sentence::Other) => ReceiverEvent::Other,
+            Err(error) => ReceiverEvent::Rejected(error),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -472,6 +623,198 @@ mod tests {
                 Err(Error::Unsupported)
             ]
         );
+    }
+
+    #[test]
+    fn receiver_reports_first_byte_time_without_treating_it_as_fix_time() {
+        let message = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let mut receiver = Receiver::new(100).unwrap();
+        assert_eq!(receiver.push(message[0], Some(100)), Ok(None));
+        assert_eq!(receiver.next_deadline(), Ok(Some(200)));
+        let mut event = None;
+        for &byte in &message[1..] {
+            if let Some(value) = receiver.push(byte, Some(199)).unwrap() {
+                event = Some(value);
+            }
+        }
+        assert_eq!(
+            event,
+            Some(ReceiverEvent::Speed {
+                reading: Reading::valid(41),
+                first_byte_ms: 100
+            })
+        );
+        assert_eq!(receiver.next_deadline(), Ok(None));
+        assert_eq!(receiver.expire(Some(200)), Ok(None));
+    }
+
+    #[test]
+    fn receiver_times_out_partial_frames_and_resynchronizes_on_a_new_start() {
+        let message = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let mut receiver = Receiver::new(10).unwrap();
+        assert_eq!(receiver.push(b'$', Some(0)), Ok(None));
+        assert_eq!(receiver.push(b'G', Some(1)), Ok(None));
+        assert_eq!(receiver.expire(Some(9)), Ok(None));
+        // The byte both exposes the expired frame and starts the next one.
+        assert_eq!(
+            receiver.push(b'$', Some(10)),
+            Ok(Some(ReceiverEvent::FrameTimeout))
+        );
+        assert_eq!(receiver.next_deadline(), Ok(Some(20)));
+        let mut event = None;
+        for &byte in &message[1..] {
+            if let Some(value) = receiver.push(byte, Some(11)).unwrap() {
+                event = Some(value);
+            }
+        }
+        assert_eq!(
+            event,
+            Some(ReceiverEvent::Speed {
+                reading: Reading::valid(41),
+                first_byte_ms: 10
+            })
+        );
+        assert_eq!(receiver.push(b'$', Some(12)), Ok(None));
+        assert_eq!(
+            receiver.expire(Some(22)),
+            Ok(Some(ReceiverEvent::FrameTimeout))
+        );
+        assert_eq!(receiver.next_deadline(), Ok(None));
+        assert_eq!(receiver.expire(Some(23)), Ok(None));
+    }
+
+    #[test]
+    fn receiver_reports_interruption_loss_and_latched_clock_failures() {
+        assert!(Receiver::new(0).is_none());
+        let mut receiver = Receiver::new(10).unwrap();
+        assert_eq!(receiver.push(b'$', Some(5)), Ok(None));
+        assert_eq!(
+            receiver.push(b'$', Some(6)),
+            Ok(Some(ReceiverEvent::Rejected(Error::Interrupted)))
+        );
+        assert_eq!(receiver.next_deadline(), Ok(Some(16)));
+        assert_eq!(receiver.input_lost(), ReceiverEvent::InputLost);
+        assert_eq!(receiver.next_deadline(), Ok(None));
+        assert_eq!(receiver.push(b'G', Some(7)), Ok(None));
+        assert_eq!(
+            receiver.push(b'$', None),
+            Err(ReceiverFault::ClockUnavailable)
+        );
+        assert_eq!(
+            receiver.next_deadline(),
+            Err(ReceiverFault::ClockUnavailable)
+        );
+        assert_eq!(
+            receiver.push(b'$', Some(8)),
+            Err(ReceiverFault::ClockUnavailable)
+        );
+        assert_eq!(receiver.input_lost(), ReceiverEvent::InputLost);
+        assert_eq!(
+            receiver.next_deadline(),
+            Err(ReceiverFault::ClockUnavailable)
+        );
+
+        let mut receiver = Receiver::new(10).unwrap();
+        receiver.push(b'$', Some(10)).unwrap();
+        assert_eq!(
+            receiver.expire(Some(9)),
+            Err(ReceiverFault::ClockWentBackwards)
+        );
+        assert_eq!(
+            receiver.next_deadline(),
+            Err(ReceiverFault::ClockWentBackwards)
+        );
+        let mut receiver = Receiver::new(10).unwrap();
+        assert_eq!(
+            receiver.push(b'$', Some(u64::MAX - 9)),
+            Err(ReceiverFault::DeadlineOverflow)
+        );
+        assert_eq!(
+            receiver.next_deadline(),
+            Err(ReceiverFault::DeadlineOverflow)
+        );
+    }
+
+    #[test]
+    fn receiver_other_and_invalid_frames_never_emit_speed() {
+        let good_other = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+        let mut broken = good_other.to_vec();
+        broken[10] ^= 1;
+        let mut receiver = Receiver::new(10).unwrap();
+        let events: Vec<_> = good_other
+            .iter()
+            .copied()
+            .filter_map(|byte| receiver.push(byte, Some(1)).unwrap())
+            .collect();
+        assert_eq!(events, [ReceiverEvent::Other]);
+        let events: Vec<_> = broken
+            .iter()
+            .copied()
+            .filter_map(|byte| receiver.push(byte, Some(2)).unwrap())
+            .collect();
+        assert_eq!(events, [ReceiverEvent::Rejected(Error::Checksum)]);
+    }
+
+    #[test]
+    fn receiver_loss_can_invalidate_a_source_without_confusing_receipt_and_capture() {
+        let message = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let mut receiver = Receiver::new(50).unwrap();
+        let mut event = None;
+        for &byte in message {
+            if let Some(value) = receiver.push(byte, Some(100)).unwrap() {
+                event = Some(value);
+            }
+        }
+        let Some(ReceiverEvent::Speed {
+            reading,
+            first_byte_ms,
+        }) = event
+        else {
+            panic!("missing speed");
+        };
+        assert_eq!(first_byte_ms, 100);
+        // This fixture independently establishes that the measurement was at
+        // 90. A physical platform must establish that relationship itself.
+        let mut sources = Sources::new(SourceTimeouts::uniform([1_000]));
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: Some(Timed {
+                        value: reading,
+                        captured_at_ms: 90,
+                    }),
+                    ..Update::default()
+                },
+                Some(100),
+            )
+            .unwrap();
+        let initial = sources.evaluate(Some(100));
+        assert_eq!(initial.sample.captured_at_ms.speed, Some(90));
+        assert_eq!(initial.next_deadline_ms, Some(1_090));
+        let mut trip = Trip::new(1_000);
+        trip.observe(100, initial.sample.data.speed).unwrap();
+        assert_eq!(receiver.input_lost(), ReceiverEvent::InputLost);
+        // The application publishes an unavailable state on loss rather than
+        // treating the receipt timestamp as a fresh sensor measurement.
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: Some(Timed {
+                        value: Reading::unavailable(0),
+                        captured_at_ms: 200,
+                    }),
+                    ..Update::default()
+                },
+                Some(200),
+            )
+            .unwrap();
+        let lost = sources.evaluate(Some(200));
+        assert_eq!(lost.sample.data.speed.quality, Quality::Unavailable);
+        trip.observe(200, lost.sample.data.speed).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 0);
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
     }
 
     #[test]

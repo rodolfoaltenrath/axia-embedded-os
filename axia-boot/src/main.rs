@@ -560,6 +560,36 @@ fn main() -> ! {
             panic!("button input was not delivered");
         }
         hprintln!("AXIA: debounced input deadline across WFI OK");
+
+        // Synthetic incomplete NMEA input: the receiver's deadline must wake
+        // the loop even if no more bytes arrive. No real UART is used here.
+        let mut receiver = axia_telemetry::nmea::Receiver::new(5).unwrap();
+        let mut receiver_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+        let before_wfi = platform.wfi_count;
+        let now = platform.monotonic_ms().expect("NMEA clock");
+        if receiver.push(b'$', Some(now)) != Ok(None) {
+            panic!("NMEA frame start");
+        }
+        let mut timed_out = false;
+        for _ in 0..1000 {
+            let deadline = receiver.next_deadline().expect("NMEA deadline");
+            let step = receiver_kernel
+                .drive_once_until(&mut platform, deadline)
+                .expect("NMEA wait");
+            if deadline.is_none() || !step.waited || platform.last_wait_deadline != deadline {
+                panic!("NMEA deadline was not passed to wait");
+            }
+            if receiver.expire(platform.monotonic_ms())
+                == Ok(Some(axia_telemetry::nmea::ReceiverEvent::FrameTimeout))
+            {
+                timed_out = true;
+                break;
+            }
+        }
+        if !timed_out || platform.wfi_count <= before_wfi || receiver.next_deadline() != Ok(None) {
+            panic!("NMEA frame timeout did not complete across WFI");
+        }
+        hprintln!("AXIA: NMEA frame deadline across WFI OK");
         peripherals.SYST.disable_counter();
         peripherals.SYST.disable_interrupt();
         TEST_CLOCK_MODE.store(false, Ordering::Release);
