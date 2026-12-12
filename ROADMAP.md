@@ -10,6 +10,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** testes automatizados, `cargo fmt`, `check` e Clippy; teste de boot reproduzível no QEMU Cortex-M3.
 - **Em andamento:** ampliar a cobertura das plataformas bare metal e automatizar as verificações de todos os alvos suportados.
 - **Entregue:** workflow de CI para Windows e bancadas ARM no QEMU. A [execução 31](https://github.com/rodolfoaltenrath/axia-embedded-os/actions/runs/48865705658), no commit `697c592`, passou nos três jobs após corrigir divergência de Clippy e a dependência desnecessária de ROM de rede no QEMU ARMv7.
+- **Em andamento:** o workflow também configura testes nativos no Linux, incluindo os testes Unix de bloqueio do armazenamento, e exige `Cargo.lock` nas verificações e compilações; a nova matriz ainda depende de execução no CI. O lockfile fixa dependências do workspace, não a versão das ferramentas ou a reprodutibilidade binária.
 - **Entregue:** relatório reproduzível de seções ELF das três bancadas e verificações de alinhamento e limites das imagens ARMv6 e ARMv7-A.
 - **Entregue:** observação da profundidade de pilha nas bancadas QEMU ARMv6 e ARMv7-A por preenchimento e leitura do ponteiro; valores limitados aos cenários executados.
 - **Planejado:** versões mínimas de ferramentas, builds reproduzíveis, medição de uso máximo de pilha e consumo de memória no dispositivo.
@@ -105,6 +106,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 ## 6. Integração e validação
 
 - **Entregue:** teste de duração configurável para o painel QEMU verifica expiração e retorno da velocidade e repete navegação, mudança de tema, perda e recuperação de fontes e reset de viagem; confere títulos capturados, alterações visíveis da velocidade, atualizações e supervisão, e falha ao detectar perda de entrada ou reinício inesperado. O CI executa uma amostra curta; testes longos e validação física continuam pendentes.
+- **Entregue:** verificação local com QEMU 11.1.3 das imagens principais Cortex-M3, ARMv7-A e ARMv6, IRQ ARMv6, recuperação MPS2 e painel gráfico, incluindo exceções, supervisão e teste repetitivo de 20 segundos. A observação confirma somente esses cenários em emulação.
 - **Planejado:** testes de longa duração, recuperação de falhas, dados ausentes, robustez de entrada, consumo de memória e tempo de inicialização.
 - **Dependente do hardware:** executar o sistema no dispositivo de forma recuperável, medir comportamento térmico e elétrico e validar o display na montagem.
 - **Dependente do veículo:** validar telemetria e interface em ambiente controlado, sem presumir compatibilidade; definir critérios de segurança e confiabilidade antes de qualquer uso em condução.

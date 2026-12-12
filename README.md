@@ -14,7 +14,7 @@ A tecla D imprime no terminal os contadores de diagnóstico do núcleo, o total 
 
 Para gerar imagens fixas das três telas sem abrir uma janela, execute `cargo run -p axia-simulator -- --export-fixtures CAMINHO`. O diretório receberá `inicio.bmp`, `motor.bmp` e `viagem.bmp`, com dados simulados e relógio fixo. Use um diretório vazio: arquivos existentes não são substituídos e uma falha pode deixar uma exportação parcial.
 
-Há também uma [demonstração gráfica bare metal no QEMU ARMv6](axia-boot/armv6/README.md#demonstração-gráfica-no-qemu), com dados fixos e navegação por comandos seriais; ela é independente do simulador desktop.
+Há também uma [demonstração gráfica bare metal no QEMU ARMv6](axia-boot/armv6/README.md#demonstração-gráfica-no-qemu), com dados simulados variáveis e navegação por comandos seriais; ela é independente do simulador desktop.
 
 Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador verifica a cada dez segundos se há alterações para salvar, grava o reset nos dois slots e verifica novamente ao fechar normalmente. Ao restaurar, distância, tempo e média ficam desatualizados porque o intervalo desligado é desconhecido; R inicia uma nova viagem. O arquivo `trip.lock` é mantido no diretório e impede a abertura simultânea por outra instância cooperante; não o remova enquanto estiver em uso. Sem essa opção, a viagem continua somente em memória.
 
@@ -22,7 +22,7 @@ Se uma gravação falhar durante a execução, o simulador avisa no terminal, si
 
 O simulador atual lê checkpoints da versão anterior e grava no formato versão 2. Versões anteriores do simulador não leem o novo formato; preserve uma cópia do diretório se precisar voltar à versão antiga.
 
-Para verificar: `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` e `cargo test --workspace`.
+Para verificar: `cargo fmt --all -- --check`, `cargo check --locked --workspace`, `cargo clippy --locked --workspace --all-targets -- -D warnings` e `cargo test --locked --workspace`. O CI configura essas verificações para Linux e Windows; em Linux, a compilação do simulador pode exigir bibliotecas de desenvolvimento do Wayland e `libxkbcommon`. `--locked` impede mudanças automáticas no `Cargo.lock`, mas não fixa o compilador nem garante builds binariamente reproduzíveis.
 
 No Windows, `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\memory-report.ps1 -Build` compila as três bancadas e apresenta o tamanho de suas seções ELF. É necessário o componente Rust `llvm-tools`, além dos toolchains e alvos descritos nas bancadas. Sem `-Build`, o script analisa as imagens já compiladas.
 

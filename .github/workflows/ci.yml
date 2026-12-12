@@ -8,16 +8,23 @@ permissions:
 
 jobs:
   workspace:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install Linux window dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev
       - run: cargo fmt --all -- --check
-      - run: cargo check --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo check --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
 
   bare-metal:
     runs-on: ubuntu-latest
@@ -28,23 +35,23 @@ jobs:
           targets: thumbv7m-none-eabi, armv7a-none-eabi
           components: clippy, llvm-tools
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm
-      - run: cargo clippy -p axia-boot --features smoke --target thumbv7m-none-eabi -- -D warnings
-      - run: cargo clippy -p axia-boot-virt --features smoke --target armv7a-none-eabi -- -D warnings
-      - run: cargo build -p axia-boot --features smoke --target thumbv7m-none-eabi --release
+      - run: cargo clippy --locked -p axia-boot --features smoke --target thumbv7m-none-eabi -- -D warnings
+      - run: cargo clippy --locked -p axia-boot-virt --features smoke --target armv7a-none-eabi -- -D warnings
+      - run: cargo build --locked -p axia-boot --features smoke --target thumbv7m-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/thumbv7m-none-eabi/release/axia-qemu-mps2
       - run: timeout 60s qemu-system-arm -M mps2-an385 -nographic -semihosting-config enable=on,target=native -kernel target/thumbv7m-none-eabi/release/axia-qemu-mps2
-      - run: cargo clippy -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
-      - run: cargo build -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
+      - run: cargo clippy --locked -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
+      - run: cargo build --locked -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
       - run: timeout 45s python3 scripts/qemu-mps2-watchdog-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog
       - run: timeout 60s python3 scripts/qemu-mps2-recovery-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog
-      - run: cargo clippy -p axia-boot --features watchdog-retry-success --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
-      - run: cargo build -p axia-boot --features watchdog-retry-success --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
+      - run: cargo clippy --locked -p axia-boot --features watchdog-retry-success --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
+      - run: cargo build --locked -p axia-boot --features watchdog-retry-success --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
       - run: timeout 60s python3 scripts/qemu-mps2-recovery-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog --retry-success
-      - run: cargo clippy -p axia-boot --features watchdog-hang --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
-      - run: cargo build -p axia-boot --features watchdog-hang --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
+      - run: cargo clippy --locked -p axia-boot --features watchdog-hang --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
+      - run: cargo build --locked -p axia-boot --features watchdog-hang --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
       - run: timeout 45s python3 scripts/qemu-mps2-watchdog-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog --hang
       - run: timeout 60s python3 scripts/qemu-mps2-recovery-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog
-      - run: cargo build -p axia-boot-virt --features smoke --target armv7a-none-eabi --release
+      - run: cargo build --locked -p axia-boot-virt --features smoke --target armv7a-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/armv7a-none-eabi/release/axia-qemu-virt
       - run: timeout 60s qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
 
@@ -56,23 +63,23 @@ jobs:
         with:
           components: rust-src, llvm-tools, clippy
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm
-      - run: cargo build -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
+      - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/armv6-none-eabi/release/axia-qemu-armv6
       - run: timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6
-      - run: cargo build -Z build-std=core -p axia-boot-armv6 --features qemu-irq --bin axia-qemu-raspi-irq --target armv6-none-eabi --release
-      - run: cargo clippy -Z build-std=core -p axia-boot-armv6 --features qemu-irq --bin axia-qemu-raspi-irq --target armv6-none-eabi -- -D warnings
+      - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-irq --bin axia-qemu-raspi-irq --target armv6-none-eabi --release
+      - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-irq --bin axia-qemu-raspi-irq --target armv6-none-eabi -- -D warnings
       - run: timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-raspi-irq
-      - run: cargo build -Z build-std=core -p axia-boot-armv6 --features qemu-storage --bin axia-qemu-raspi-storage --target armv6-none-eabi --release
-      - run: cargo clippy -Z build-std=core -p axia-boot-armv6 --features qemu-storage --bin axia-qemu-raspi-storage --target armv6-none-eabi -- -D warnings
+      - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-storage --bin axia-qemu-raspi-storage --target armv6-none-eabi --release
+      - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-storage --bin axia-qemu-raspi-storage --target armv6-none-eabi -- -D warnings
       - run: timeout 120s python3 scripts/qemu-armv6-storage-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-storage
-      - run: cargo build -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe --bin axia-qemu-raspi-display --target armv6-none-eabi --release
-      - run: cargo clippy -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
+      - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe --bin axia-qemu-raspi-display --target armv6-none-eabi --release
+      - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
       - run: timeout 60s python3 scripts/qemu-raspi-display-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display --probe
       - run: timeout 90s python3 scripts/qemu-raspi-fault-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: timeout 90s python3 scripts/qemu-raspi-supervisor-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: timeout 90s python3 scripts/qemu-raspi-recovery-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: timeout 90s python3 scripts/qemu-raspi-recovery-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display --stall
       - run: timeout 90s python3 scripts/qemu-raspi-soak.py target/armv6-none-eabi/release/axia-qemu-raspi-display --duration 20
-      - run: cargo build -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi --release
-      - run: cargo clippy -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
+      - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi --release
+      - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
       - run: timeout 120s python3 scripts/qemu-raspi-persistent-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
