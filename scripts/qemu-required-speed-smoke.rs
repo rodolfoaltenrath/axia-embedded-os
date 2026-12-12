@@ -125,6 +125,13 @@ fn title_sum(pixels: &[u8]) -> u64 {
     }
     sum
 }
+fn speed_area(pixels: &[u8]) -> Vec<u8> {
+    let mut area = Vec::with_capacity((192 - 14) * (185 - 102) * 3);
+    for y in 102..185 {
+        area.extend_from_slice(&pixels[(y * 480 + 14) * 3..(y * 480 + 192) * 3]);
+    }
+    area
+}
 fn title_brightness(guest: &mut Guest, monitor: &mut UnixStream) -> Result<u64> {
     Ok(title_sum(&capture_frame(guest, monitor)?))
 }
@@ -277,6 +284,7 @@ fn main() -> Result<()> {
         0,
     )?;
     status_color(&mut guest, &mut monitor, true)?;
+    let missing_speed = speed_area(&capture_frame(&mut guest, &mut monitor)?);
     let previous_engine = guest.check()?.matches(engine).count();
     serial.write_all(b"2")?;
     guest.wait_marker(engine, previous_engine)?;
@@ -304,8 +312,37 @@ fn main() -> Result<()> {
     guest.wait_marker("AXIA: QEMU screen home\n", home_count)?;
     guest.wait_marker("AXIA: QEMU telemetry update\n", telemetry_count)?;
     status_color(&mut guest, &mut monitor, true)?;
-    println!(
-        "AXIA: viewport, contrast, required speed recovery and persistent input loss warning OK"
-    );
+    let before_fault = capture_frame(&mut guest, &mut monitor)?;
+    if speed_area(&before_fault) == missing_speed {
+        return Err("velocidade não estava visível antes da falha do relógio".into());
+    }
+    let reset_count = guest.check()?.matches("AXIA: QEMU trip reset\n").count();
+    serial.write_all(b"z")?;
+    guest.wait_marker("AXIA: QEMU clock fault mode\n", 0)?;
+    guest.wait_marker("AXIA: QEMU clock fault interface ready\n", 0)?;
+    let unavailable = wait_frame(&mut guest, &mut monitor, |pixels| {
+        speed_area(pixels) == missing_speed
+    })?;
+    let idle = "AXIA: QEMU clock fault idle\n";
+    guest.wait_marker(idle, 0)?;
+    let idle_count = guest.check()?.matches(idle).count();
+    thread::sleep(Duration::from_millis(300));
+    if guest.check()?.matches(idle).count() != idle_count {
+        return Err("painel não permaneceu ocioso após falha do relógio".into());
+    }
+    serial.write_all(b"r")?;
+    guest.wait_marker(idle, idle_count)?;
+    if guest.check()?.matches("AXIA: QEMU trip reset\n").count() != reset_count {
+        return Err("reset não deve ser confirmado sem relógio confiável".into());
+    }
+    let engine_count = guest.check()?.matches(engine).count();
+    serial.write_all(b"2")?;
+    guest.wait_marker(engine, engine_count)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels != unavailable)?;
+    let home_count = guest.check()?.matches(home).count();
+    serial.write_all(b"1")?;
+    guest.wait_marker(home, home_count)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels == unavailable)?;
+    println!("AXIA: viewport, contrast, telemetry, input loss and clock fault mode OK");
     Ok(())
 }

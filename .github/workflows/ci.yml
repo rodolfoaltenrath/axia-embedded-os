@@ -25,6 +25,7 @@ jobs:
       - run: rustfmt --edition 2021 --check scripts/qemu-required-speed-smoke.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-legacy-boot-smoke.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-mps2-nmea-smoke.rs
+      - run: rustfmt --edition 2021 --check scripts/qemu-clock-fault-storage.rs
       - run: cargo check --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -94,3 +95,7 @@ jobs:
       - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi --release
       - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
       - run: timeout 120s python3 scripts/qemu-raspi-persistent-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
+      - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe,qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi --release
+      - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe,qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
+      - run: rustc --edition 2021 -D warnings scripts/qemu-clock-fault-storage.rs -o /tmp/axia-clock-fault-storage
+      - run: timeout 60s /tmp/axia-clock-fault-storage target/armv6-none-eabi/release/axia-qemu-raspi-display

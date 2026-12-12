@@ -548,6 +548,17 @@ impl Platform for DisplayPlatform<'_> {
             // SAFETY: IRQ is masked for the entire queue operation.
             let data =
                 with_irq_masked(|| unsafe { (&mut *core::ptr::addr_of_mut!(UART_EVENTS)).pop() })?;
+            // With no trustworthy clock, retain only presentation controls.
+            // Commands that affect trip, sources, storage or test hardware
+            // must not pretend to complete in this degraded mode.
+            if self.clock.failed
+                && !matches!(
+                    data,
+                    b'1' | b'2' | b'3' | b'[' | b']' | b'n' | b'N' | b'k' | b'K' | b'v' | b'V'
+                )
+            {
+                continue;
+            }
             match data {
                 b'1' => return Some(Input::Home),
                 b'2' => return Some(Input::Engine),
@@ -646,6 +657,12 @@ impl Platform for DisplayPlatform<'_> {
                 b'l' => {
                     self.live = true;
                     write0(b"AXIA: QEMU live telemetry enabled\n\0");
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'z' => {
+                    // Deliberate test-only loss; real failures latch in sample().
+                    self.clock.failed = true;
+                    self.control_pending = true;
                 }
                 #[cfg(feature = "qemu-display-probe")]
                 b'd' => {
@@ -995,6 +1012,63 @@ fn publish_speeds(
     }
 }
 
+/// QEMU-only fallback after a runtime clock failure. No timer or storage I/O
+/// is attempted; navigation remains available through the UART interrupt.
+fn clock_fault_mode(
+    platform: &mut DisplayPlatform<'_>,
+    kernel: &mut Kernel,
+    inset: &mut bool,
+) -> ! {
+    platform.clock.failed = true;
+    platform.sample = None;
+    kernel.set_local_warning(true);
+    with_irq_masked(|| unsafe {
+        // SAFETY: this single-core QEMU image owns the emulated timer IRQ.
+        core::ptr::write_volatile(IRQ_DISABLE_1 as *mut u32, TIMER_IRQ);
+        core::ptr::write_volatile(TIMER_STATUS as *mut u32, TIMER_IRQ);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(TIMER_FIRED), false);
+    });
+    write0(b"AXIA: QEMU clock fault mode\n\0");
+    let mut announced = false;
+    loop {
+        if core::mem::take(&mut platform.viewport_toggle) {
+            *inset = !*inset;
+            kernel.set_viewport(if *inset {
+                Rect::new(48, 27, 384, 218)
+            } else {
+                Rect::new(0, 0, WIDTH as u32, HEIGHT as u32)
+            });
+        }
+        platform.control_pending = false;
+        let iteration = kernel.run_once(platform).unwrap();
+        if !announced {
+            announced = true;
+            write0(b"AXIA: QEMU clock fault interface ready\n\0");
+        }
+        if iteration.presented && iteration.inputs > 0 {
+            match kernel.screen() {
+                axia_ui::Screen::Home => write0(b"AXIA: QEMU screen home\n\0"),
+                axia_ui::Screen::Engine => write0(b"AXIA: QEMU screen engine\n\0"),
+                axia_ui::Screen::Trip => write0(b"AXIA: QEMU screen trip\n\0"),
+            }
+        }
+        if iteration.more_input_possible || platform.control_pending {
+            continue;
+        }
+        with_irq_masked(|| unsafe {
+            // SAFETY: the queue and UART status are checked with IRQ masked;
+            // a pending UART interrupt wakes WFI before IRQ is restored.
+            if (&*core::ptr::addr_of!(UART_EVENTS)).is_empty()
+                && core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
+            {
+                #[cfg(feature = "qemu-display-probe")]
+                write0(b"AXIA: QEMU clock fault idle\n\0");
+                asm!("wfi", options(nostack));
+            }
+        });
+    }
+}
+
 #[no_mangle]
 extern "C" fn rust_main() -> ! {
     let boot = begin_boot();
@@ -1129,6 +1203,14 @@ extern "C" fn rust_main() -> ! {
     let mut previous_speed_source = Some(0);
     #[cfg(feature = "qemu-display-probe")]
     let mut previously_hidden_speed_fault = false;
+    macro_rules! enter_clock_fault {
+        () => {{
+            #[cfg(feature = "qemu-display-storage")]
+            async_slots.clock_unavailable();
+            trip.mark_clock_discontinuity();
+            clock_fault_mode(&mut platform, &mut kernel, &mut inset_viewport)
+        }};
+    }
     loop {
         // The IRQ handler never logs; report new loss in the main loop.
         let dropped = with_irq_masked(|| unsafe {
@@ -1138,7 +1220,9 @@ extern "C" fn rust_main() -> ! {
             reported_drops = dropped;
             write0(b"AXIA: QEMU UART input lost\n\0");
         }
-        let now = platform.clock.sample().expect("QEMU clock").1;
+        let Some((_, now)) = platform.clock.sample() else {
+            enter_clock_fault!();
+        };
         if core::mem::take(&mut platform.viewport_toggle) {
             inset_viewport = !inset_viewport;
             kernel.set_viewport(if inset_viewport {
@@ -1452,10 +1536,13 @@ extern "C" fn rust_main() -> ! {
         } else {
             deadline
         };
-        let result = kernel.drive_once_until(&mut platform, deadline).unwrap();
-        if result.iteration.clock_status != axia_kernel::ClockStatus::Available {
-            panic!("kernel clock unavailable or regressed");
-        }
+        let result = match kernel.drive_once_until(&mut platform, deadline) {
+            Ok(result) if result.iteration.clock_status == axia_kernel::ClockStatus::Available => {
+                result
+            }
+            Ok(_) | Err(axia_kernel::DriveError::Wait(_)) => enter_clock_fault!(),
+            Err(axia_kernel::DriveError::Present(never)) => match never {},
+        };
         if result.iteration.presented {
             match viewport_report.take() {
                 Some(true) => write0(b"AXIA: QEMU viewport inset\n\0"),
