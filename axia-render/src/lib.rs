@@ -406,28 +406,34 @@ impl<'a> Framebuffer<'a> {
             self.pixel(px as i32, py as i32, c);
         }
     }
+    /// Fill a circle using integer pixel centers. Each visible row is clipped
+    /// before filling; even extreme off-screen centers do not cause a scan
+    /// outside the framebuffer's clip.
     pub fn circle(&mut self, cx: i32, cy: i32, r: i32, c: Color) {
         if r < 0 || self.clip.w == 0 || self.clip.h == 0 {
             return;
         }
         let radius = i64::from(r);
-        let left = (i64::from(cx) - radius).max(i64::from(self.clip.x));
         let top = (i64::from(cy) - radius).max(i64::from(self.clip.y));
-        let right =
-            (i64::from(cx) + radius).min(i64::from(self.clip.x) + i64::from(self.clip.w) - 1);
         let bottom =
             (i64::from(cy) + radius).min(i64::from(self.clip.y) + i64::from(self.clip.h) - 1);
-        if left > right || top > bottom {
+        let clip_left = i64::from(self.clip.x);
+        let clip_right = clip_left + i64::from(self.clip.w) - 1;
+        if i64::from(cx) + radius < clip_left || i64::from(cx) - radius > clip_right || top > bottom
+        {
             return;
         }
-        let square = i128::from(radius) * i128::from(radius);
+        let square = (radius as u64) * (radius as u64);
         for y in top..=bottom {
-            for x in left..=right {
-                let dx = i128::from(x - i64::from(cx));
-                let dy = i128::from(y - i64::from(cy));
-                if dx * dx + dy * dy <= square {
-                    self.pixel(x as i32, y as i32, c)
-                }
+            let dy = (y - i64::from(cy)).unsigned_abs();
+            let half_width = (square - dy * dy).isqrt() as i64;
+            let left = (i64::from(cx) - half_width).max(clip_left);
+            let right = (i64::from(cx) + half_width).min(clip_right);
+            if left <= right {
+                self.fill(
+                    Rect::new(left as i32, y as i32, (right - left + 1) as u32, 1),
+                    c,
+                );
             }
         }
     }
@@ -746,6 +752,53 @@ mod tests {
                                 actual[offset] == 255,
                                 inside,
                                 "center ({cx},{cy}), radius {radius}, pixel ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn circle_rows_match_pixel_reference_with_padding_and_extreme_centers() {
+        let centers = [i32::MIN, -100, -2, 0, 4, 8, 12, i32::MAX];
+        let radii = [-1, 0, 1, 3, 8, 100, i32::MAX];
+        let clips = [
+            Rect::new(0, 0, 9, 7),
+            Rect::new(2, 1, 4, 5),
+            Rect::new(-4, 3, 7, 3),
+            Rect::new(20, 20, 3, 3),
+        ];
+        for (format, bpp) in [(PixelFormat::Rgb565, 2), (PixelFormat::Xrgb8888, 4)] {
+            let stride = 9 * bpp + 3;
+            for &cx in &centers {
+                for &cy in &centers {
+                    for &radius in &radii {
+                        for &clip in &clips {
+                            let mut actual = [0xa5; (9 * 4 + 3) * 7];
+                            let mut expected = actual;
+                            let color = Color(217, 81, 23);
+                            let mut fb =
+                                Framebuffer::new(&mut actual, 9, 7, stride, format).unwrap();
+                            fb.set_clip(clip);
+                            fb.circle(cx, cy, radius, color);
+                            let mut reference =
+                                Framebuffer::new(&mut expected, 9, 7, stride, format).unwrap();
+                            reference.set_clip(clip);
+                            for y in 0..7i32 {
+                                for x in 0..9i32 {
+                                    let dx = i128::from(x) - i128::from(cx);
+                                    let dy = i128::from(y) - i128::from(cy);
+                                    if radius >= 0 && dx * dx + dy * dy <= i128::from(radius).pow(2)
+                                    {
+                                        reference.pixel(x, y, color);
+                                    }
+                                }
+                            }
+                            assert_eq!(
+                                actual, expected,
+                                "center ({cx},{cy}), radius {radius}, clip {clip:?}"
                             );
                         }
                     }

@@ -57,6 +57,8 @@ A arquitetura e limitações estão em [docs/architecture.md](docs/architecture.
 
 Para comparar o preenchimento de retângulos com a referência por pixel no computador de desenvolvimento, execute `cargo run --release -p axia-render --example bench_fill`. O resultado depende do compilador e do computador e não representa uma medição no dispositivo embarcado.
 
+Para comparar círculos preenchidos por linhas com uma referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_circle`. O programa confere a igualdade dos quadros nos dois formatos e informa tempos do host; não mede desempenho no aparelho.
+
 Para comparar no computador o redesenho parcial e o completo nas três telas, execute `cargo run --locked --release -p axia-ui --example bench_dashboard`. A medição informa os tempos e a área média de redesenho, e compara os quadros finais. Os números dependem do host e não medem desempenho ou consumo no dispositivo físico.
 
 Há também uma [bancada experimental ARMv6](axia-boot/armv6/README.md), compilada com nightly e executada no QEMU ARM11. Ela não identifica nem valida o processador do GP-430.
