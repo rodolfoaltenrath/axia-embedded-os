@@ -1499,6 +1499,9 @@ extern "C" fn rust_main() -> ! {
             deadline
         };
         let result = kernel.drive_once_until(&mut platform, deadline).unwrap();
+        if result.iteration.clock_status != axia_kernel::ClockStatus::Available {
+            panic!("kernel clock unavailable or regressed");
+        }
         if result.iteration.presented {
             match viewport_report.take() {
                 Some(true) => write0(b"AXIA: QEMU viewport inset\n\0"),

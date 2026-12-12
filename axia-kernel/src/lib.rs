@@ -13,6 +13,15 @@ use axia_render::{Framebuffer, Rect};
 use axia_telemetry::{Freshness, Status, Telemetry, Timeouts};
 use axia_ui::{Dashboard, Event, Screen};
 
+/// Health of the clock sample used for this iteration. A regressed clock is
+/// untrusted until it reaches the greatest time previously observed here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockStatus {
+    Available,
+    Unavailable,
+    WentBackwards,
+}
+
 /// Outcome of an iteration; this alone does not guarantee sleep is race-free.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Iteration {
@@ -22,6 +31,7 @@ pub struct Iteration {
     pub presented: bool,
     pub more_input_possible: bool,
     pub next_telemetry_deadline_ms: Option<u64>,
+    pub clock_status: ClockStatus,
 }
 
 /// Execution and wait errors are distinct; a failed presentation is retried
@@ -62,6 +72,7 @@ pub struct Kernel {
     freshness: Freshness,
     diagnostics: Diagnostics,
     local_warning: bool,
+    last_now_ms: Option<u64>,
 }
 
 impl Kernel {
@@ -82,6 +93,7 @@ impl Kernel {
             freshness: Freshness::with_timeouts(timeouts),
             diagnostics: Diagnostics::default(),
             local_warning: false,
+            last_now_ms: None,
         }
     }
     /// Poll at most 32 commands, render once, and present any pending changes.
@@ -121,7 +133,18 @@ impl Kernel {
                 self.diagnostics.telemetry_samples.saturating_add(1);
             self.freshness.observe(sample);
         }
-        let mut snapshot = self.freshness.update(platform.monotonic_ms());
+        let now = platform.monotonic_ms();
+        let clock_status = match now {
+            None => ClockStatus::Unavailable,
+            Some(now) if self.last_now_ms.is_some_and(|last| now < last) => {
+                ClockStatus::WentBackwards
+            }
+            Some(now) => {
+                self.last_now_ms = Some(now);
+                ClockStatus::Available
+            }
+        };
+        let mut snapshot = self.freshness.update(now);
         if self.local_warning && snapshot.status == Status::Normal {
             snapshot.status = Status::Warning;
         }
@@ -155,11 +178,14 @@ impl Kernel {
             presented,
             more_input_possible: count == LIMIT,
             next_telemetry_deadline_ms: self.freshness.deadline_ms(),
+            clock_status,
         })
     }
 
     /// Run one bounded iteration and delegate idle/wakeup to the platform.
     /// The platform owns the atomic pending-work check, timer and sleep.
+    /// A failed clock sample suppresses waiting, even without a deadline; the
+    /// caller must inspect `clock_status` and arrange bounded fault handling.
     pub fn drive_once<P: WaitPlatform>(
         &mut self,
         platform: &mut P,
@@ -177,7 +203,8 @@ impl Kernel {
         external_deadline_ms: Option<u64>,
     ) -> Result<DriveResult, DriveError<P::PresentError, P::WaitError>> {
         let iteration = self.run_once(platform).map_err(DriveError::Present)?;
-        let waited = !iteration.more_input_possible;
+        let waited =
+            !iteration.more_input_possible && iteration.clock_status == ClockStatus::Available;
         if waited {
             self.diagnostics.wait_calls = self.diagnostics.wait_calls.saturating_add(1);
             let deadline = match (iteration.next_telemetry_deadline_ms, external_deadline_ms) {
@@ -726,6 +753,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_clock_is_reported_and_never_enters_wait() {
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        platform.inner.now = Some(10);
+        let healthy = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(healthy.iteration.clock_status, ClockStatus::Available);
+        assert!(healthy.waited);
+        let calls = platform.calls;
+
+        platform.inner.now = None;
+        platform.inner.remaining = 1;
+        let unavailable = kernel.drive_once_until(&mut platform, Some(100)).unwrap();
+        assert_eq!(unavailable.iteration.clock_status, ClockStatus::Unavailable);
+        assert_eq!(unavailable.iteration.inputs, 1);
+        assert!(!unavailable.waited);
+        assert_eq!(platform.calls, calls);
+
+        platform.inner.now = Some(9);
+        let backwards = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(backwards.iteration.clock_status, ClockStatus::WentBackwards);
+        assert!(!backwards.waited);
+        assert_eq!(platform.calls, calls);
+
+        platform.inner.now = Some(10);
+        let recovered = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(recovered.iteration.clock_status, ClockStatus::Available);
+        assert!(recovered.waited);
+        assert_eq!(platform.calls, calls + 1);
+    }
+
+    #[test]
     fn drive_passes_deadline_and_preserves_present_retry_on_error() {
         use axia_telemetry::Sample;
         let mut platform = wait_platform();
@@ -848,7 +906,10 @@ mod tests {
         assert_eq!(platform.deadline, None);
         assert!(!last.iteration.rendered);
         platform.inner.now = None;
-        assert!(kernel.drive_once(&mut platform).unwrap().iteration.rendered);
+        let unavailable = kernel.drive_once(&mut platform).unwrap();
+        assert!(unavailable.iteration.rendered);
+        assert_eq!(unavailable.iteration.clock_status, ClockStatus::Unavailable);
+        assert!(!unavailable.waited);
     }
 
     #[test]

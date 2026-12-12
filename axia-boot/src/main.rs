@@ -202,6 +202,17 @@ fn main() -> ! {
     hprintln!("AXIA: QEMU ARM boot OK; initial render OK; idle OK");
     #[cfg(feature = "smoke")]
     {
+        let no_clock = kernel
+            .drive_once(&mut platform)
+            .expect("missing clock probe");
+        if no_clock.waited
+            || no_clock.iteration.clock_status != axia_kernel::ClockStatus::Unavailable
+        {
+            panic!("kernel waited without a clock");
+        }
+        // A fixed logical time suffices for the input-only WFI test below;
+        // it does not measure elapsed time or support a timed wait.
+        platform.now_ms = Some(0);
         // A pre-existing event must prevent sleep; do not navigate on this probe.
         cortex_m::interrupt::free(|cs| {
             if TEST_INPUTS
