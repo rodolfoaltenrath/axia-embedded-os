@@ -4,10 +4,12 @@
 //! failures after readiness. The platform owns storage, ordering, atomicity,
 //! reset/power-loss semantics, and the decision to trust or initialize it.
 //! A corrupt or unsupported record must not silently become a fresh history.
+//! Version 3 distinguishes an in-flight retry; older Starting records do not
+//! contain enough information to recover that distinction after an upgrade.
 
 pub const RECORD_SIZE: usize = 16;
 const MAGIC: [u8; 4] = *b"AXBH";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -15,6 +17,8 @@ pub enum Phase {
     Ready,
     Recovery,
     RetryAuthorized,
+    /// An authorized retry is running but has not confirmed readiness.
+    RetryStarting,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,8 +47,10 @@ impl History {
     fn valid(self) -> bool {
         self.generation != 0
             && !(self.phase == Phase::Ready && self.failed_starts != 0)
-            && !(matches!(self.phase, Phase::Recovery | Phase::RetryAuthorized)
-                && self.failed_starts == 0)
+            && !(matches!(
+                self.phase,
+                Phase::Recovery | Phase::RetryAuthorized | Phase::RetryStarting
+            ) && self.failed_starts == 0)
     }
     /// Construct the next record and decision. Persist the returned record
     /// before starting the application, so an authorized retry cannot be
@@ -72,18 +78,25 @@ impl History {
                         .checked_add(1)
                         .ok_or(Error::GenerationExhausted)?,
                     failed_starts: match previous.phase {
-                        Phase::Starting => previous.failed_starts.saturating_add(1),
+                        Phase::Starting | Phase::RetryStarting => {
+                            previous.failed_starts.saturating_add(1)
+                        }
                         Phase::Ready => 0,
                         Phase::Recovery | Phase::RetryAuthorized => previous.failed_starts,
                     },
-                    phase: Phase::Starting,
+                    phase: if previous.phase == Phase::RetryAuthorized {
+                        Phase::RetryStarting
+                    } else {
+                        Phase::Starting
+                    },
                 },
                 previous.phase == Phase::RetryAuthorized,
             ),
         };
         let mode = if retry {
             BootMode::Retry
-        } else if previous.is_some_and(|entry| entry.phase == Phase::Recovery)
+        } else if previous
+            .is_some_and(|entry| matches!(entry.phase, Phase::Recovery | Phase::RetryStarting))
             || history.failed_starts >= threshold
         {
             history.phase = Phase::Recovery;
@@ -113,7 +126,7 @@ impl History {
     /// Call only after the platform's actual startup and stabilization checks.
     /// This does not classify later resets as clean or identify their cause.
     pub fn ready(self) -> Result<Self, Error> {
-        if self.phase != Phase::Starting || !self.valid() {
+        if !matches!(self.phase, Phase::Starting | Phase::RetryStarting) || !self.valid() {
             return Err(Error::InvalidTransition);
         }
         Ok(Self {
@@ -138,6 +151,7 @@ impl History {
             Phase::Ready => 1,
             Phase::Recovery => 2,
             Phase::RetryAuthorized => 3,
+            Phase::RetryStarting => 4,
         };
         out[6..8].copy_from_slice(&self.failed_starts.to_le_bytes());
         out[8..12].copy_from_slice(&self.generation.to_le_bytes());
@@ -150,10 +164,15 @@ impl History {
         if bytes[..4] != MAGIC {
             return Err(Error::Corrupt);
         }
-        if bytes[4] != 1 && bytes[4] != VERSION {
+        if !(1..=VERSION).contains(&bytes[4]) {
             return Err(Error::UnsupportedVersion);
         }
-        if bytes[5] > if bytes[4] == 1 { 1 } else { 3 }
+        if bytes[5]
+            > match bytes[4] {
+                1 => 1,
+                2 => 3,
+                _ => 4,
+            }
             || crc32(&bytes[..12]) != u32::from_le_bytes(bytes[12..16].try_into().unwrap())
         {
             return Err(Error::Corrupt);
@@ -165,7 +184,8 @@ impl History {
                 0 => Phase::Starting,
                 1 => Phase::Ready,
                 2 => Phase::Recovery,
-                _ => Phase::RetryAuthorized,
+                3 => Phase::RetryAuthorized,
+                _ => Phase::RetryStarting,
             },
         };
         if !value.valid() {
@@ -213,6 +233,7 @@ mod tests {
         assert_eq!(History::decode(&retry.encode().unwrap()), Ok(retry));
         let (attempt, mode) = History::begin(Some(retry), 2).unwrap();
         assert_eq!(mode, BootMode::Retry);
+        assert_eq!(attempt.phase, Phase::RetryStarting);
         assert_eq!(attempt.failed_starts, 2);
         let (after_failure, mode) = History::begin(Some(attempt), 2).unwrap();
         assert_eq!(mode, BootMode::Recovery);
@@ -226,6 +247,55 @@ mod tests {
         assert_eq!(mode, BootMode::Normal);
         assert_eq!(next.failed_starts, 0);
         assert!(ready.ready().is_err());
+    }
+
+    #[test]
+    fn failed_retry_returns_to_recovery_even_if_threshold_increases() {
+        let first = History::begin(None, 1).unwrap().0;
+        let recovery = History::begin(Some(first), 1).unwrap().0;
+        let authorized = recovery.authorize_retry().unwrap();
+        let (attempt, mode) = History::begin(Some(authorized), u16::MAX).unwrap();
+        assert_eq!(mode, BootMode::Retry);
+        assert_eq!(History::decode(&attempt.encode().unwrap()), Ok(attempt));
+        let (failed, mode) = History::begin(Some(attempt), u16::MAX).unwrap();
+        assert_eq!(mode, BootMode::Recovery);
+        assert_eq!(failed.failed_starts, recovery.failed_starts + 1);
+        let (retry, _) = History::begin(Some(failed.authorize_retry().unwrap()), u16::MAX).unwrap();
+        let ready = retry.ready().unwrap();
+        assert_eq!(
+            History::begin(Some(ready), u16::MAX).unwrap().1,
+            BootMode::Normal
+        );
+        assert!(History {
+            phase: Phase::RetryStarting,
+            failed_starts: 0,
+            ..retry
+        }
+        .encode()
+        .is_err());
+    }
+
+    #[test]
+    fn reads_legacy_recovery_records_but_rejects_new_phase_in_old_versions() {
+        let record = History {
+            generation: 7,
+            failed_starts: 2,
+            phase: Phase::RetryAuthorized,
+        };
+        let mut bytes = record.encode().unwrap();
+        bytes[4] = 2;
+        let checksum = crc32(&bytes[..12]);
+        bytes[12..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(History::decode(&bytes), Ok(record));
+        let (attempt, mode) =
+            History::begin(Some(History::decode(&bytes).unwrap()), u16::MAX).unwrap();
+        assert_eq!(mode, BootMode::Retry);
+        assert_eq!(attempt.phase, Phase::RetryStarting);
+        let mut older = attempt.encode().unwrap();
+        older[4] = 2;
+        let checksum = crc32(&older[..12]);
+        older[12..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(History::decode(&older), Err(Error::Corrupt));
     }
 
     #[test]
@@ -255,7 +325,7 @@ mod tests {
     fn unknown_data_and_exhaustion_fail_closed() {
         assert_eq!(History::decode(&[0; RECORD_SIZE]), Err(Error::Corrupt));
         let mut data = History::begin(None, 2).unwrap().0.encode().unwrap();
-        data[4] = 3;
+        data[4] = VERSION + 1;
         assert_eq!(History::decode(&data), Err(Error::UnsupportedVersion));
         let maximum = History {
             generation: u32::MAX,

@@ -6,6 +6,8 @@ O alvo `armv6-none-eabi` exige `core` compilado a partir das fontes com nightly 
 
 A bancada também usa tempos sintéticos para verificar a perda de continuidade do relógio da viagem e a retomada em outra época. A mensagem `AXIA: ARMv6 trip clock discontinuity OK` não demonstra detecção de falhas em um relógio físico.
 
+A mensagem `AXIA: ARMv6 retry recovery latch OK` confirma em memória que uma tentativa de recuperação interrompida retorna à recuperação mesmo se o limite de falhas aumentar. A verificação não usa armazenamento retido físico.
+
 ```sh
 cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
 timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6

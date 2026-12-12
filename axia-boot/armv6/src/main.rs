@@ -187,6 +187,25 @@ extern "C" fn rust_main() -> ! {
     if sp < low || sp > high {
         panic!("stack pointer");
     }
+    let first = axia_kernel::boot_history::History::begin(None, 1)
+        .unwrap()
+        .0;
+    let recovery = axia_kernel::boot_history::History::begin(Some(first), 1)
+        .unwrap()
+        .0;
+    let retry = recovery.authorize_retry().unwrap();
+    let running = axia_kernel::boot_history::History::begin(Some(retry), u16::MAX)
+        .unwrap()
+        .0;
+    let persisted = axia_kernel::boot_history::History::decode(&running.encode().unwrap()).unwrap();
+    if axia_kernel::boot_history::History::begin(Some(persisted), u16::MAX)
+        .unwrap()
+        .1
+        != axia_kernel::boot_history::BootMode::Recovery
+    {
+        panic!("retry recovery");
+    }
+    write0(b"AXIA: ARMv6 retry recovery latch OK\n\0");
     let mut trip = axia_telemetry::trip::Trip::new(60_000);
     trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();
     trip.observe(60_000, axia_telemetry::Reading::valid(0))
