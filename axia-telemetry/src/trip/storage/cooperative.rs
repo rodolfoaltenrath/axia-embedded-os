@@ -59,7 +59,7 @@ pub enum TimedDeadline {
 
 /// Bound each asynchronous operation in the caller's monotonic clock epoch.
 /// The caller must poll on backend completion and at `deadline`, and must
-/// separately detect an unavailable clock. At the deadline, timeout takes
+/// report an unavailable clock with `clock_unavailable`. At the deadline, timeout takes
 /// precedence over an unobserved completion. Timeout cannot cancel a request:
 /// the owner must reinitialize the actual transport and reload the store.
 /// A status or deadline query that observes an unsynchronized idle backend
@@ -100,6 +100,14 @@ impl<S: AsyncSlots> TimedSlots<S> {
         } else {
             TimedDeadline::Idle
         }
+    }
+
+    /// Latch loss of the caller's clock, whether idle or during an operation.
+    /// This cannot cancel an in-flight request: discard this adapter,
+    /// reinitialize the transport and reload the slots in a trusted epoch.
+    /// Subsequent operations report `Faulted` and the deadline remains faulted.
+    pub fn clock_unavailable(&mut self) {
+        self.faulted = true;
     }
 
     fn observe(&mut self, now: u64) -> Result<(), TimedError<S::Error>> {
@@ -768,6 +776,80 @@ mod tests {
         assert!(backend.is_synchronized());
         assert_eq!(backend.deadline(), TimedDeadline::Idle);
         assert!(backend.begin(Request::Read(1), 4).is_ok());
+    }
+
+    #[test]
+    fn unavailable_clock_faults_idle_transport_until_recreated() {
+        let mut backend = TimedSlots::new(Device::new(), 5).unwrap();
+        assert_eq!(backend.deadline(), TimedDeadline::Idle);
+        backend.clock_unavailable();
+        backend.clock_unavailable();
+        assert_eq!(backend.deadline(), TimedDeadline::Faulted);
+        assert!(!backend.is_synchronized());
+        assert_eq!(backend.begin(Request::Read(0), 1), Err(TimedError::Faulted));
+        assert_eq!(backend.poll(1), Poll::Ready(Err(TimedError::Faulted)));
+        assert_eq!(backend.inner.reads, 0);
+    }
+
+    #[test]
+    fn unavailable_clock_during_read_cannot_accept_a_late_response() {
+        let mut backend = TimedSlots::new(Device::new(), 100).unwrap();
+        let mut loader = Loader::new();
+        assert!(loader.poll(&mut backend, 0).is_pending());
+        backend.clock_unavailable();
+        assert_eq!(
+            loader.poll(&mut backend, 1),
+            Poll::Ready(Err(Failure::Storage(Error::Io(TimedError::Faulted))))
+        );
+        assert_eq!(backend.inner.poll(2), Poll::Pending);
+        assert!(matches!(
+            backend.inner.poll(3),
+            Poll::Ready(Ok(Response::Read(_)))
+        ));
+        assert!(!backend.is_synchronized());
+        assert_eq!(
+            Loader::new().poll(&mut backend, 4),
+            Poll::Ready(Err(Failure::Protocol))
+        );
+    }
+
+    #[test]
+    fn unavailable_clock_during_write_or_sync_cannot_confirm_checkpoint() {
+        for target in 0..2 {
+            let mut backend = TimedSlots::new(Device::new(), 100).unwrap();
+            let mut writer = Writer::new(None);
+            writer.begin(state(), true).unwrap();
+            let mut now = 0;
+            loop {
+                let phase = writer.save.as_ref().unwrap().phase;
+                if matches!((target, phase), (0, Phase::Write) | (1, Phase::Sync)) {
+                    break;
+                }
+                assert!(writer.poll(&mut backend, now).is_pending());
+                now += 1;
+                assert!(now < 50, "operation was not reached");
+            }
+            backend.clock_unavailable();
+            assert_eq!(
+                writer.poll(&mut backend, now),
+                Poll::Ready(Err(Failure::Storage(Error::Io(TimedError::Faulted))))
+            );
+            assert!(writer.is_uncertain());
+            assert_eq!(
+                writer.begin(state(), true),
+                Err(BeginError::ProtocolDesynchronized)
+            );
+            assert_eq!(backend.inner.poll(now + 1), Poll::Pending);
+            assert_eq!(backend.inner.poll(now + 2), Poll::Ready(Ok(Response::Done)));
+            assert!(!backend.is_synchronized());
+            assert_eq!(backend.deadline(), TimedDeadline::Faulted);
+            let mut replacement = Writer::new(None);
+            replacement.begin(state(), true).unwrap();
+            assert_eq!(
+                replacement.poll(&mut backend, now + 3),
+                Poll::Ready(Err(Failure::Protocol))
+            );
+        }
     }
 
     #[test]
