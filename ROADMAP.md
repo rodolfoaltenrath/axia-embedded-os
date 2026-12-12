@@ -126,6 +126,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 
 ## 5. Descoberta e suporte do dispositivo
 
+- **Em andamento:** [registro de evidências públicas](docs/gp430-evidence.md) distingue indicações de uma reprodução do manual das características ainda não verificadas na unidade, incluindo ambiguidades de memória e limites das bancadas QEMU. Isso não identifica a placa nem autoriza alteração física.
 - **Dependente do hardware:** registrar identificação da placa, SoC, RAM, flash, tela, touch, interfaces, tensões e pontos de teste com evidências e fotos.
 - **Dependente do hardware:** documentar cadeia de boot e meios de recuperação, preservar cópia verificável do firmware e avaliar riscos antes de qualquer alteração física.
 - **Dependente do hardware:** projetar e testar drivers nativos para os controladores efetivamente identificados, começando por inicialização, display, entrada e armazenamento.

@@ -2,6 +2,8 @@
 
 Base experimental em Rust para um futuro sistema operacional embarcado bare metal. Esta fase executa no simulador desktop e em bancadas QEMU; não inicializa o dispositivo real nem acessa o veículo. As especificações do Lenoxx GP-430 são provisórias e não se presume compatibilidade OBD-II.
 
+As informações públicas encontradas sobre o modelo, suas limitações e as evidências necessárias para identificar a unidade estão em [docs/gp430-evidence.md](docs/gp430-evidence.md).
+
 ## Executar
 
 Instale Rust e Cargo e execute `cargo run -p axia-simulator`. O simulador abre uma janela 480 × 272 com viewport de 480 × 272 ocupando toda a tela. Para configurar a região visível, passe `cargo run -p axia-simulator -- X Y LARGURA ALTURA`; ela deve caber no display. O layout mantém proporção e é centralizado na região.
