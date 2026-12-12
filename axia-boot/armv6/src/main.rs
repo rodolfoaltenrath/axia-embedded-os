@@ -521,6 +521,47 @@ extern "C" fn rust_main() -> ! {
         panic!("unrepresentable telemetry deadline");
     }
     write0(b"AXIA: ARMv6 telemetry deadline overflow OK\n\0");
+    let mut nmea = axia_telemetry::nmea::Framer::new();
+    let mut decoded = None;
+    for &byte in b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n" {
+        if let Some(result) = nmea.push(byte) {
+            decoded = Some(result);
+        }
+    }
+    let valid = decoded.expect("RMC frame").expect("RMC speed");
+    if valid != axia_telemetry::Reading::valid(41) {
+        panic!("RMC conversion");
+    }
+    let invalid = axia_telemetry::nmea::rmc_speed(b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n")
+        .expect("RMC no fix");
+    let mut gps =
+        axia_telemetry::sources::Sources::new(axia_telemetry::sources::SourceTimeouts::uniform([
+            2_000,
+        ]));
+    let mut gps_trip = axia_telemetry::trip::Trip::new(2_000);
+    for (at, speed) in [(1_000, valid), (2_000, invalid)] {
+        gps.observe(
+            0,
+            axia_telemetry::aggregate::Update {
+                speed: Some(axia_telemetry::aggregate::Timed {
+                    value: speed,
+                    captured_at_ms: at,
+                }),
+                ..Default::default()
+            },
+            Some(at),
+        )
+        .unwrap();
+        gps_trip
+            .observe(at, gps.evaluate(Some(at)).sample.data.speed)
+            .unwrap();
+    }
+    if gps_trip.snapshot().distance_mm != 0
+        || gps_trip.metrics().distance_tenths.quality != axia_telemetry::Quality::Stale
+    {
+        panic!("RMC fix loss");
+    }
+    write0(b"AXIA: ARMv6 synthetic NMEA speed and fix loss OK\n\0");
     let mut sources = axia_telemetry::arbitrate::Selector::<u16, 2>::new([10, 100]);
     let reading = |value, captured_at_ms| axia_telemetry::aggregate::Timed {
         value: axia_telemetry::Reading::valid(value),

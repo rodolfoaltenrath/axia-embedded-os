@@ -586,6 +586,52 @@ mod tests {
         assert_eq!(platform.pixels, normal);
     }
 
+    #[test]
+    fn synthetic_nmea_fix_loss_reaches_dashboard_and_recovers() {
+        use axia_telemetry::{
+            aggregate::{Timed, Update},
+            nmea::rmc_speed,
+            sources::{SourceTimeouts, Sources},
+        };
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let no_fix = b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n";
+        let mut sources = Sources::new(SourceTimeouts::uniform([1_000]));
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: None,
+            now: Some(1),
+        };
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut valid_pixels = [0; 480 * 272 * 2];
+        for (time, raw) in [(1, &valid[..]), (2, &no_fix[..]), (3, &valid[..])] {
+            sources
+                .observe(
+                    0,
+                    Update {
+                        speed: Some(Timed {
+                            value: rmc_speed(raw).unwrap(),
+                            captured_at_ms: time,
+                        }),
+                        ..Update::default()
+                    },
+                    Some(time),
+                )
+                .unwrap();
+            platform.now = Some(time);
+            platform.sample = Some(sources.evaluate(Some(time)).sample);
+            assert!(kernel.run_once(&mut platform).unwrap().rendered);
+            match time {
+                1 => valid_pixels.copy_from_slice(&platform.pixels),
+                2 => assert!(platform.pixels != valid_pixels),
+                3 => assert!(platform.pixels == valid_pixels),
+                _ => unreachable!(),
+            }
+        }
+    }
+
     impl Platform for TestPlatform {
         type PresentError = ();
         fn poll_input(&mut self) -> Option<Input> {

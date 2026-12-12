@@ -2,6 +2,7 @@
 
 pub mod aggregate;
 pub mod arbitrate;
+pub mod nmea;
 pub mod sources;
 pub mod trip;
 pub mod validation;
