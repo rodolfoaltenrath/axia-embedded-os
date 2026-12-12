@@ -247,9 +247,47 @@ impl<'a> Framebuffer<'a> {
         if r.w == 0 || r.h == 0 {
             return;
         }
-        for y in r.y..r.y + r.h as i32 {
-            for x in r.x..r.x + r.w as i32 {
-                self.blend_pixel(x, y, c, alpha);
+        let a = u32::from(alpha);
+        let inverse = 255 - a;
+        let foreground = [u32::from(c.0) * a, u32::from(c.1) * a, u32::from(c.2) * a];
+        let blend = |fg: u32, bg: u8| ((fg + u32::from(bg) * inverse + 127) / 255) as u8;
+        match self.format {
+            PixelFormat::Rgb565 => {
+                for y in r.y as usize..r.y as usize + r.h as usize {
+                    let start = y * self.stride + r.x as usize * 2;
+                    for pixel in self.data[start..start + r.w as usize * 2]
+                        .as_chunks_mut::<2>()
+                        .0
+                    {
+                        let value = u16::from_le_bytes(*pixel);
+                        let red = ((value >> 11) & 31) as u8;
+                        let green = ((value >> 5) & 63) as u8;
+                        let blue = (value & 31) as u8;
+                        let red = blend(foreground[0], (red << 3) | (red >> 2));
+                        let green = blend(foreground[1], (green << 2) | (green >> 4));
+                        let blue = blend(foreground[2], (blue << 3) | (blue >> 2));
+                        let encoded = ((u16::from(red) >> 3) << 11)
+                            | ((u16::from(green) >> 2) << 5)
+                            | (u16::from(blue) >> 3);
+                        *pixel = encoded.to_le_bytes();
+                    }
+                }
+            }
+            PixelFormat::Xrgb8888 => {
+                for y in r.y as usize..r.y as usize + r.h as usize {
+                    let start = y * self.stride + r.x as usize * 4;
+                    for pixel in self.data[start..start + r.w as usize * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        *pixel = [
+                            blend(foreground[2], pixel[0]),
+                            blend(foreground[1], pixel[1]),
+                            blend(foreground[0], pixel[2]),
+                            0,
+                        ];
+                    }
+                }
             }
         }
     }
@@ -539,6 +577,60 @@ mod tests {
                         }
                     }
                     assert_eq!(actual, expected, "clip={clip:?} rect={rect:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_fill_matches_pixel_reference_for_all_alpha_values() {
+        let clips = [
+            Rect::new(0, 0, 9, 7),
+            Rect::new(2, 1, 4, 5),
+            Rect::new(-3, 3, 6, 4),
+            Rect::new(i32::MAX, 0, 4, 7),
+        ];
+        let rectangles = [
+            Rect::new(0, 0, 9, 7),
+            Rect::new(-2, 2, 7, 4),
+            Rect::new(i32::MIN, -3, u32::MAX, 7),
+            Rect::new(3, 2, 0, 5),
+        ];
+        for (format, bpp) in [(PixelFormat::Rgb565, 2), (PixelFormat::Xrgb8888, 4)] {
+            let stride = 9 * bpp + 3;
+            for alpha in 0..=255 {
+                for &clip in &clips {
+                    for &rect in &rectangles {
+                        let mut actual = [0u8; (9 * 4 + 3) * 7];
+                        for (i, byte) in actual.iter_mut().enumerate() {
+                            *byte = i.wrapping_mul(37).wrapping_add(alpha as usize) as u8;
+                        }
+                        let mut expected = actual;
+                        let color = Color(217, 81, 23);
+                        let mut fb = Framebuffer::new(&mut actual, 9, 7, stride, format).unwrap();
+                        fb.set_clip(clip);
+                        fb.blend_fill(rect, color, alpha);
+                        let mut reference =
+                            Framebuffer::new(&mut expected, 9, 7, stride, format).unwrap();
+                        reference.set_clip(clip);
+                        for y in 0..7i32 {
+                            for x in 0..9i32 {
+                                let x64 = i64::from(x);
+                                let y64 = i64::from(y);
+                                if x64 >= i64::from(rect.x)
+                                    && x64 < i64::from(rect.x) + i64::from(rect.w)
+                                    && y64 >= i64::from(rect.y)
+                                    && y64 < i64::from(rect.y) + i64::from(rect.h)
+                                {
+                                    reference.blend_pixel(x, y, color, alpha);
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            actual, expected,
+                            "alpha {alpha}, rect {rect:?}, clip {clip:?}"
+                        );
+                    }
                 }
             }
         }
