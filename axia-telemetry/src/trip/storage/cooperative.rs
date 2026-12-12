@@ -26,7 +26,8 @@ pub trait AsyncSlots {
     /// True only when there is no outstanding operation or delayed response
     /// that could be confused with a subsequent request. Must be false after
     /// a successful `begin` and while `poll` returns `Pending`, and true after
-    /// a successful `poll`. Checked after an error before reuse.
+    /// a successful `poll`. Checked before every request and after an error
+    /// before reuse; a false value requires transport reinitialization.
     /// This concerns transport sequencing, not storage durability. If false
     /// after an error, the owner must reinitialize the transport and reload
     /// both slots. This query must not block or perform I/O.
@@ -118,6 +119,10 @@ impl<S: AsyncSlots> AsyncSlots for TimedSlots<S> {
             self.faulted = true;
             return Err(TimedError::Faulted);
         }
+        if !self.inner.is_synchronized() {
+            self.faulted = true;
+            return Err(TimedError::Protocol);
+        }
         let Some(deadline) = now_ms.checked_add(self.timeout_ms) else {
             self.faulted = true;
             return Err(TimedError::DeadlineOverflow);
@@ -183,6 +188,9 @@ fn begin_operation<S: AsyncSlots>(
     request: Request,
     now: u64,
 ) -> Result<(), Failure<S::Error>> {
+    if !slots.is_synchronized() {
+        return Err(Failure::Protocol);
+    }
     slots
         .begin(request, now)
         .map_err(|e| Failure::Storage(Error::Io(e)))?;
@@ -459,7 +467,8 @@ impl Writer {
         Ok(true)
     }
 
-    /// Make at most one backend call per invocation. Times must use one trusted
+    /// Make at most one backend call per invocation. Each request requires a
+    /// synchronized backend before it begins. Times must use one trusted
     /// monotonic epoch. Errors clear the operation and mark the policy uncertain;
     /// a later begin always rereads both slots. A protocol mismatch or an I/O
     /// error leaving the backend desynchronized prevents reuse: reinitialize
@@ -678,6 +687,88 @@ mod tests {
             started: true,
             complete: true,
             elapsed_complete: true,
+        }
+    }
+
+    #[test]
+    fn timed_slots_rejects_new_request_if_idle_backend_becomes_unsynchronized() {
+        let mut backend = TimedSlots::new(Device::new(), 5).unwrap();
+        backend.inner.pending = Some(Request::Sync);
+        assert_eq!(
+            backend.begin(Request::Read(0), 1),
+            Err(TimedError::Protocol)
+        );
+        assert_eq!(backend.inner.reads, 0);
+        assert_eq!(backend.inner.pending, Some(Request::Sync));
+        assert_eq!(backend.deadline(), TimedDeadline::Faulted);
+        backend.inner.pending = None;
+        assert!(!backend.is_synchronized());
+        assert_eq!(backend.begin(Request::Read(0), 2), Err(TimedError::Faulted));
+    }
+
+    #[test]
+    fn writer_rejects_desynchronization_before_each_new_operation() {
+        for phase in 0..4 {
+            let mut backend = Device::new();
+            let mut writer = Writer::new(None);
+            writer.begin(state(), true).unwrap();
+            for now in 0..100 {
+                let at_target = matches!(
+                    (phase, writer.save.as_ref().unwrap().phase),
+                    (0, Phase::StartRead0)
+                        | (1, Phase::StartRead1)
+                        | (2, Phase::StartWrite)
+                        | (3, Phase::StartSync)
+                );
+                if at_target {
+                    backend.pending = Some(Request::Sync);
+                    let before = (backend.reads, backend.writes, backend.records);
+                    assert_eq!(
+                        writer.poll(&mut backend, now),
+                        Poll::Ready(Err(Failure::Protocol))
+                    );
+                    assert_eq!((backend.reads, backend.writes, backend.records), before);
+                    assert_eq!(backend.pending, Some(Request::Sync));
+                    assert!(writer.is_uncertain());
+                    backend.pending = None;
+                    assert_eq!(
+                        writer.begin(state(), true),
+                        Err(BeginError::ProtocolDesynchronized)
+                    );
+                    break;
+                }
+                assert!(writer.poll(&mut backend, now).is_pending());
+                assert!(now < 99, "phase was not reached");
+            }
+        }
+    }
+
+    #[test]
+    fn loader_rejects_desynchronization_before_each_read() {
+        for phase in 0..2 {
+            let mut backend = Device::new();
+            let mut loader = Loader::new();
+            for now in 0..20 {
+                let at_target = matches!(
+                    (phase, loader.phase),
+                    (0, LoadPhase::Start0) | (1, LoadPhase::Start1)
+                );
+                if at_target {
+                    backend.pending = Some(Request::Sync);
+                    let reads = backend.reads;
+                    assert_eq!(
+                        loader.poll(&mut backend, now),
+                        Poll::Ready(Err(Failure::Protocol))
+                    );
+                    assert_eq!(backend.reads, reads);
+                    assert_eq!(backend.pending, Some(Request::Sync));
+                    backend.pending = None;
+                    assert!(loader.poll(&mut backend, now + 1).is_pending());
+                    break;
+                }
+                assert!(loader.poll(&mut backend, now).is_pending());
+                assert!(now < 19, "phase was not reached");
+            }
         }
     }
 
