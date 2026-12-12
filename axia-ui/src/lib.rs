@@ -379,8 +379,11 @@ impl Dashboard {
 
     /// Render pending changes and return the affected framebuffer region.
     /// Initialization clears the whole framebuffer, including viewport margins.
+    /// Rendering uses its own damage clip and restores the caller's clip before
+    /// returning; the caller's clip does not restrict dashboard rendering.
     pub fn render_damage(&mut self, fb: &mut Framebuffer<'_>) -> Option<Rect> {
         let dirty = self.dirty.take()?;
+        let previous_clip = fb.clip();
         let mut damage = dirty.intersect(fb.bounds());
         if !self.initialized {
             fb.set_clip(fb.bounds());
@@ -393,6 +396,7 @@ impl Dashboard {
         fb.fill(self.viewport, BACKGROUND);
         let mut p = Painter::new(fb, self.viewport, self.theme);
         p.draw(self.screen, &self.data);
+        fb.set_clip(previous_clip);
         Some(damage)
     }
 }
@@ -713,6 +717,30 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn dashboard_restores_caller_clip_after_full_partial_and_idle_rendering() {
+        let mut pixels = [0; 80 * 50 * 4];
+        let mut fb = Framebuffer::new(&mut pixels, 80, 50, 80 * 4, PixelFormat::Xrgb8888).unwrap();
+        let caller_clip = Rect::new(70, 40, 10, 10);
+        fb.set_clip(caller_clip);
+        let mut ui = Dashboard::new(Rect::new(0, 0, 80, 50));
+        assert_eq!(ui.render_damage(&mut fb), Some(Rect::new(0, 0, 80, 50)));
+        assert_eq!(fb.clip(), caller_clip);
+
+        ui.update(Telemetry {
+            speed: Reading::valid(75),
+            ..Telemetry::default()
+        });
+        let damage = ui.render_damage(&mut fb).unwrap();
+        assert!(damage.intersect(caller_clip).w == 0);
+        assert_eq!(fb.clip(), caller_clip);
+        assert_eq!(ui.render_damage(&mut fb), None);
+        assert_eq!(fb.clip(), caller_clip);
+        fb.pixel(75, 45, Color(17, 34, 51));
+        let offset = (45 * 80 + 75) * 4;
+        assert_eq!(&pixels[offset..offset + 4], &[51, 34, 17, 0]);
+    }
 
     #[test]
     fn invalidation_rebuilds_new_size_and_format_with_existing_ui_state() {

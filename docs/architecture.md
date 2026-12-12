@@ -10,6 +10,8 @@ O renderizador da interface informa a região física alterada. Na primeira rend
 
 Quando a aplicação substitui o framebuffer ou perde seu conteúdo, `Kernel::invalidate_framebuffer` preserva a tela, o tema e a telemetria, mas exige uma nova renderização e apresentação completas, inclusive das margens. A apresentação pendente anterior é substituída pela apresentação integral da nova superfície; se ela falhar, continua pendente para nova tentativa. `Kernel::set_viewport` permite alterar a área da interface. A plataforma deve coordenar as mudanças com o acesso à memória, DMA e espera do núcleo; nenhuma troca automática ou sincronização de hardware é implementada.
 
+O desenho do painel usa o recorte próprio da região alterada e restaura o recorte anterior do framebuffer ao retornar. O recorte do chamador não limita a renderização do painel; preservá-lo permite que outros desenhos posteriores mantenham sua própria área. A plataforma continua responsável por coordenar esses desenhos e sua apresentação.
+
 No simulador, F alterna a área configurada e uma prévia com margens de 10% dessa área. O reconhecimento de arrasto recebe o viewport atual e cancela interações iniciadas na geometria anterior; a tela e a telemetria continuam ativas. A prévia é somente uma ferramenta visual, sem calibração ou relação comprovada com a moldura física.
 
 O painel ARMv6 oferece uma prévia semelhante pelo comando serial `v`. O tratador apenas enfileira bytes; a aplicação processa a mudança no laço principal e desperta quando há controle pendente. A prova QEMU verifica por captura de tela a limpeza da área fora do viewport, a navegação e o retorno à imagem original.

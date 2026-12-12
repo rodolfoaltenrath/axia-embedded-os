@@ -239,6 +239,25 @@ extern "C" fn rust_main() -> ! {
         panic!("trip clock discontinuity");
     }
     write0(b"AXIA: ARMv6 trip clock discontinuity OK\n\0");
+    let mut clip_pixels = [0u8; 16 * 16 * 2];
+    let mut clip_fb = Framebuffer::new(&mut clip_pixels, 16, 16, 32, PixelFormat::Rgb565).unwrap();
+    let caller_clip = Rect::new(12, 12, 4, 4);
+    clip_fb.set_clip(caller_clip);
+    let mut dashboard = axia_ui::Dashboard::new(Rect::new(0, 0, 16, 16));
+    dashboard.render(&mut clip_fb);
+    dashboard.update(axia_telemetry::Telemetry {
+        speed: axia_telemetry::Reading::valid(75),
+        ..axia_telemetry::Telemetry::default()
+    });
+    dashboard.render(&mut clip_fb);
+    if clip_fb.clip() != caller_clip {
+        panic!("dashboard clip");
+    }
+    clip_fb.pixel(15, 15, axia_render::Color(255, 0, 0));
+    if clip_pixels[510..512] != [0, 0xf8] {
+        panic!("dashboard clip drawing");
+    }
+    write0(b"AXIA: ARMv6 dashboard clip preservation OK\n\0");
     let mut probe = [0u8; 4 * 4 * 2];
     let mut test_fb = Framebuffer::new(&mut probe, 4, 4, 8, PixelFormat::Rgb565).unwrap();
     test_fb.set_clip(Rect::new(1, 1, 2, 2));
