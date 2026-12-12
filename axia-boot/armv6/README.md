@@ -4,6 +4,8 @@ Esta imagem `no_std` é exclusiva do QEMU `raspi0` (ARM1176/ARMv6). O mapa de RA
 
 O alvo `armv6-none-eabi` exige `core` compilado a partir das fontes com nightly e `rust-src`. Com Rust nightly, `rust-src` e `qemu-system-arm` instalados, na raiz:
 
+A bancada também usa tempos sintéticos para verificar a perda de continuidade do relógio da viagem e a retomada em outra época. A mensagem `AXIA: ARMv6 trip clock discontinuity OK` não demonstra detecção de falhas em um relógio físico.
+
 ```sh
 cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
 timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6

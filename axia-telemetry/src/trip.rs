@@ -107,6 +107,20 @@ impl Trip {
         self.previous = None;
     }
 
+    /// Declare that the clock epoch or elapsed time is no longer trustworthy.
+    /// Preserve measured totals, but mark both time and distance incomplete
+    /// once a journey has started. The next observation establishes an anchor
+    /// in the replacement epoch; no interval across this call is integrated.
+    /// The caller must stop using the old epoch and ensure the replacement
+    /// clock and all future observations share a trustworthy epoch.
+    pub fn mark_clock_discontinuity(&mut self) {
+        self.previous = None;
+        if self.state.started {
+            self.state.complete = false;
+            self.state.elapsed_complete = false;
+        }
+    }
+
     /// Integrate the previous speed over an interval only when both endpoints
     /// are valid and the interval does not exceed max_gap_ms. A zero speed is
     /// valid and elapsed time continues while stopped. Identical observations at
@@ -292,6 +306,46 @@ mod tests {
         trip.observe(0, Reading::unavailable(0)).unwrap();
         trip.observe(1000, valid(0)).unwrap();
         assert_eq!(trip.snapshot().elapsed_ms, 0);
+        assert_eq!(trip.metrics().distance_tenths, Reading::valid(0));
+    }
+    #[test]
+    fn interrupted_clock_keeps_totals_and_reanchors_without_inventing_time() {
+        let mut trip = Trip::new(2_000);
+        trip.observe(1_000, valid(36)).unwrap();
+        trip.observe(2_000, valid(36)).unwrap();
+        let before = trip.snapshot();
+        trip.mark_clock_discontinuity();
+        let interrupted = trip.snapshot();
+        assert_eq!(interrupted.distance_mm, before.distance_mm);
+        assert_eq!(interrupted.elapsed_ms, before.elapsed_ms);
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+        assert_eq!(trip.metrics().elapsed_seconds.quality, Quality::Stale);
+        assert_eq!(trip.metrics().average_tenths.quality, Quality::Stale);
+        trip.mark_clock_discontinuity();
+        assert_eq!(trip.snapshot(), interrupted);
+        trip.observe(10, valid(36)).unwrap();
+        assert_eq!(trip.snapshot(), interrupted);
+        trip.observe(1_010, valid(36)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 20_000);
+        assert_eq!(trip.snapshot().elapsed_ms, 2_000);
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+        assert_eq!(trip.metrics().elapsed_seconds.quality, Quality::Stale);
+        let restored = Trip::restore(trip.snapshot(), 2_000, ResumePolicy::Continuous).unwrap();
+        assert_eq!(restored.metrics(), trip.metrics());
+        trip.reset();
+        assert_eq!(trip.snapshot(), TripState::default());
+        trip.observe(2_000, valid(36)).unwrap();
+        assert_eq!(trip.metrics().elapsed_seconds.quality, Quality::Valid);
+    }
+
+    #[test]
+    fn interrupted_clock_before_journey_does_not_invent_an_incomplete_trip() {
+        let mut trip = Trip::new(1_000);
+        trip.observe(100, Reading::unavailable(0)).unwrap();
+        trip.mark_clock_discontinuity();
+        assert_eq!(trip.snapshot(), TripState::default());
+        trip.observe(1, valid(36)).unwrap();
+        assert_eq!(trip.metrics().elapsed_seconds, Reading::valid(0));
         assert_eq!(trip.metrics().distance_tenths, Reading::valid(0));
     }
     #[test]

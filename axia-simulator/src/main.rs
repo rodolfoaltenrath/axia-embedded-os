@@ -83,6 +83,9 @@ impl Simulation {
     fn reset_trip(&mut self) {
         self.trip.reset();
     }
+    fn interrupt_trip_clock(&mut self) {
+        self.trip.mark_clock_discontinuity();
+    }
     fn sample_at(&mut self, elapsed_ms: u64, now: chrono::DateTime<Local>) -> Telemetry {
         let seconds = elapsed_ms / 1000;
         let wave = seconds % 80;
@@ -334,6 +337,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     simulation.clock_offline = !simulation.clock_offline;
                     timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
                 }
+                Key::T => {
+                    simulation.interrupt_trip_clock();
+                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                }
                 Key::R => {
                     simulation.reset_trip();
                     if let Some(store) = &mut persistence {
@@ -458,6 +465,30 @@ fn attempt_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn simulated_clock_discontinuity_keeps_trip_incomplete_until_reset() {
+        let mut simulation = Simulation::new();
+        let now = Local::now();
+        simulation.sample_at(1_000, now);
+        simulation.sample_at(2_000, now);
+        let before = simulation.trip.snapshot();
+        simulation.interrupt_trip_clock();
+        let interrupted = simulation.sample_at(3_000, now);
+        assert_eq!(simulation.trip.snapshot().distance_mm, before.distance_mm);
+        assert_eq!(simulation.trip.snapshot().elapsed_ms, before.elapsed_ms);
+        assert_eq!(interrupted.elapsed_seconds.quality, Quality::Stale);
+        let resumed = simulation.sample_at(4_000, now);
+        assert_eq!(
+            simulation.trip.snapshot().elapsed_ms,
+            before.elapsed_ms + 1_000
+        );
+        assert_eq!(resumed.distance_tenths.quality, Quality::Stale);
+        assert_eq!(resumed.average_tenths.quality, Quality::Stale);
+        simulation.reset_trip();
+        let fresh = simulation.sample_at(5_000, now);
+        assert_eq!(fresh.elapsed_seconds.quality, Quality::Valid);
+        assert_eq!(fresh.distance_tenths.quality, Quality::Valid);
+    }
     #[test]
     fn lost_input_latches_warning_and_keeps_navigation_available() {
         #[derive(Default)]

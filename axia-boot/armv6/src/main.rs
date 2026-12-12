@@ -196,6 +196,21 @@ extern "C" fn rust_main() -> ! {
     {
         panic!("trip");
     }
+    trip.mark_clock_discontinuity();
+    trip.observe(5, axia_telemetry::Reading::valid(36)).unwrap();
+    if trip.snapshot().distance_mm != 1_000_000 || trip.snapshot().elapsed_ms != 60_000 {
+        panic!("trip clock anchor");
+    }
+    trip.observe(60_005, axia_telemetry::Reading::valid(36))
+        .unwrap();
+    if trip.snapshot().distance_mm != 1_600_000
+        || trip.snapshot().elapsed_ms != 120_000
+        || trip.metrics().distance_tenths.quality != axia_telemetry::Quality::Stale
+        || trip.metrics().elapsed_seconds.quality != axia_telemetry::Quality::Stale
+    {
+        panic!("trip clock discontinuity");
+    }
+    write0(b"AXIA: ARMv6 trip clock discontinuity OK\n\0");
     let mut probe = [0u8; 4 * 4 * 2];
     let mut test_fb = Framebuffer::new(&mut probe, 4, 4, 8, PixelFormat::Rgb565).unwrap();
     test_fb.set_clip(Rect::new(1, 1, 2, 2));
