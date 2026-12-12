@@ -116,4 +116,13 @@ O painel `raspi0` também registra a fase do boot em uma área reservada da RAM 
 
 `python3 scripts/qemu-raspi-recovery-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display` exige a imagem `qemu-display-probe` e verifica resets, apresentação da tela, tentativa interrompida, confirmação, navegação e recusa de histórico corrompido. A opção `--stall` verifica que a perda de progresso antes da confirmação permanece registrada. O script PowerShell e o CI executam ambas as provas. A RAM é preservada pelo reset do QEMU, mas não há evidência de preservação após desligamento real. A área toda zerada é tratada como início novo apenas nessa bancada; corrupção que produza todos os zeros é indistinguível de início novo. O CRC detecta muitos erros, mas não torna a gravação atômica nem elimina colisões.
 
+Para verificar a migração do histórico versão 2 no painel, compile a imagem `qemu-display-probe` e execute no host Unix:
+
+```sh
+rustc --edition 2021 -D warnings scripts/qemu-legacy-boot-smoke.rs -o /tmp/axia-legacy-boot-smoke
+/tmp/axia-legacy-boot-smoke target/armv6-none-eabi/release/axia-qemu-raspi-display
+```
+
+A prova em Rust carrega registros de teste na RAM pelo QEMU: um boot ambíguo exige autorização de recuperação, enquanto um boot sem falhas anteriores segue normalmente. O CI também executa a prova. O carregador e a RAM pertencem à emulação, sem demonstrar migração em armazenamento físico.
+
 Para exercitar repetidamente o painel de prova, use `python3 scripts/qemu-raspi-soak.py target/armv6-none-eabi/release/axia-qemu-raspi-display --duration 60` com a imagem `qemu-display-probe`. No Windows com QEMU no WSL, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-raspi-soak.ps1 -Distribution FedoraLinux-44 -Duration 60`. A duração mínima é de 15 segundos; ela mede a fase repetitiva, além da preparação e da verificação inicial de expiração, e o teste completa o ciclo em andamento. Ele verifica expiração e retorno da velocidade, repete navegação pelas três telas, alternância de tema, perda e recuperação de fontes, injeção de velocidade inválida e reset da viagem, compara títulos capturados e mudanças visíveis da velocidade, e exige progresso de telemetria e supervisão sem perda de entrada. A saída informa ciclos, comandos, atualizações e tempos observados pelo hospedeiro. O CI executa 20 segundos; os valores incluem QEMU, sistema hospedeiro e comunicação e não representam tempo real ou desempenho do GP-430. A prova não substitui execução longa ou testes no hardware físico.

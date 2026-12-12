@@ -23,6 +23,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev
       - run: cargo fmt --all -- --check
       - run: rustfmt --edition 2021 --check scripts/qemu-required-speed-smoke.rs
+      - run: rustfmt --edition 2021 --check scripts/qemu-legacy-boot-smoke.rs
       - run: cargo check --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -77,6 +78,8 @@ jobs:
       - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
       - run: rustc --edition 2021 -D warnings scripts/qemu-required-speed-smoke.rs -o /tmp/axia-required-speed-smoke
       - run: timeout 60s /tmp/axia-required-speed-smoke target/armv6-none-eabi/release/axia-qemu-raspi-display
+      - run: rustc --edition 2021 -D warnings scripts/qemu-legacy-boot-smoke.rs -o /tmp/axia-legacy-boot-smoke
+      - run: timeout 60s /tmp/axia-legacy-boot-smoke target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: timeout 60s python3 scripts/qemu-raspi-display-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display --probe
       - run: timeout 90s python3 scripts/qemu-raspi-fault-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: timeout 90s python3 scripts/qemu-raspi-supervisor-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
