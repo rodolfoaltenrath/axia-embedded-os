@@ -76,6 +76,22 @@ pub struct CalibrationPoint {
     pub pixel: (i32, i32),
 }
 
+/// Outcome of checking independent calibration points after integer rounding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalibrationVerification {
+    pub checked: usize,
+    /// Largest absolute horizontal or vertical error in pixels.
+    pub max_axis_error: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationVerificationError {
+    NoPoints,
+    TargetOutside { index: usize },
+    Unmapped { index: usize },
+    ExcessiveError { index: usize, dx: i64, dy: i64 },
+}
+
 /// Three-point affine calibration. This supports axis inversion, swapping,
 /// rotation and skew, but cannot correct nonlinear distortion. The platform
 /// must collect trustworthy points and coordinate access with the input driver.
@@ -185,6 +201,46 @@ impl AffineTouchMapper {
             )?,
         ))
     }
+
+    /// Check independent measurements against a caller-selected tolerance.
+    /// The tolerance applies separately to each axis, after rounding. At least
+    /// one point is required. This cannot prove correctness outside the tested
+    /// positions, detect nonlinear distortion elsewhere, or assess touch noise.
+    pub fn verify(
+        &self,
+        points: &[CalibrationPoint],
+        max_error_px: u32,
+    ) -> Result<CalibrationVerification, CalibrationVerificationError> {
+        if points.is_empty() {
+            return Err(CalibrationVerificationError::NoPoints);
+        }
+        let right = i64::from(self.output.x) + i64::from(self.output.w) - 1;
+        let bottom = i64::from(self.output.y) + i64::from(self.output.h) - 1;
+        let mut max_axis_error = 0;
+        for (index, point) in points.iter().enumerate() {
+            if i64::from(point.pixel.0) < i64::from(self.output.x)
+                || i64::from(point.pixel.0) > right
+                || i64::from(point.pixel.1) < i64::from(self.output.y)
+                || i64::from(point.pixel.1) > bottom
+            {
+                return Err(CalibrationVerificationError::TargetOutside { index });
+            }
+            let mapped = self
+                .map(point.raw.0, point.raw.1)
+                .ok_or(CalibrationVerificationError::Unmapped { index })?;
+            let dx = i64::from(mapped.0) - i64::from(point.pixel.0);
+            let dy = i64::from(mapped.1) - i64::from(point.pixel.1);
+            let error = dx.unsigned_abs().max(dy.unsigned_abs());
+            if error > u64::from(max_error_px) {
+                return Err(CalibrationVerificationError::ExcessiveError { index, dx, dy });
+            }
+            max_axis_error = max_axis_error.max(error as u32);
+        }
+        Ok(CalibrationVerification {
+            checked: points.len(),
+            max_axis_error,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -252,6 +308,81 @@ mod tests {
         .unwrap();
         assert_eq!(mapper.map(lo, lo), Some((lo, lo)));
         assert_eq!(mapper.map(hi, hi), Some((hi - 1, hi - 1)));
+    }
+
+    #[test]
+    fn independent_points_verify_tolerance_and_report_failures() {
+        let mapper = AffineTouchMapper::new(
+            [
+                point((100, 200), (10, 20)),
+                point((1100, 300), (490, 20)),
+                point((200, 2200), (10, 292)),
+            ],
+            Rect::new(10, 20, 481, 273),
+        )
+        .unwrap();
+        let checks = [
+            point((650, 1250), (250, 156)),
+            point((1200, 2300), (488, 291)),
+        ];
+        assert_eq!(
+            mapper.verify(&checks, 2),
+            Ok(CalibrationVerification {
+                checked: 2,
+                max_axis_error: 2
+            })
+        );
+        assert_eq!(
+            mapper.verify(&checks, 1),
+            Err(CalibrationVerificationError::ExcessiveError {
+                index: 1,
+                dx: 2,
+                dy: 1
+            })
+        );
+        assert_eq!(
+            mapper.verify(&[], 2),
+            Err(CalibrationVerificationError::NoPoints)
+        );
+        assert_eq!(
+            mapper.verify(&[checks[0], point((99, 200), (10, 20))], 2),
+            Err(CalibrationVerificationError::Unmapped { index: 1 })
+        );
+        assert_eq!(
+            mapper.verify(&[point((100, 200), (9, 20))], 2),
+            Err(CalibrationVerificationError::TargetOutside { index: 0 })
+        );
+    }
+
+    #[test]
+    fn verification_handles_maximum_coordinate_difference() {
+        let lo = i32::MIN;
+        let hi = i32::MAX;
+        let mapper = AffineTouchMapper::new(
+            [
+                point((lo, lo), (lo, lo)),
+                point((hi, lo), (hi - 1, lo)),
+                point((lo, hi), (lo, hi - 1)),
+            ],
+            Rect::new(lo, lo, u32::MAX, u32::MAX),
+        )
+        .unwrap();
+        let check = [point((lo, lo), (hi - 1, lo))];
+        assert_eq!(
+            mapper.verify(&check, u32::MAX),
+            Ok(CalibrationVerification {
+                checked: 1,
+                max_axis_error: u32::MAX - 1
+            })
+        );
+        assert_eq!(
+            mapper.verify(&check, u32::MAX - 2),
+            Err(CalibrationVerificationError::ExcessiveError {
+                index: 0,
+                dx: -i64::from(u32::MAX - 1),
+                dy: 0
+            })
+        );
     }
 
     #[test]

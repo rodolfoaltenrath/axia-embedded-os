@@ -387,6 +387,19 @@ extern "C" fn rust_main() -> ! {
         panic!("affine touch gesture");
     }
     write0(b"AXIA: ARMv6 affine touch and swipe OK\n\0");
+    let check = [CalibrationPoint {
+        raw: (650, 1250),
+        pixel: (238, 135),
+    }];
+    if affine.verify(&check, 2).map(|result| result.max_axis_error) != Ok(2)
+        || !matches!(
+            affine.verify(&check, 1),
+            Err(axia_hal::touch::CalibrationVerificationError::ExcessiveError { .. })
+        )
+    {
+        panic!("affine touch verification");
+    }
+    write0(b"AXIA: ARMv6 affine touch verification OK\n\0");
     let limits = axia_telemetry::validation::Limits {
         speed: axia_telemetry::validation::Bounds::new(0, 200),
         ..Default::default()

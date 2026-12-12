@@ -768,6 +768,8 @@ mod tests {
             viewport,
         )
         .unwrap();
+        let verification = mapper.verify(&[point((650, 1250), (240, 136))], 0).unwrap();
+        assert_eq!((verification.checked, verification.max_axis_error), (1, 0));
         let mut pointer = PointerGesture::default();
         let mut platform = DesktopPlatform::new(Headless);
         let mut kernel = Kernel::new(viewport);

@@ -20,6 +20,8 @@ A mensagem `AXIA: ARMv6 retry recovery latch OK` confirma em memória que uma te
 
 `AXIA: ARMv6 affine touch and swipe OK` verifica três pontos de calibração sintéticos com inclinação, a rejeição de um ponto fora da área e um gesto de navegação. A prova não identifica nem calibra o touchscreen do dispositivo.
 
+`AXIA: ARMv6 affine touch verification OK` compara um ponto independente sintético com duas tolerâncias, aceitando uma e rejeitando a outra; não define uma tolerância para o aparelho.
+
 ```sh
 cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
 timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6
