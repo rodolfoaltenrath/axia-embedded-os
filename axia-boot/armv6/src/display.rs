@@ -27,22 +27,9 @@ use core::{
 #[cfg(feature = "qemu-display-storage")]
 mod display_storage;
 #[cfg(feature = "qemu-display-storage")]
-use axia_telemetry::trip::{storage, ResumePolicy, TripState};
+use axia_telemetry::trip::{storage, ResumePolicy};
 #[cfg(feature = "qemu-display-storage")]
 use core::task::Poll;
-
-#[cfg(feature = "qemu-display-storage")]
-#[derive(Clone, Copy)]
-struct ResetRequest {
-    state: TripState,
-    writes_left: u8,
-}
-#[cfg(feature = "qemu-display-storage")]
-#[derive(Clone, Copy)]
-enum SaveKind {
-    Periodic,
-    Reset(ResetRequest),
-}
 
 // QEMU raspi0 only. This is not a GP-430 boot sequence or hardware driver.
 global_asm!(
@@ -1133,13 +1120,9 @@ extern "C" fn rust_main() -> ! {
     #[cfg(feature = "qemu-display-storage")]
     let mut async_slots = display_storage::AsyncHostSlots::new();
     #[cfg(feature = "qemu-display-storage")]
-    let mut pending_reset: Option<ResetRequest> = None;
-    #[cfg(feature = "qemu-display-storage")]
-    let mut checkpoint_due = false;
+    let mut save_queue = storage::cooperative::SaveQueue::new();
     #[cfg(feature = "qemu-display-storage")]
     let mut retry_at: Option<u64> = None;
-    #[cfg(feature = "qemu-display-storage")]
-    let mut save_kind: Option<SaveKind> = None;
     #[cfg(feature = "qemu-display-probe")]
     let mut previous_speed_source = Some(0);
     #[cfg(feature = "qemu-display-probe")]
@@ -1177,11 +1160,7 @@ extern "C" fn rust_main() -> ! {
             trip.reset();
             #[cfg(feature = "qemu-display-storage")]
             if persistence_enabled {
-                pending_reset = Some(ResetRequest {
-                    state: trip.snapshot(),
-                    writes_left: 2,
-                });
-                checkpoint_due = false;
+                save_queue.request_reset();
                 retry_at = None;
                 storage_fault = true;
                 write0(b"AXIA: QEMU dashboard reset pending\n\0");
@@ -1213,11 +1192,8 @@ extern "C" fn rust_main() -> ! {
                 }
             }
             #[cfg(feature = "qemu-display-storage")]
-            if expiration.slot == 1
-                && pending_reset.is_none()
-                && !matches!(save_kind, Some(SaveKind::Reset(_)))
-            {
-                checkpoint_due = true;
+            if expiration.slot == 1 {
+                save_queue.request_checkpoint();
             }
             if expiration.slot == 0 {
                 let mut next = sample;
@@ -1291,7 +1267,7 @@ extern "C" fn rust_main() -> ! {
                     Ok(checkpoint) => {
                         if let Some(checkpoint) = checkpoint {
                             write0(b"AXIA: QEMU dashboard checkpoint restored\n\0");
-                            if pending_reset.is_some() {
+                            if save_queue.has_reset() {
                                 trip.reset();
                                 write0(b"AXIA: QEMU dashboard restore superseded by reset\n\0");
                             } else {
@@ -1313,7 +1289,7 @@ extern "C" fn rust_main() -> ! {
                             write0(b"AXIA: QEMU dashboard checkpoint empty\n\0");
                         }
                         let writer = storage::cooperative::Writer::new(checkpoint);
-                        storage_fault = writer.is_uncertain() || pending_reset.is_some();
+                        storage_fault = writer.is_uncertain() || save_queue.has_reset();
                         if writer.is_uncertain() {
                             write0(b"AXIA: QEMU dashboard checkpoint degraded\n\0");
                         }
@@ -1325,7 +1301,6 @@ extern "C" fn rust_main() -> ! {
                     Err(_) => {
                         persistence_enabled = false;
                         storage_fault = true;
-                        pending_reset = None;
                         write0(b"AXIA: QEMU dashboard checkpoint unavailable\n\0");
                     }
                 }
@@ -1344,21 +1319,13 @@ extern "C" fn rust_main() -> ! {
                 .as_mut()
                 .expect("loaded checkpoint policy");
             if !checkpoint_writer.is_busy() && retry_at.is_none_or(|deadline| now >= deadline) {
-                let next = if let Some(reset) = pending_reset.take() {
-                    Some((reset.state, SaveKind::Reset(reset), true))
-                } else if core::mem::take(&mut checkpoint_due) {
-                    Some((trip.snapshot(), SaveKind::Periodic, false))
-                } else {
-                    None
-                };
-                if let Some((state, kind, force)) = next {
+                if let Some((state, force)) = save_queue.next(trip.snapshot()) {
                     retry_at = None;
-                    if checkpoint_writer
+                    if !checkpoint_writer
                         .begin(state, force)
                         .expect("checkpoint state")
                     {
-                        save_kind = Some(kind);
-                    } else {
+                        let _ = save_queue.finish(true);
                         storage_fault = false;
                     }
                 }
@@ -1368,58 +1335,34 @@ extern "C" fn rust_main() -> ! {
                     Poll::Pending => {}
                     Poll::Ready(Ok(_)) => {
                         let was_fault = storage_fault;
-                        match save_kind.take().expect("checkpoint kind") {
-                            SaveKind::Reset(reset) => {
-                                // A newer reset supersedes this one. Confirm only
-                                // after two synced copies of the newest request.
-                                if pending_reset.is_none() {
-                                    if reset.writes_left > 1 {
-                                        pending_reset = Some(ResetRequest {
-                                            state: reset.state,
-                                            writes_left: reset.writes_left - 1,
-                                        });
-                                    } else {
-                                        write0(b"AXIA: QEMU dashboard reset saved\n\0");
-                                    }
-                                }
+                        match save_queue.finish(true).expect("checkpoint kind") {
+                            storage::cooperative::SaveOutcome::ResetCommitted => {
+                                write0(b"AXIA: QEMU dashboard reset saved\n\0")
                             }
-                            SaveKind::Periodic => {
+                            storage::cooperative::SaveOutcome::Periodic => {
                                 write0(b"AXIA: QEMU dashboard checkpoint saved\n\0")
                             }
+                            storage::cooperative::SaveOutcome::ResetPending => {}
                         }
-                        storage_fault = checkpoint_writer.is_uncertain() || pending_reset.is_some();
+                        storage_fault = checkpoint_writer.is_uncertain() || save_queue.has_reset();
                         if was_fault && !storage_fault {
                             write0(b"AXIA: QEMU dashboard storage recovered\n\0");
                         }
                     }
                     Poll::Ready(Err(error)) => {
                         storage_fault = true;
-                        let kind = save_kind.take().expect("checkpoint kind");
+                        let _ = save_queue.finish(false);
                         if matches!(
                             error,
                             storage::cooperative::Failure::Storage(storage::Error::Io(
                                 display_storage::Error::Remote
                             ))
                         ) {
-                            match kind {
-                                SaveKind::Reset(reset) => {
-                                    if pending_reset.is_none() {
-                                        pending_reset = Some(reset);
-                                    }
-                                }
-                                SaveKind::Periodic => {
-                                    if pending_reset.is_none() {
-                                        checkpoint_due = true;
-                                    }
-                                }
-                            }
                             retry_at = now.checked_add(5_000);
                         } else {
                             // Timeout, malformed responses or invalid on-disk
                             // state require a new connection and reload.
                             persistence_enabled = false;
-                            pending_reset = None;
-                            checkpoint_due = false;
                             retry_at = None;
                             timers.cancel(1).unwrap();
                             write0(b"AXIA: QEMU dashboard checkpoint unavailable\n\0");
@@ -1486,7 +1429,7 @@ extern "C" fn rust_main() -> ! {
                     .is_some_and(|writer| writer.is_busy())
             {
                 now.checked_add(20)
-            } else if pending_reset.is_some() || checkpoint_due {
+            } else if save_queue.has_pending() {
                 retry_at.or_else(|| now.checked_add(1))
             } else {
                 None

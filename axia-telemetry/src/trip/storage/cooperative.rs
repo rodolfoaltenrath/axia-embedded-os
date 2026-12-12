@@ -49,6 +49,111 @@ pub enum Failure<E> {
 }
 
 #[derive(Clone, Copy)]
+struct ResetRequest {
+    state: TripState,
+    writes_left: u8,
+}
+
+#[derive(Clone, Copy)]
+enum SaveKind {
+    Periodic,
+    Reset(ResetRequest),
+}
+
+/// The outcome of a successfully completed request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Periodic,
+    ResetPending,
+    ResetCommitted,
+}
+
+/// Coalesces periodic checkpoints while preserving reset priority. The owner
+/// serializes access and drives `Writer` and retry timing separately. A reset
+/// is confirmed only after two successful forced writes of the latest reset.
+#[derive(Default)]
+pub struct SaveQueue {
+    reset: Option<ResetRequest>,
+    checkpoint_due: bool,
+    in_flight: Option<SaveKind>,
+}
+impl SaveQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Supersede any older reset, including one currently being written.
+    pub fn request_reset(&mut self) {
+        self.reset = Some(ResetRequest {
+            state: TripState::default(),
+            writes_left: 2,
+        });
+        self.checkpoint_due = false;
+    }
+
+    /// Request a checkpoint unless a reset still needs to be replicated.
+    pub fn request_checkpoint(&mut self) {
+        if !self.has_reset() {
+            self.checkpoint_due = true;
+        }
+    }
+
+    pub fn has_reset(&self) -> bool {
+        self.reset.is_some() || matches!(self.in_flight, Some(SaveKind::Reset(_)))
+    }
+
+    /// Pending work excludes an operation already being processed by `Writer`.
+    pub fn has_pending(&self) -> bool {
+        self.reset.is_some() || self.checkpoint_due
+    }
+
+    /// Reserve the next request, returning its state and whether to force a
+    /// write. `None` means no pending request or one is already in flight.
+    /// The caller must call `finish` even if the writer skips an unchanged
+    /// periodic snapshot, or rejects the request.
+    pub fn next(&mut self, current: TripState) -> Option<(TripState, bool)> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let (state, kind, force) = if let Some(reset) = self.reset.take() {
+            (reset.state, SaveKind::Reset(reset), true)
+        } else if core::mem::take(&mut self.checkpoint_due) {
+            (current, SaveKind::Periodic, false)
+        } else {
+            return None;
+        };
+        self.in_flight = Some(kind);
+        Some((state, force))
+    }
+
+    /// Resolve a reserved request. Failure requeues it unless superseded by a
+    /// newer reset. `None` means no request was reserved or the request failed.
+    pub fn finish(&mut self, success: bool) -> Option<SaveOutcome> {
+        let kind = self.in_flight.take()?;
+        if !success {
+            match kind {
+                SaveKind::Reset(reset) if self.reset.is_none() => self.reset = Some(reset),
+                SaveKind::Periodic if self.reset.is_none() => self.checkpoint_due = true,
+                _ => {}
+            }
+            return None;
+        }
+        match kind {
+            SaveKind::Periodic => Some(SaveOutcome::Periodic),
+            SaveKind::Reset(_) if self.reset.is_some() => Some(SaveOutcome::ResetPending),
+            SaveKind::Reset(reset) if reset.writes_left > 1 => {
+                self.reset = Some(ResetRequest {
+                    writes_left: reset.writes_left - 1,
+                    ..reset
+                });
+                Some(SaveOutcome::ResetPending)
+            }
+            SaveKind::Reset(_) => Some(SaveOutcome::ResetCommitted),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum LoadPhase {
     Start0,
     Read0,
@@ -437,6 +542,66 @@ mod tests {
             started: true,
             complete: true,
             elapsed_complete: true,
+        }
+    }
+
+    #[test]
+    fn queue_retries_and_prioritizes_the_latest_reset() {
+        let mut queue = SaveQueue::new();
+        queue.request_checkpoint();
+        queue.request_checkpoint();
+        assert_eq!(queue.next(state()), Some((state(), false)));
+        assert_eq!(queue.next(state()), None);
+        queue.request_reset();
+        assert!(queue.has_reset());
+        assert_eq!(queue.finish(false), None);
+        assert_eq!(queue.next(state()), Some((TripState::default(), true)));
+        queue.request_checkpoint(); // Must not supersede an in-flight reset.
+        assert_eq!(queue.finish(true), Some(SaveOutcome::ResetPending));
+        assert_eq!(queue.next(state()), Some((TripState::default(), true)));
+        queue.request_reset(); // The previous reset is superseded mid-write.
+        assert_eq!(queue.finish(true), Some(SaveOutcome::ResetPending));
+        assert_eq!(queue.next(state()), Some((TripState::default(), true)));
+        assert_eq!(queue.finish(false), None);
+        assert_eq!(queue.next(state()), Some((TripState::default(), true)));
+        assert_eq!(queue.finish(true), Some(SaveOutcome::ResetPending));
+        assert_eq!(queue.next(state()), Some((TripState::default(), true)));
+        assert_eq!(queue.finish(true), Some(SaveOutcome::ResetCommitted));
+        assert!(!queue.has_reset());
+        assert!(!queue.has_pending());
+        assert_eq!(queue.next(state()), None);
+        assert_eq!(queue.finish(true), None);
+        queue.request_checkpoint();
+        assert_eq!(queue.next(state()), Some((state(), false)));
+        assert_eq!(queue.finish(false), None);
+        assert_eq!(queue.next(state()), Some((state(), false)));
+        assert_eq!(queue.finish(true), Some(SaveOutcome::Periodic));
+    }
+
+    #[test]
+    fn queued_reset_survives_either_slot_corruption_after_commit() {
+        let mut slots = Device::new();
+        let mut writer = Writer::new(None);
+        for _ in 0..2 {
+            assert_eq!(writer.begin(state(), false), Ok(true));
+            finish(&mut writer, &mut slots).unwrap();
+        }
+        let mut queue = SaveQueue::new();
+        queue.request_reset();
+        for expected in [SaveOutcome::ResetPending, SaveOutcome::ResetCommitted] {
+            let (snapshot, force) = queue.next(state()).unwrap();
+            assert!(writer.begin(snapshot, force).unwrap());
+            finish(&mut writer, &mut slots).unwrap();
+            assert_eq!(queue.finish(true), Some(expected));
+        }
+        for corrupt in 0..2 {
+            let mut copy = Device::new();
+            copy.records = slots.records;
+            copy.records[corrupt][0] ^= 1;
+            assert_eq!(
+                load(&mut copy).unwrap().unwrap().state,
+                TripState::default()
+            );
         }
     }
 
