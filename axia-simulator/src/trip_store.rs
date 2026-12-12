@@ -74,6 +74,26 @@ impl FileSlots {
                 ));
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            };
+            let file = File::open(path)?;
+            let mut information = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: `file` owns a live Windows handle, and `information`
+            // points to writable storage for the complete output structure.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if information.nNumberOfLinks != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkpoint slot has multiple hard links or an unknown link count",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -333,6 +353,31 @@ mod tests {
             store.sync().unwrap();
             assert_eq!(fs::read(&first).unwrap(), [0x99; RECORD_SIZE]);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hard_linked_slots_are_rejected_without_changing_the_file() {
+        let directory = TestDirectory::new();
+        let first = directory.0.join("trip-0.axtr");
+        let second = directory.0.join("trip-1.axtr");
+        let original = [0x42; RECORD_SIZE];
+        fs::write(&first, original).unwrap();
+        fs::hard_link(&first, &second).unwrap();
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        assert_eq!(
+            store.read(1, &mut [0; RECORD_SIZE]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            store.write(0, &[0x99; RECORD_SIZE]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&first).unwrap(), original);
+        fs::remove_file(&second).unwrap();
+        store.write(0, &[0x99; RECORD_SIZE]).unwrap();
+        store.sync().unwrap();
+        assert_eq!(fs::read(&first).unwrap(), [0x99; RECORD_SIZE]);
     }
 
     #[test]
