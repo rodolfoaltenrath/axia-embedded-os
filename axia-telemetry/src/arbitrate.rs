@@ -70,16 +70,18 @@ impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
     /// Store a source update, including explicit unavailable or invalid data.
     /// Older and identical duplicate captures leave the source untouched.
     /// A conflicting duplicate invalidates that source until a newer capture.
+    /// Clock failure invalidates cached captures even for an invalid source;
+    /// in that case the clock error takes precedence over `InvalidSource`.
     pub fn observe(
         &mut self,
         source: usize,
         reading: Timed<Reading<T>>,
         now_ms: Option<u64>,
     ) -> Result<(), Error> {
+        let now = self.check_clock(now_ms)?;
         if source >= N {
             return Err(Error::InvalidSource);
         }
-        let now = self.check_clock(now_ms)?;
         if reading.captured_at_ms > now {
             return Err(Error::FutureCapture);
         }
@@ -149,6 +151,40 @@ mod tests {
             value: Reading::valid(value),
             captured_at_ms: time,
         }
+    }
+
+    #[test]
+    fn invalid_source_cannot_hide_clock_loss_or_regression() {
+        for bad_time in [None, Some(9)] {
+            let mut selector = Selector::<u16, 1>::new([100]);
+            selector.observe(0, reading(10, 10), Some(10)).unwrap();
+            assert!(matches!(
+                selector.select(Some(10)),
+                Ok(Selection::Reading { .. })
+            ));
+            let expected = if bad_time.is_none() {
+                Error::ClockUnavailable
+            } else {
+                Error::ClockWentBackwards
+            };
+            assert_eq!(
+                selector.observe(1, reading(11, 10), bad_time),
+                Err(expected)
+            );
+            assert_eq!(selector.select(Some(10)), Ok(Selection::Unavailable));
+            selector.observe(0, reading(12, 11), Some(11)).unwrap();
+            assert!(matches!(
+                selector.select(Some(11)),
+                Ok(Selection::Reading { .. })
+            ));
+        }
+        let mut selector = Selector::<u16, 1>::new([100]);
+        selector.observe(0, reading(10, 10), Some(10)).unwrap();
+        assert_eq!(
+            selector.observe(1, reading(11, 20), Some(20)),
+            Err(Error::InvalidSource)
+        );
+        assert_eq!(selector.select(Some(19)), Err(Error::ClockWentBackwards));
     }
 
     #[test]

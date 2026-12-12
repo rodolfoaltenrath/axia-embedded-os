@@ -155,13 +155,16 @@ impl<const N: usize> Sources<N> {
     }
 
     /// Publish a partial source update. Each populated field is independently
-    /// accepted or rejected; invalid source indexes leave all fields untouched.
+    /// accepted or rejected; invalid source indexes do not change field data.
     /// A conflicting duplicate is rejected but invalidates that source's field.
     /// An impossible valid calendar is marked invalid before source selection.
     /// A missing or regressing clock rejects the populated fields and
     /// invalidates cached captures across all fields, even for an empty update.
     /// The next evaluation reports the clock failure even if time recovers
-    /// before then; updates in between cannot hide that failure.
+    /// before then; updates in between cannot hide that failure. Clock failures
+    /// are recorded even for invalid source indexes, which still return
+    /// `InvalidSource`; a valid clock observation also advances the high-water
+    /// mark regardless of the source index.
     /// Always evaluate after an update, even if all fields were rejected.
     pub fn observe(
         &mut self,
@@ -169,9 +172,6 @@ impl<const N: usize> Sources<N> {
         update: Update,
         now_ms: Option<u64>,
     ) -> Result<MergeResult, Error> {
-        if source >= N {
-            return Err(Error::InvalidSource);
-        }
         // Advance all fields together: an invalid time on a partial update
         // must invalidate even fields absent from that update.
         let mut clock_ok = true;
@@ -195,6 +195,9 @@ impl<const N: usize> Sources<N> {
         if !clock_ok {
             self.invalidate_clock();
             self.pending_clock_error = true;
+        }
+        if source >= N {
+            return Err(Error::InvalidSource);
         }
         let mut result = MergeResult::default();
         macro_rules! put {
@@ -369,6 +372,46 @@ mod tests {
             }),
             ..Update::default()
         }
+    }
+
+    #[test]
+    fn invalid_source_cannot_hide_clock_failure_from_the_next_snapshot() {
+        for bad_time in [None, Some(9)] {
+            let mut sources = Sources::new(SourceTimeouts::uniform([100, 100]));
+            sources.observe(0, speed(60, 10), Some(10)).unwrap();
+            sources.observe(1, speed(50, 10), Some(10)).unwrap();
+            assert_eq!(
+                sources.evaluate(Some(10)).sample.data.speed,
+                Reading::valid(60)
+            );
+            assert_eq!(
+                sources.observe(2, Update::default(), bad_time),
+                Err(Error::InvalidSource)
+            );
+            // Even fresh updates arriving before evaluation cannot erase the
+            // report; the application must see the unavailable snapshot.
+            sources.observe(0, speed(61, 11), Some(11)).unwrap();
+            let failed = sources.evaluate(Some(11));
+            assert!(failed.clock_error);
+            assert_eq!(failed.sample.data.speed.quality, Quality::Unavailable);
+            assert_eq!(failed.sources.speed, None);
+            assert_eq!(
+                sources.evaluate(Some(11)).sample.data.speed.quality,
+                Quality::Unavailable
+            );
+            sources.observe(1, speed(51, 12), Some(12)).unwrap();
+            assert_eq!(
+                sources.evaluate(Some(12)).sample.data.speed,
+                Reading::valid(51)
+            );
+        }
+        let mut sources = Sources::new(SourceTimeouts::uniform([100]));
+        sources.observe(0, speed(60, 10), Some(10)).unwrap();
+        assert_eq!(
+            sources.observe(1, Update::default(), Some(20)),
+            Err(Error::InvalidSource)
+        );
+        assert!(sources.evaluate(Some(19)).clock_error);
     }
 
     #[test]

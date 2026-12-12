@@ -498,6 +498,24 @@ mod tests {
         platform.now = Some(3);
         assert!(kernel.run_once(&mut platform).unwrap().rendered);
         assert_eq!(platform.pixels, normal);
+
+        // A malformed source index must not mask a simultaneously lost clock.
+        assert_eq!(
+            sources.observe(1, Update::default(), None),
+            Err(axia_telemetry::arbitrate::Error::InvalidSource)
+        );
+        sources.observe(0, speed(4), Some(4)).unwrap();
+        let failed = sources.evaluate(Some(4));
+        assert!(failed.clock_error);
+        platform.sample = Some(failed.sample);
+        platform.now = Some(4);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_ne!(platform.pixels, normal);
+        sources.observe(0, speed(5), Some(5)).unwrap();
+        platform.sample = Some(sources.evaluate(Some(5)).sample);
+        platform.now = Some(5);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(platform.pixels, normal);
     }
 
     impl Platform for TestPlatform {
