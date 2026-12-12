@@ -24,6 +24,35 @@ use platform::{gesture_input, DesktopPlatform};
 use std::path::PathBuf;
 use trip_store::FileSlots;
 
+/// Preview a smaller visible region within the user-specified viewport.
+struct ViewportPreview {
+    base: Rect,
+    inset: bool,
+}
+impl ViewportPreview {
+    fn new(base: Rect) -> Self {
+        Self { base, inset: false }
+    }
+    fn current(&self) -> Rect {
+        if !self.inset {
+            return self.base;
+        }
+        // The CLI has already checked that base lies within the window.
+        let dx = self.base.w / 10;
+        let dy = self.base.h / 10;
+        Rect::new(
+            self.base.x + dx as i32,
+            self.base.y + dy as i32,
+            self.base.w - 2 * dx,
+            self.base.h - 2 * dy,
+        )
+    }
+    fn toggle(&mut self) -> Rect {
+        self.inset = !self.inset;
+        self.current()
+    }
+}
+
 struct Simulation {
     trip: Trip,
     speed_sources: Selector<u16, 2>,
@@ -240,6 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_target_fps(30);
     let mut platform = DesktopPlatform::new(window);
     let mut kernel = Kernel::new(viewport);
+    let mut viewport_preview = ViewportPreview::new(viewport);
     const SAMPLE: usize = 0;
     const CHECKPOINT: usize = 1;
     let mut timers = Timers::<2>::new();
@@ -264,6 +294,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Key::Key3 => platform.enqueue(Input::Trip),
                 Key::Home => platform.enqueue(Input::Home),
                 Key::N => platform.enqueue(Input::ToggleTheme),
+                Key::F => kernel.set_viewport(viewport_preview.toggle()),
                 Key::D => {
                     let d = kernel.diagnostics();
                     eprintln!("Axia: iterações={}, entradas={}, limite de entradas={}, amostras={}, renderizações={}, apresentações={}, falhas de apresentação={}, esperas={}, falhas de espera={}",
@@ -329,7 +360,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .presenter
             .get_mouse_pos(MouseMode::Discard)
             .and_then(|(x, y)| pointer_map.map(x as i32, y as i32));
-        if let Some(event) = pointer.sample(viewport, active, mouse_down, position) {
+        if let Some(event) =
+            pointer.sample(viewport_preview.current(), active, mouse_down, position)
+        {
             platform.enqueue(gesture_input(event));
         }
         if platform.dropped_inputs() != reported_dropped_inputs {
@@ -605,5 +638,69 @@ mod tests {
             Some(axia_ui::Event::Next)
         ));
         assert_eq!(mapper.map(4001, 1000), None);
+    }
+
+    #[test]
+    fn viewport_preview_preserves_custom_bounds_and_handles_small_regions() {
+        let base = Rect::new(20, 30, 200, 100);
+        let mut preview = ViewportPreview::new(base);
+        assert_eq!(preview.current(), base);
+        assert_eq!(preview.toggle(), Rect::new(40, 40, 160, 80));
+        assert_eq!(preview.toggle(), base);
+        let tiny = Rect::new(479, 271, 1, 1);
+        let mut preview = ViewportPreview::new(tiny);
+        assert_eq!(preview.toggle(), tiny);
+    }
+
+    #[test]
+    fn viewport_change_cancels_active_swipe_and_renders_new_area() {
+        use axia_ui::Screen;
+
+        #[derive(Default)]
+        struct Capture(Vec<u32>);
+        impl platform::Presenter for Capture {
+            type Error = ();
+            fn present(&mut self, pixels: &[u32]) -> Result<(), ()> {
+                self.0 = pixels.to_vec();
+                Ok(())
+            }
+        }
+
+        let base = Rect::new(0, 0, 480, 272);
+        let mut preview = ViewportPreview::new(base);
+        let mut kernel = Kernel::new(base);
+        let mut platform = DesktopPlatform::new(Capture::default());
+        kernel.run_once(&mut platform).unwrap();
+        let full = platform.presenter.0.clone();
+
+        let mut pointer = PointerGesture::default();
+        assert!(pointer
+            .sample(preview.current(), true, true, Some((350, 130)))
+            .is_none());
+        kernel.set_viewport(preview.toggle());
+        assert!(pointer
+            .sample(preview.current(), true, false, Some((100, 130)))
+            .is_none());
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(kernel.screen(), Screen::Home);
+        assert_ne!(platform.presenter.0, full);
+
+        assert!(pointer
+            .sample(preview.current(), true, true, Some((350, 130)))
+            .is_none());
+        let event = pointer
+            .sample(preview.current(), true, false, Some((100, 130)))
+            .unwrap();
+        platform.enqueue(gesture_input(event));
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), Screen::Engine);
+        kernel.set_viewport(preview.toggle());
+        kernel.run_once(&mut platform).unwrap();
+
+        let mut reference = DesktopPlatform::new(Capture::default());
+        let mut fresh_kernel = Kernel::new(base);
+        reference.enqueue(Input::Engine);
+        fresh_kernel.run_once(&mut reference).unwrap();
+        assert_eq!(platform.presenter.0, reference.presenter.0);
     }
 }
