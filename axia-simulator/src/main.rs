@@ -400,7 +400,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => unreachable!(),
             }
         }
-        kernel.set_local_warning(
+        update_local_warning(
+            &mut kernel,
+            &platform,
             persistence
                 .as_ref()
                 .is_some_and(Persistence::needs_attention),
@@ -422,6 +424,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| format!("falha ao salvar viagem ao fechar: {error:?}"))?;
     }
     Ok(())
+}
+
+fn update_local_warning<P>(
+    kernel: &mut Kernel,
+    platform: &DesktopPlatform<P>,
+    storage_fault: bool,
+) {
+    kernel.set_local_warning(storage_fault || platform.dropped_inputs() != 0);
 }
 
 fn attempt_checkpoint(
@@ -448,6 +458,61 @@ fn attempt_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lost_input_latches_warning_and_keeps_navigation_available() {
+        #[derive(Default)]
+        struct Capture(Vec<u32>);
+        impl platform::Presenter for Capture {
+            type Error = ();
+            fn present(&mut self, pixels: &[u32]) -> Result<(), ()> {
+                self.0 = pixels.to_vec();
+                Ok(())
+            }
+        }
+        let viewport = Rect::new(0, 0, 480, 272);
+        let mut platform = DesktopPlatform::new(Capture::default());
+        let mut kernel = Kernel::new(viewport);
+        let data = Telemetry {
+            status: Status::Normal,
+            ..Telemetry::default()
+        };
+        platform.set_telemetry(Sample::uniform(data, Some(platform.now_ms())));
+        update_local_warning(&mut kernel, &platform, false);
+        kernel.run_once(&mut platform).unwrap();
+        let normal = platform.presenter.0.clone();
+        update_local_warning(&mut kernel, &platform, true);
+        kernel.run_once(&mut platform).unwrap();
+        assert_ne!(platform.presenter.0, normal);
+        update_local_warning(&mut kernel, &platform, false);
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(platform.presenter.0, normal);
+        for _ in 0..64 {
+            platform.enqueue(Input::Home);
+        }
+        platform.enqueue(Input::Trip);
+        assert_eq!(platform.dropped_inputs(), 1);
+        update_local_warning(&mut kernel, &platform, false);
+        kernel.run_once(&mut platform).unwrap();
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), axia_ui::Screen::Home);
+        assert_ne!(platform.presenter.0, normal);
+
+        let mut expected = DesktopPlatform::new(Capture::default());
+        let mut reference = Kernel::new(viewport);
+        expected.set_telemetry(Sample::uniform(data, Some(expected.now_ms())));
+        reference.set_local_warning(true);
+        reference.run_once(&mut expected).unwrap();
+        assert_eq!(platform.presenter.0, expected.presenter.0);
+
+        platform.enqueue(Input::Engine);
+        update_local_warning(&mut kernel, &platform, true);
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), axia_ui::Screen::Engine);
+        update_local_warning(&mut kernel, &platform, false);
+        platform.enqueue(Input::Home);
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(platform.presenter.0, expected.presenter.0);
+    }
     #[test]
     fn out_of_range_simulated_speed_uses_backup_or_marks_trip_incomplete() {
         let mut simulation = Simulation::new();

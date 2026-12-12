@@ -64,6 +64,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** simulador usa uma única época monotônica para viagem, temporizadores e validade; a plataforma preserva os horários originais da amostra e um teste verifica a expiração de dados entregues com atraso.
 - **Entregue:** mapeamento linear `no_std` de coordenadas de toque, com troca/inversão de eixos e rejeição de pontos fora da calibração; caminho usado pelo mouse no simulador e testado no QEMU ARMv6.
 - **Entregue:** reconhecimento `no_std` de arrasto cancela a interação ao perder a posição, o foco ou a área original e exige soltar antes de aceitar outro gesto; usado pelo simulador e exercitado no QEMU ARMv6 com entrada simulada. A fila do simulador mantém os comandos aceitos em ordem e contabiliza os descartados quando lota, sem encerrar a aplicação.
+- **Entregue:** perda de comandos na fila do simulador mantém o alerta local até reiniciar, sem impedir a navegação posterior; teste em Rust verifica o painel e a composição com a condição de falha da persistência. A contagem é volátil e comandos perdidos não são recuperados.
 - **Em andamento:** ampliar a correção de clipping, composição e atualizações parciais; comparar visualmente com as referências e validar a legibilidade.
 - **Planejado:** primitivas e componentes restantes, ampliar os cenários de comparação visual, medição de desempenho e recursos de acessibilidade pertinentes ao display.
 - **Dependente do hardware:** validar a área visível na moldura, o display, a retroiluminação e a entrada física/touch.
