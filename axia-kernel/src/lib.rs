@@ -13,8 +13,9 @@ use axia_render::{Framebuffer, Rect};
 use axia_telemetry::{Freshness, Status, Telemetry, Timeouts};
 use axia_ui::{Dashboard, Event, Screen};
 
-/// Health of the clock sample used for this iteration. A regressed clock is
-/// untrusted until it reaches the greatest time previously observed here.
+/// Clock status for this iteration, including a fault retained after a failed
+/// presentation. A regressed clock is untrusted until it reaches the greatest
+/// time previously observed here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockStatus {
     Available,
@@ -73,6 +74,7 @@ pub struct Kernel {
     diagnostics: Diagnostics,
     local_warning: bool,
     last_now_ms: Option<u64>,
+    pending_clock_fault: Option<ClockStatus>,
 }
 
 impl Kernel {
@@ -94,11 +96,15 @@ impl Kernel {
             diagnostics: Diagnostics::default(),
             local_warning: false,
             last_now_ms: None,
+            pending_clock_fault: None,
         }
     }
     /// Poll at most 32 commands, render once, and present any pending changes.
     /// `more_input_possible` is conservative: run again before considering sleep.
     /// A failed presentation is retried on the next call, even without new input.
+    /// A clock fault observed during failed presentations is reported by the
+    /// next successful iteration; samples arriving meanwhile are not trusted
+    /// for that report and must be refreshed afterwards.
     pub fn run_once<P: Platform>(
         &mut self,
         platform: &mut P,
@@ -134,7 +140,7 @@ impl Kernel {
             self.freshness.observe(sample);
         }
         let now = platform.monotonic_ms();
-        let clock_status = match now {
+        let sampled_status = match now {
             None => ClockStatus::Unavailable,
             Some(now) if self.last_now_ms.is_some_and(|last| now < last) => {
                 ClockStatus::WentBackwards
@@ -144,7 +150,20 @@ impl Kernel {
                 ClockStatus::Available
             }
         };
-        let mut snapshot = self.freshness.update(now);
+        if sampled_status != ClockStatus::Available && self.pending_clock_fault.is_none() {
+            self.pending_clock_fault = Some(sampled_status);
+        }
+        let clock_status = self.pending_clock_fault.unwrap_or(sampled_status);
+        // If a previous presentation failed, force a visible unavailable
+        // snapshot even when newer samples arrived after the clock recovered.
+        // Those samples cannot hide the clock fault before it is reported.
+        let mut snapshot = self
+            .freshness
+            .update(if clock_status == ClockStatus::Available {
+                now
+            } else {
+                None
+            });
         if self.local_warning && snapshot.status == Status::Normal {
             snapshot.status = Status::Warning;
         }
@@ -171,6 +190,7 @@ impl Kernel {
             self.diagnostics.presentations = self.diagnostics.presentations.saturating_add(1);
             self.present_pending = None;
         }
+        self.pending_clock_fault = None;
         Ok(Iteration {
             inputs: count,
             received_telemetry,
@@ -227,7 +247,8 @@ impl Kernel {
         self.dashboard.set_viewport(viewport);
     }
     /// Adopt a separately established clock epoch. Discard existing telemetry
-    /// and capture-time history while retaining UI state and timeout policy.
+    /// capture-time history and pending clock reports while retaining UI state
+    /// and timeout policy.
     /// Before calling, the platform must stop producers, discard old queued
     /// samples and deadlines, and coordinate all other consumers (including
     /// timers, source selectors, trip state and watchdog). Resume producers
@@ -237,6 +258,7 @@ impl Kernel {
     pub fn begin_clock_epoch(&mut self) {
         self.freshness.begin_clock_epoch();
         self.last_now_ms = None;
+        self.pending_clock_fault = None;
     }
     /// Call when the framebuffer is replaced or its retained contents are lost.
     /// The next iteration clears, redraws and presents the whole new buffer,
@@ -793,6 +815,59 @@ mod tests {
         assert_eq!(recovered.iteration.clock_status, ClockStatus::Available);
         assert!(recovered.waited);
         assert_eq!(platform.calls, calls + 1);
+    }
+
+    #[test]
+    fn clock_failure_survives_failed_presentations_and_later_samples() {
+        use axia_telemetry::Sample;
+        for (bad_now, expected) in [
+            (None, ClockStatus::Unavailable),
+            (Some(9), ClockStatus::WentBackwards),
+        ] {
+            let mut platform = wait_platform();
+            let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 100);
+            let sample = |time| {
+                Sample::uniform(
+                    Telemetry {
+                        speed: Reading::valid(42),
+                        ..Telemetry::default()
+                    },
+                    Some(time),
+                )
+            };
+            platform.inner.now = Some(10);
+            platform.inner.sample = Some(sample(10));
+            kernel.run_once(&mut platform).unwrap();
+            let normal = platform.inner.pixels;
+            platform.inner.now = bad_now;
+            platform.inner.fail = true;
+            assert_eq!(
+                kernel.drive_once(&mut platform),
+                Err(DriveError::Present(()))
+            );
+            assert_eq!(platform.calls, 0);
+            // Another error after clock recovery must not erase the failure.
+            platform.inner.now = Some(11);
+            platform.inner.sample = Some(sample(11));
+            assert_eq!(
+                kernel.drive_once(&mut platform),
+                Err(DriveError::Present(()))
+            );
+            assert_eq!(platform.calls, 0);
+            platform.inner.fail = false;
+            let report = kernel.drive_once(&mut platform).unwrap();
+            assert_eq!(report.iteration.clock_status, expected);
+            assert_eq!(report.iteration.next_telemetry_deadline_ms, None);
+            assert!(report.iteration.presented);
+            assert!(!report.waited);
+            assert!(platform.inner.pixels != normal);
+            platform.inner.now = Some(12);
+            platform.inner.sample = Some(sample(12));
+            let recovered = kernel.drive_once(&mut platform).unwrap();
+            assert_eq!(recovered.iteration.clock_status, ClockStatus::Available);
+            assert!(recovered.waited);
+            assert!(platform.inner.pixels == normal);
+        }
     }
 
     #[test]
