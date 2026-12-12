@@ -23,6 +23,12 @@ pub enum Response {
 }
 pub trait AsyncSlots {
     type Error;
+    /// True only when, after an error, there is no outstanding operation or
+    /// delayed response that could be confused with a subsequent request.
+    /// This concerns transport sequencing, not storage durability. If false,
+    /// the owner must reinitialize the transport and reload both slots. This
+    /// query must not block or perform I/O.
+    fn is_synchronized(&self) -> bool;
     /// Start one operation. There is at most one outstanding operation.
     fn begin(&mut self, request: Request, now_ms: u64) -> Result<(), Self::Error>;
     /// Return Pending until the outstanding operation finishes. The caller must
@@ -198,8 +204,9 @@ impl Writer {
 
     /// Make at most one backend call per invocation. Times must use one trusted
     /// monotonic epoch. Errors clear the operation and mark the policy uncertain;
-    /// a later begin always rereads both slots. A protocol mismatch additionally
-    /// prevents reuse: reinitialize the backend and reload the store first.
+    /// a later begin always rereads both slots. A protocol mismatch or an I/O
+    /// error leaving the backend desynchronized prevents reuse: reinitialize
+    /// the backend and reload the store first.
     pub fn poll<S: AsyncSlots>(
         &mut self,
         slots: &mut S,
@@ -219,7 +226,7 @@ impl Writer {
             }
             Err(error) => {
                 self.policy.uncertain = true;
-                if matches!(error, Failure::Protocol) {
+                if matches!(error, Failure::Protocol) || !slots.is_synchronized() {
                     self.protocol_fault = true;
                 }
                 self.save = None;
@@ -359,6 +366,9 @@ mod tests {
     }
     impl AsyncSlots for Device {
         type Error = ();
+        fn is_synchronized(&self) -> bool {
+            self.pending.is_none()
+        }
         fn begin(&mut self, request: Request, _: u64) -> Result<(), ()> {
             assert!(self.pending.is_none());
             if matches!(request, Request::Read(_)) {
@@ -427,6 +437,72 @@ mod tests {
             started: true,
             complete: true,
             elapsed_complete: true,
+        }
+    }
+
+    #[test]
+    fn timeout_with_possible_late_response_requires_transport_reload() {
+        struct LateResponse {
+            pending: Option<Request>,
+            begins: usize,
+            fail_at: usize,
+            records: [[u8; RECORD_SIZE]; 2],
+        }
+        impl AsyncSlots for LateResponse {
+            type Error = ();
+            fn is_synchronized(&self) -> bool {
+                self.pending.is_none()
+            }
+            fn begin(&mut self, request: Request, _: u64) -> Result<(), ()> {
+                self.begins += 1;
+                self.pending = Some(request);
+                Ok(())
+            }
+            fn poll(&mut self, _: u64) -> Poll<Result<Response, ()>> {
+                if self.begins == self.fail_at {
+                    // The peer might still complete the request after timeout.
+                    return Poll::Ready(Err(()));
+                }
+                let response = match self.pending.take().unwrap() {
+                    Request::Read(slot) => Response::Read(self.records[slot]),
+                    Request::Write(slot, data) => {
+                        self.records[slot] = data;
+                        Response::Done
+                    }
+                    Request::Sync => Response::Done,
+                };
+                Poll::Ready(Ok(response))
+            }
+        }
+        // Either read, write or sync can leave a response in flight.
+        for fail_at in 1..=4 {
+            let mut slots = LateResponse {
+                pending: None,
+                begins: 0,
+                fail_at,
+                records: [[0xff; RECORD_SIZE]; 2],
+            };
+            let mut writer = Writer::new(None);
+            assert_eq!(writer.begin(state(), false), Ok(true));
+            let result = loop {
+                if let Poll::Ready(result) = writer.poll(&mut slots, 1) {
+                    break result;
+                }
+            };
+            assert_eq!(result, Err(Failure::Storage(Error::Io(()))));
+            assert!(writer.is_uncertain());
+            assert_eq!(
+                writer.begin(state(), false),
+                Err(BeginError::ProtocolDesynchronized)
+            );
+            assert_eq!(slots.begins, fail_at);
+            // Clearing a backend flag later does not make an old writer trustworthy.
+            slots.pending = None;
+            assert!(slots.is_synchronized());
+            assert_eq!(
+                writer.begin(state(), true),
+                Err(BeginError::ProtocolDesynchronized)
+            );
         }
     }
 
@@ -550,6 +626,9 @@ mod tests {
         }
         impl AsyncSlots for FaultDevice {
             type Error = ();
+            fn is_synchronized(&self) -> bool {
+                self.pending.is_none()
+            }
             fn begin(&mut self, request: Request, _: u64) -> Result<(), ()> {
                 assert!(self.pending.is_none());
                 if self.fault() {

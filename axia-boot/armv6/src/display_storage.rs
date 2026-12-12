@@ -49,6 +49,9 @@ impl AsyncHostSlots {
 }
 impl AsyncSlots for AsyncHostSlots {
     type Error = Error;
+    fn is_synchronized(&self) -> bool {
+        !self.desynchronized && self.transaction.is_none()
+    }
     fn begin(&mut self, request: Request, now_ms: u64) -> Result<(), Error> {
         if self.desynchronized || self.transaction.is_some() {
             return Err(Error::InvalidData);
