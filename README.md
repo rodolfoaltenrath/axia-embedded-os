@@ -23,7 +23,7 @@ check 240 136 240 136
 tolerance 1
 ```
 
-Execute `cargo run --locked -p axia-simulator -- --touch-calibration arquivo.txt`. As três linhas `point` contêm coordenadas de entrada e pixels de saída; uma ou mais linhas `check` verificam pontos adicionais, com tolerância por eixo em pixels. Comentários começam com `#`. O simulador recusa arquivos inválidos, acima de 8192 bytes ou com verificação reprovada antes de abrir a janela. As coordenadas de entrada são as do mouse na janela, não leituras de um touchscreen físico; a configuração é experimental e não grava nem calibra o GP-430.
+Execute `cargo run --locked -p axia-simulator -- --touch-calibration arquivo.txt`. As três linhas `point` contêm coordenadas de entrada e pixels de saída; uma ou mais linhas `check` verificam pontos adicionais, com tolerância por eixo em pixels. Comentários começam com `#`. O simulador exige um arquivo regular e recusa arquivos inválidos, acima de 8192 bytes ou com verificação reprovada antes de abrir a janela. As coordenadas de entrada são as do mouse na janela, não leituras de um touchscreen físico; a configuração é experimental e não grava nem calibra o GP-430.
 
 A tecla H alterna uma paleta de contraste reforçado. Ela usa as mesmas cores nos modos dia e noite; ao desativá-la, o tema escolhido com N reaparece. A paleta é experimental e ainda precisa ser avaliada no display físico, inclusive quanto ao brilho em ambiente escuro.
 

@@ -1,5 +1,4 @@
 //! Optional calibration for the simulator's mouse, not a hardware driver.
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -14,7 +13,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 pub fn load(path: &Path, output: Rect) -> io::Result<AffineTouchMapper> {
     let mut text = String::new();
-    File::open(path)?
+    crate::input_file::open(path)?
         .take(MAX_BYTES + 1)
         .read_to_string(&mut text)?;
     if text.len() > MAX_BYTES as usize {

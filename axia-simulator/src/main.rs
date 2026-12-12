@@ -1,5 +1,6 @@
 mod calibration;
 mod fixtures;
+mod input_file;
 mod nmea_replay;
 mod persistence;
 mod platform;

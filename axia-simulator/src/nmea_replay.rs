@@ -1,5 +1,4 @@
 //! File-based test input; this never opens a device or supplies live GPS time.
-use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -40,14 +39,8 @@ impl Replay {
         Self { bytes, cursor: 0 }
     }
     pub fn load(path: &Path) -> io::Result<Self> {
-        if !fs::metadata(path)?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "reprodução NMEA exige um arquivo regular",
-            ));
-        }
         let mut bytes = Vec::new();
-        File::open(path)?
+        crate::input_file::open(path)?
             .take(MAX_BYTES + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_BYTES {
