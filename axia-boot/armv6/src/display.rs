@@ -1118,7 +1118,9 @@ extern "C" fn rust_main() -> ! {
     let mut startup_history = Some(startup_history);
     let mut startup_permits = 0u8;
     #[cfg(feature = "qemu-display-storage")]
-    let mut async_slots = display_storage::AsyncHostSlots::new();
+    let mut async_slots =
+        storage::cooperative::TimedSlots::new(display_storage::AsyncHostSlots::new(), 3_000)
+            .expect("storage timeout");
     #[cfg(feature = "qemu-display-storage")]
     let mut save_queue = storage::cooperative::SaveQueue::new();
     #[cfg(feature = "qemu-display-storage")]
@@ -1355,7 +1357,9 @@ extern "C" fn rust_main() -> ! {
                         if matches!(
                             error,
                             storage::cooperative::Failure::Storage(storage::Error::Io(
-                                display_storage::Error::Remote
+                                storage::cooperative::TimedError::Backend(
+                                    display_storage::Error::Remote
+                                )
                             ))
                         ) {
                             retry_at = now.checked_add(5_000);
@@ -1428,7 +1432,14 @@ extern "C" fn rust_main() -> ! {
                     .as_ref()
                     .is_some_and(|writer| writer.is_busy())
             {
-                now.checked_add(20)
+                let next_poll = now.checked_add(20).unwrap_or(now);
+                Some(match async_slots.deadline() {
+                    storage::cooperative::TimedDeadline::Active(deadline) => {
+                        next_poll.min(deadline)
+                    }
+                    storage::cooperative::TimedDeadline::Faulted => now,
+                    storage::cooperative::TimedDeadline::Idle => next_poll,
+                })
             } else if save_queue.has_pending() {
                 retry_at.or_else(|| now.checked_add(1))
             } else {
