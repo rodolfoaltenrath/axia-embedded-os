@@ -262,6 +262,20 @@ extern "C" fn rust_main() -> ! {
         panic!("trip clock recovery anchor");
     }
     write0(b"AXIA: ARMv6 trip clock regression latched OK\n\0");
+    let mut large_trip = axia_telemetry::trip::Trip::new(u64::MAX);
+    large_trip
+        .observe(0, axia_telemetry::Reading::valid(3))
+        .unwrap();
+    large_trip
+        .observe(u64::MAX, axia_telemetry::Reading::valid(3))
+        .unwrap();
+    let expected_mm = (u64::MAX / 18) * 15 + (u64::MAX % 18) * 15 / 18;
+    if large_trip.snapshot().distance_mm != expected_mm
+        || large_trip.snapshot().elapsed_ms != u64::MAX
+    {
+        panic!("trip large interval");
+    }
+    write0(b"AXIA: ARMv6 trip large interval OK\n\0");
     let mut clip_pixels = [0u8; 16 * 16 * 2];
     let mut clip_fb = Framebuffer::new(&mut clip_pixels, 16, 16, 32, PixelFormat::Rgb565).unwrap();
     let caller_clip = Rect::new(12, 12, 4, 4);

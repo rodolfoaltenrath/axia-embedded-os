@@ -178,18 +178,20 @@ impl Trip {
                 if let (true, Some(previous_speed), Some(_)) =
                     (delta <= self.max_gap_ms, previous_speed, current_speed)
                 {
-                    // km/h * ms * 5/18 gives millimetres. Carry the fractional
-                    // remainder across samples to avoid cumulative truncation.
-                    let numerator = u64::from(previous_speed)
-                        .checked_mul(delta)
-                        .and_then(|v| v.checked_mul(5))
-                        .and_then(|v| v.checked_add(u64::from(next.remainder)))
+                    // km/h * ms * 5/18 gives millimetres. Divide the time
+                    // before multiplying so an oversized intermediate does
+                    // not reject a distance that still fits in u64.
+                    let factor = u64::from(previous_speed) * 5;
+                    let fraction = (delta % 18) * factor + u64::from(next.remainder);
+                    let whole = (delta / 18)
+                        .checked_mul(factor)
+                        .and_then(|value| value.checked_add(fraction / 18))
                         .ok_or(TripError::ArithmeticOverflow)?;
                     next.distance_mm = next
                         .distance_mm
-                        .checked_add(numerator / 18)
+                        .checked_add(whole)
                         .ok_or(TripError::ArithmeticOverflow)?;
-                    next.remainder = (numerator % 18) as u8;
+                    next.remainder = (fraction % 18) as u8;
                 } else {
                     next.complete = false;
                 }
@@ -417,6 +419,37 @@ mod tests {
         assert_eq!(trip.snapshot(), before);
         trip.observe(101, valid(1)).unwrap();
         assert_eq!(trip.snapshot().elapsed_ms, 1);
+    }
+
+    #[test]
+    fn large_intervals_match_exact_reference_and_only_real_overflow_fails() {
+        let initial = TripState {
+            elapsed_ms: 1,
+            distance_mm: 0,
+            remainder: 17,
+            started: true,
+            complete: true,
+            elapsed_complete: true,
+        };
+        for speed in [0, 1, 3, 4, u16::MAX] {
+            for delta in [0, 1, 17, 18, 19, 1_000, u64::MAX - 1] {
+                let mut trip = Trip::restore(initial, u64::MAX, ResumePolicy::Continuous).unwrap();
+                trip.observe(0, valid(speed)).unwrap();
+                let numerator = u128::from(speed) * u128::from(delta) * 5 + 17;
+                let expected = numerator / 18;
+                let result = trip.observe(delta, valid(speed));
+                if expected > u128::from(u64::MAX) {
+                    assert_eq!(result, Err(TripError::ArithmeticOverflow));
+                    assert_eq!(trip.snapshot(), initial);
+                } else {
+                    result.unwrap();
+                    let actual = trip.snapshot();
+                    assert_eq!(actual.distance_mm, expected as u64);
+                    assert_eq!(actual.remainder, (numerator % 18) as u8);
+                    assert_eq!(actual.elapsed_ms, 1 + delta);
+                }
+            }
+        }
     }
     #[test]
     fn conflicting_same_time_samples_invalidate_the_interval_and_survive_checkpoint() {

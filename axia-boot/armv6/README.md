@@ -8,6 +8,8 @@ A bancada também usa tempos sintéticos para verificar a perda de continuidade 
 
 `AXIA: ARMv6 trip clock regression latched OK` verifica com horários sintéticos que uma regressão bloqueia a viagem até a plataforma estabelecer outra época.
 
+`AXIA: ARMv6 trip large interval OK` verifica aritmeticamente um intervalo extremo sintético que antes excedia um produto intermediário, sem representar duração real de viagem.
+
 `AXIA: ARMv6 timer clock fault latched OK` verifica que uma regressão sintética impede também a consulta de prazos de temporizadores. Não é uma falha injetada no relógio físico.
 
 A mensagem `AXIA: ARMv6 retry recovery latch OK` confirma em memória que uma tentativa de recuperação interrompida retorna à recuperação mesmo se o limite de falhas aumentar. A verificação não usa armazenamento retido físico.

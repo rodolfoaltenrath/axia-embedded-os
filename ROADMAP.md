@@ -98,6 +98,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** painel QEMU aplica faixas de demonstração às fontes sintéticas e aceita injeção de velocidade inválida; a prova gráfica verifica a reserva, a ausência de velocidade quando ambas as fontes falham e a qualidade da viagem. O teste repetitivo inclui falha e recuperação desse cenário.
 - **Em andamento:** integrar a composição às fontes reais e definir prioridade, tratamento de falhas e limites plausíveis com base em evidências dos dispositivos.
 - **Entregue:** modelo de viagem `no_std` com cálculo de distância, tempo e média, reinício no simulador, detecção de lacunas e captura/restauração tipada do estado.
+- **Entregue:** integração de distância evita transbordamento em produto intermediário quando o resultado ainda cabe em `u64`; testes em Rust comparam a aritmética com uma referência de maior precisão, e a bancada ARMv6 cobre um intervalo sintético extremo. Estouro do resultado permanece erro sem alterar o estado.
 - **Entregue:** leituras conflitantes de velocidade no mesmo instante invalidam a continuidade da distância e impedem integrar o intervalo ambíguo; a marcação de qualidade é preservada no estado de viagem.
 - **Em andamento:** validar o modelo em cenários adicionais e definir a política de continuidade com fontes reais.
 - **Entregue:** protocolo `no_std` de checkpoints da viagem com duas áreas, versionamento, CRC e testes de interrupção simulada; contrato de armazenamento separado do hardware.
