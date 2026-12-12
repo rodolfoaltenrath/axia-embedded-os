@@ -77,6 +77,8 @@ impl<T: Copy, const N: usize> Default for Queue<T, N> {
 /// Polls must be nonblocking. `framebuffer` must expose the same retained contents
 /// between iterations, including after a failed presentation. Present must be
 /// retryable: an error means the current framebuffer still needs presentation.
+/// If its contents or identity change, coordinate the change with the kernel's
+/// explicit framebuffer invalidation before the next iteration.
 pub trait Platform {
     type PresentError;
     fn poll_input(&mut self) -> Option<Input>;

@@ -193,6 +193,20 @@ impl Kernel {
     pub fn screen(&self) -> Screen {
         self.dashboard.screen()
     }
+    /// Change the UI's viewport, preserving the current screen and telemetry.
+    /// The caller must arrange another iteration, including waking an idle loop.
+    pub fn set_viewport(&mut self, viewport: Rect) {
+        self.dashboard.set_viewport(viewport);
+    }
+    /// Call when the framebuffer is replaced or its retained contents are lost.
+    /// The next iteration clears, redraws and presents the whole new buffer,
+    /// retaining the UI and telemetry state. Synchronize the swap with all
+    /// rendering, presentation and DMA; the platform must wake a sleeping loop.
+    /// A failed earlier presentation is superseded by the new full presentation.
+    pub fn invalidate_framebuffer(&mut self) {
+        self.dashboard.invalidate_framebuffer();
+        self.present_pending = None;
+    }
     /// Apply a local system warning without modifying or refreshing telemetry.
     /// Unavailable telemetry remains unavailable. The caller combines all
     /// active local faults and arranges a new iteration when this changes.
@@ -403,6 +417,109 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn framebuffer_replacement_redraws_full_state_and_retries_presentation() {
+        use axia_telemetry::Sample;
+
+        struct RecordingPlatform {
+            inner: TestPlatform,
+            last_damage: Option<Rect>,
+        }
+        impl Platform for RecordingPlatform {
+            type PresentError = ();
+            fn poll_input(&mut self) -> Option<Input> {
+                self.inner.poll_input()
+            }
+            fn take_telemetry(&mut self) -> Option<Sample> {
+                self.inner.take_telemetry()
+            }
+            fn monotonic_ms(&mut self) -> Option<u64> {
+                self.inner.monotonic_ms()
+            }
+            fn framebuffer(&mut self) -> Framebuffer<'_> {
+                self.inner.framebuffer()
+            }
+            fn present(&mut self) -> Result<(), ()> {
+                self.inner.present()
+            }
+            fn present_damage(&mut self, damage: Rect) -> Result<(), ()> {
+                self.last_damage = Some(damage);
+                self.inner.present()
+            }
+        }
+
+        let mut platform = RecordingPlatform {
+            inner: TestPlatform {
+                pixels: [0; 480 * 272 * 2],
+                remaining: 1,
+                presentations: 0,
+                fail: false,
+                sample: Some(Sample::uniform(
+                    Telemetry {
+                        rpm: Reading::valid(2_000),
+                        ..Telemetry::default()
+                    },
+                    Some(10),
+                )),
+                now: Some(10),
+            },
+            last_damage: None,
+        };
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(10, 20, 400, 190), 100);
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), Screen::Engine);
+        assert_eq!(platform.last_damage, Some(Rect::new(0, 0, 480, 272)));
+        platform.inner.now = Some(20);
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                rpm: Reading::valid(2_500),
+                ..Telemetry::default()
+            },
+            Some(20),
+        ));
+        platform.inner.fail = true;
+        assert_eq!(kernel.run_once(&mut platform), Err(()));
+        assert_ne!(platform.last_damage, Some(Rect::new(0, 0, 480, 272)));
+        let expected = platform.inner.pixels;
+
+        // Simulate a new uninitialized buffer after the failed presentation.
+        platform.inner.pixels.fill(0xa5);
+        kernel.invalidate_framebuffer();
+        kernel.invalidate_framebuffer();
+        assert_eq!(kernel.run_once(&mut platform), Err(()));
+        assert_eq!(platform.inner.pixels, expected);
+        assert_eq!(platform.last_damage, Some(Rect::new(0, 0, 480, 272)));
+        assert_eq!(kernel.screen(), Screen::Engine);
+        platform.inner.fail = false;
+        let retry = kernel.run_once(&mut platform).unwrap();
+        assert!(!retry.rendered && retry.presented);
+        assert_eq!(platform.last_damage, Some(Rect::new(0, 0, 480, 272)));
+        assert_eq!(retry.next_telemetry_deadline_ms, Some(120));
+        assert!(!kernel.run_once(&mut platform).unwrap().presented);
+
+        let viewport = Rect::new(15, 8, 360, 180);
+        kernel.set_viewport(viewport);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        let mut reference = TestPlatform {
+            pixels: [0xa5; 480 * 272 * 2],
+            remaining: 1,
+            presentations: 0,
+            fail: false,
+            sample: Some(Sample::uniform(
+                Telemetry {
+                    rpm: Reading::valid(2_500),
+                    ..Telemetry::default()
+                },
+                Some(20),
+            )),
+            now: Some(20),
+        };
+        Kernel::with_telemetry_timeout(viewport, 100)
+            .run_once(&mut reference)
+            .unwrap();
+        assert_eq!(platform.inner.pixels, reference.pixels);
     }
     struct WaitTestPlatform {
         inner: TestPlatform,

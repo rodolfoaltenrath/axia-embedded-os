@@ -250,6 +250,15 @@ impl Dashboard {
     pub fn screen(&self) -> Screen {
         self.screen
     }
+    /// The backing framebuffer's contents are no longer reliable. Retain the
+    /// UI state and clear/redraw the entire next framebuffer, including margins.
+    pub fn invalidate_framebuffer(&mut self) {
+        self.initialized = false;
+        self.dirty = Some(
+            self.dirty
+                .map_or(self.viewport, |dirty| dirty.union(self.viewport)),
+        );
+    }
     pub fn set_viewport(&mut self, viewport: Rect) {
         self.dirty = Some(
             self.dirty
@@ -704,6 +713,42 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn invalidation_rebuilds_new_size_and_format_with_existing_ui_state() {
+        let viewport = Rect::new(5, 5, 90, 55);
+        let data = Telemetry {
+            distance_tenths: Reading::valid(428),
+            elapsed_seconds: Reading::valid(2_280),
+            average_tenths: Reading::valid(676),
+            status: Status::Warning,
+            ..Telemetry::default()
+        };
+        let mut ui = Dashboard::new(viewport);
+        ui.event(Event::Select(Screen::Trip));
+        ui.event(Event::ToggleTheme);
+        ui.update(data);
+        let mut previous = [0u8; 120 * 80 * 2];
+        assert!(ui.render(
+            &mut Framebuffer::new(&mut previous, 120, 80, 240, PixelFormat::Rgb565).unwrap()
+        ));
+
+        let mut actual = [0xa5; 100 * 70 * 4];
+        ui.invalidate_framebuffer();
+        let mut fb = Framebuffer::new(&mut actual, 100, 70, 400, PixelFormat::Xrgb8888).unwrap();
+        assert_eq!(ui.render_damage(&mut fb), Some(Rect::new(0, 0, 100, 70)));
+        assert_eq!(ui.render_damage(&mut fb), None);
+
+        let mut expected = [0x5a; 100 * 70 * 4];
+        let mut clean = Dashboard::new(viewport);
+        clean.event(Event::Select(Screen::Trip));
+        clean.event(Event::ToggleTheme);
+        clean.update(data);
+        clean.render(
+            &mut Framebuffer::new(&mut expected, 100, 70, 400, PixelFormat::Xrgb8888).unwrap(),
+        );
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn interrupted_pointer_gestures_require_release_before_rearming() {

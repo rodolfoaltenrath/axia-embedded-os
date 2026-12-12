@@ -19,6 +19,8 @@ A mensagem `AXIA: ARMv6 telemetry deadline overflow OK` confirma com tempos sint
 
 A prova ARMv6 também desenha retângulos arredondados, bordas e uma máscara alfa em RGB565 e confere os pixels resultantes; a mensagem é `AXIA: ARMv6 rounded primitives and mask OK`. Essa prova usa somente memória, sem um driver físico de display.
 
+O teste também invalida o conteúdo do framebuffer em RAM e verifica que o núcleo reconstrói a tela selecionada; a mensagem é `AXIA: ARMv6 framebuffer invalidation OK`. Não há troca física de buffers ou DMA nessa prova.
+
 A mesma bancada testa a política cooperativa de supervisão do núcleo com dois participantes e o relógio emulado: verifica permissão após progresso de ambos e falha retida quando um deles para. A mensagem esperada é `AXIA: ARMv6 watchdog policy OK`. Não há watchdog de hardware nessa prova. Uma plataforma deverá escolher participantes e prazos, confirmar progresso real, combinar o prazo de supervisão com a espera e configurar e alimentar seu próprio watchdog independente imediatamente após obter a permissão. A política não substitui isolamento de falhas, validação dos prazos ou uma estratégia de recuperação do dispositivo.
 
 O alvo e a construção de `core` são experimentais: atualizações do compilador podem exigir adaptações. O teste não valida o boot, a MMU, os periféricos ou o comportamento elétrico do aparelho real.

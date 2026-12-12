@@ -165,6 +165,18 @@ extern "C" fn rust_main() -> ! {
     {
         panic!("diagnostics");
     }
+    let original = checksum(platform.pixels);
+    platform.pixels.fill(0xa5);
+    kernel.invalidate_framebuffer();
+    let rebuilt = kernel.run_once(&mut platform).unwrap();
+    if !rebuilt.rendered
+        || !rebuilt.presented
+        || kernel.screen() != axia_ui::Screen::Engine
+        || checksum(platform.pixels) != original
+    {
+        panic!("framebuffer invalidation");
+    }
+    write0(b"AXIA: ARMv6 framebuffer invalidation OK\n\0");
     let sp: usize;
     // SAFETY: reading SP and the linker-defined bounds has no side effects.
     unsafe {
