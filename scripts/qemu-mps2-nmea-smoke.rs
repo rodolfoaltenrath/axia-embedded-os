@@ -135,6 +135,7 @@ fn main() -> Result<()> {
     guest.wait_for("AXIA: NMEA checksum recovery OK")?;
     guest.send(b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n")?;
     guest.wait_for("AXIA: NMEA serial no-fix OK")?;
+    guest.wait_for("AXIA: Cortex-M3 stack watermark verified")?;
     let stack = guest.wait_for("AXIA: Cortex-M3 observed stack:")?;
     let used: usize = stack
         .strip_prefix("AXIA: Cortex-M3 observed stack: ")

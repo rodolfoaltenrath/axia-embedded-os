@@ -65,7 +65,23 @@ core::arch::global_asm!(
 );
 
 #[cfg(feature = "smoke")]
-fn report_stack_usage() {
+#[inline(never)]
+fn exercise_stack_watermark() -> usize {
+    let mut probe = core::mem::MaybeUninit::<[u32; 1024]>::uninit();
+    let first = probe.as_mut_ptr().cast::<u32>();
+    // SAFETY: both addresses lie inside this aligned stack allocation. The
+    // volatile writes leave known non-paint words after this function returns.
+    unsafe {
+        core::ptr::write_volatile(first, 0x3c3c_3c3c);
+        core::ptr::write_volatile(first.add(1023), 0x5a5a_5a5a);
+        assert_eq!(core::ptr::read_volatile(first), 0x3c3c_3c3c);
+        assert_eq!(core::ptr::read_volatile(first.add(1023)), 0x5a5a_5a5a);
+    }
+    first as usize
+}
+
+#[cfg(feature = "smoke")]
+fn report_stack_usage(probe_address: usize) {
     unsafe extern "C" {
         static _stack_start: u8;
         static _stack_end: u8;
@@ -113,6 +129,10 @@ fn report_stack_usage() {
     assert!(bottom <= sp && sp <= top && first > bottom);
     let used = top - first.min(sp);
     assert!(used > 0 && used < 65_536);
+    // The previous function wrote a known location on its stack and returned.
+    // A watermark above it would miss a write that definitely occurred.
+    assert!(bottom < probe_address && probe_address < top && first <= probe_address);
+    hprintln!("AXIA: Cortex-M3 stack watermark verified");
     hprintln!("AXIA: Cortex-M3 observed stack: {} bytes", used);
 }
 
@@ -791,7 +811,8 @@ fn main() -> ! {
             panic!("trip integration");
         }
         hprintln!("AXIA: trip integration OK");
-        report_stack_usage();
+        let probe_address = exercise_stack_watermark();
+        report_stack_usage(probe_address);
         hprintln!("AXIA: timer deadline OK; telemetry expired OK; idle OK");
         cortex_m_semihosting::debug::exit(cortex_m_semihosting::debug::EXIT_SUCCESS);
     }
