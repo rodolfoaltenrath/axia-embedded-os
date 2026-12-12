@@ -504,7 +504,10 @@ mod tests {
         let mut trip = Trip::new(10_000);
         trip.observe(0, Reading::valid(36)).unwrap();
         trip.observe(1_000, Reading::valid(36)).unwrap();
-        trip.mark_clock_discontinuity();
+        assert_eq!(
+            trip.observe(999, Reading::valid(36)),
+            Err(super::super::TripError::ClockWentBackwards)
+        );
         let mut store = Memory::default();
         save(&mut store, trip.snapshot()).unwrap();
         let checkpoint = load(&mut store).unwrap().unwrap();

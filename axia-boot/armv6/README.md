@@ -6,6 +6,8 @@ O alvo `armv6-none-eabi` exige `core` compilado a partir das fontes com nightly 
 
 A bancada também usa tempos sintéticos para verificar a perda de continuidade do relógio da viagem e a retomada em outra época. A mensagem `AXIA: ARMv6 trip clock discontinuity OK` não demonstra detecção de falhas em um relógio físico.
 
+`AXIA: ARMv6 trip clock regression latched OK` verifica com horários sintéticos que uma regressão bloqueia a viagem até a plataforma estabelecer outra época.
+
 A mensagem `AXIA: ARMv6 retry recovery latch OK` confirma em memória que uma tentativa de recuperação interrompida retorna à recuperação mesmo se o limite de falhas aumentar. A verificação não usa armazenamento retido físico.
 
 `AXIA: ARMv6 legacy retry migration OK` confirma que um registro versão 2 ambíguo com falhas anteriores exige recuperação, mesmo com o limite aumentado.

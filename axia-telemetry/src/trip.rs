@@ -61,6 +61,7 @@ pub struct Trip {
     state: TripState,
     previous: Option<(u64, Option<u16>)>,
     max_gap_ms: u64,
+    clock_faulted: bool,
 }
 impl Trip {
     pub fn new(max_gap_ms: u64) -> Self {
@@ -68,6 +69,7 @@ impl Trip {
             state: TripState::default(),
             previous: None,
             max_gap_ms,
+            clock_faulted: false,
         }
     }
     /// Restore validated state without assuming the timestamp epoch survived.
@@ -92,6 +94,7 @@ impl Trip {
             state,
             previous: None,
             max_gap_ms,
+            clock_faulted: false,
         };
         if state.started && policy == ResumePolicy::Unknown {
             trip.state.complete = false;
@@ -105,6 +108,7 @@ impl Trip {
     pub fn reset(&mut self) {
         self.state = TripState::default();
         self.previous = None;
+        self.clock_faulted = false;
     }
 
     /// Declare that the clock epoch or elapsed time is no longer trustworthy.
@@ -115,6 +119,7 @@ impl Trip {
     /// clock and all future observations share a trustworthy epoch.
     pub fn mark_clock_discontinuity(&mut self) {
         self.previous = None;
+        self.clock_faulted = false;
         if self.state.started {
             self.state.complete = false;
             self.state.elapsed_complete = false;
@@ -126,8 +131,14 @@ impl Trip {
     /// valid and elapsed time continues while stopped. Identical observations at
     /// one timestamp are idempotent. A conflicting observation at that same
     /// timestamp invalidates the speed anchor and, after a journey has started,
-    /// marks distance incomplete. Other errors leave state intact.
+    /// marks distance incomplete. A regressing timestamp marks time and
+    /// distance incomplete and blocks observations until the caller explicitly
+    /// establishes a trusted epoch with `mark_clock_discontinuity` or resets
+    /// the trip. Arithmetic overflow leaves state intact.
     pub fn observe(&mut self, now_ms: u64, speed_kmh: Reading<u16>) -> Result<(), TripError> {
+        if self.clock_faulted {
+            return Err(TripError::ClockWentBackwards);
+        }
         let current_speed = (speed_kmh.quality == Quality::Valid).then_some(speed_kmh.value);
         let Some((previous_ms, previous_speed)) = self.previous else {
             self.previous = Some((now_ms, current_speed));
@@ -136,9 +147,11 @@ impl Trip {
             }
             return Ok(());
         };
-        let delta = now_ms
-            .checked_sub(previous_ms)
-            .ok_or(TripError::ClockWentBackwards)?;
+        let Some(delta) = now_ms.checked_sub(previous_ms) else {
+            self.mark_clock_discontinuity();
+            self.clock_faulted = true;
+            return Err(TripError::ClockWentBackwards);
+        };
         if delta == 0 {
             if previous_speed == current_speed {
                 return Ok(());
@@ -349,14 +362,54 @@ mod tests {
         assert_eq!(trip.metrics().distance_tenths, Reading::valid(0));
     }
     #[test]
-    fn clock_regression_and_overflow_do_not_mutate_state() {
+    fn regression_invalidates_trip_and_requires_explicit_clock_recovery() {
+        let mut trip = Trip::new(2_000);
+        trip.observe(100, valid(36)).unwrap();
+        trip.observe(1_100, valid(36)).unwrap();
+        let before = trip.snapshot();
+        assert_eq!(
+            trip.observe(99, valid(36)),
+            Err(TripError::ClockWentBackwards)
+        );
+        assert_eq!(trip.snapshot().distance_mm, before.distance_mm);
+        assert_eq!(trip.snapshot().elapsed_ms, before.elapsed_ms);
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+        assert_eq!(trip.metrics().elapsed_seconds.quality, Quality::Stale);
+        assert_eq!(
+            trip.observe(2_100, valid(36)),
+            Err(TripError::ClockWentBackwards)
+        );
+        trip.mark_clock_discontinuity();
+        trip.observe(10, valid(36)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, before.distance_mm);
+        assert_eq!(trip.snapshot().elapsed_ms, before.elapsed_ms);
+        trip.observe(1_010, valid(36)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, before.distance_mm + 10_000);
+        assert_eq!(trip.snapshot().elapsed_ms, before.elapsed_ms + 1_000);
+        assert_eq!(trip.metrics().average_tenths.quality, Quality::Stale);
+    }
+    #[test]
+    fn regression_before_trip_start_blocks_until_explicit_reset() {
+        let mut trip = Trip::new(1_000);
+        trip.observe(100, Reading::unavailable(0)).unwrap();
+        assert_eq!(
+            trip.observe(99, valid(36)),
+            Err(TripError::ClockWentBackwards)
+        );
+        assert_eq!(trip.snapshot(), TripState::default());
+        assert_eq!(
+            trip.observe(101, valid(36)),
+            Err(TripError::ClockWentBackwards)
+        );
+        trip.reset();
+        trip.observe(1, valid(36)).unwrap();
+        assert_eq!(trip.metrics().elapsed_seconds, Reading::valid(0));
+    }
+    #[test]
+    fn arithmetic_overflow_does_not_mutate_state() {
         let mut trip = Trip::new(u64::MAX);
         trip.observe(100, valid(u16::MAX)).unwrap();
         let before = trip.snapshot();
-        assert_eq!(
-            trip.observe(99, valid(1)),
-            Err(TripError::ClockWentBackwards)
-        );
         assert_eq!(
             trip.observe(u64::MAX, valid(1)),
             Err(TripError::ArithmeticOverflow)

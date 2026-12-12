@@ -239,6 +239,29 @@ extern "C" fn rust_main() -> ! {
         panic!("trip clock discontinuity");
     }
     write0(b"AXIA: ARMv6 trip clock discontinuity OK\n\0");
+    let mut regressed = axia_telemetry::trip::Trip::new(2_000);
+    regressed
+        .observe(1_000, axia_telemetry::Reading::valid(36))
+        .unwrap();
+    regressed
+        .observe(2_000, axia_telemetry::Reading::valid(36))
+        .unwrap();
+    if regressed.observe(1_999, axia_telemetry::Reading::valid(36))
+        != Err(axia_telemetry::trip::TripError::ClockWentBackwards)
+        || regressed.observe(3_000, axia_telemetry::Reading::valid(36))
+            != Err(axia_telemetry::trip::TripError::ClockWentBackwards)
+        || regressed.metrics().elapsed_seconds.quality != axia_telemetry::Quality::Stale
+    {
+        panic!("trip clock regression");
+    }
+    regressed.mark_clock_discontinuity();
+    regressed
+        .observe(10, axia_telemetry::Reading::valid(36))
+        .unwrap();
+    if regressed.snapshot().elapsed_ms != 1_000 {
+        panic!("trip clock recovery anchor");
+    }
+    write0(b"AXIA: ARMv6 trip clock regression latched OK\n\0");
     let mut clip_pixels = [0u8; 16 * 16 * 2];
     let mut clip_fb = Framebuffer::new(&mut clip_pixels, 16, 16, 32, PixelFormat::Rgb565).unwrap();
     let caller_clip = Rect::new(12, 12, 4, 4);
