@@ -842,6 +842,100 @@ mod tests {
     }
 
     #[test]
+    fn coordinated_epoch_recovery_restarts_sources_timers_trip_and_supervisor() {
+        use axia_telemetry::{
+            aggregate::{Timed, Update},
+            sources::{SourceTimeouts, Sources},
+            trip::{Trip, TripError},
+            Quality,
+        };
+        let speed = |at| Update {
+            speed: Some(Timed {
+                value: Reading::valid(60),
+                captured_at_ms: at,
+            }),
+            ..Update::default()
+        };
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut sources = Sources::new(SourceTimeouts::uniform([5_000]));
+        let mut trip = Trip::new(2_000);
+        let mut timers = timers::Timers::<1>::new();
+        timers.arm(0, 3_000, None).unwrap();
+        let mut supervisor = watchdog::Supervisor::new(1_000, [5_000]).unwrap();
+        sources.observe(0, speed(1_000), Some(1_000)).unwrap();
+        trip.observe(1_000, sources.evaluate(Some(1_000)).sample.data.speed)
+            .unwrap();
+        sources.observe(0, speed(2_000), Some(2_000)).unwrap();
+        let old = sources.evaluate(Some(2_000));
+        trip.observe(2_000, old.sample.data.speed).unwrap();
+        let measured = trip.snapshot().distance_mm;
+        assert!(measured > 0);
+        supervisor.report(0, Some(2_000)).unwrap();
+        assert!(supervisor.take_permit(Some(2_000)).unwrap());
+        assert_eq!(timers.poll(2_000), Ok(None));
+        platform.inner.now = Some(2_000);
+        platform.inner.sample = Some(old.sample);
+        kernel.run_once(&mut platform).unwrap();
+
+        platform.inner.now = Some(10);
+        assert_eq!(
+            kernel.run_once(&mut platform).unwrap().clock_status,
+            ClockStatus::WentBackwards
+        );
+        sources.observe(0, Update::default(), Some(10)).unwrap();
+        assert_eq!(
+            trip.observe(10, Reading::valid(60)),
+            Err(TripError::ClockWentBackwards)
+        );
+        assert_eq!(timers.poll(10), Err(timers::TimerError::ClockWentBackwards));
+        assert_eq!(
+            supervisor.status(Some(10)),
+            Err(watchdog::Fault::ClockWentBackwards)
+        );
+
+        // The producer is stopped and its old-epoch queue is discarded before
+        // the owner resets each independent consumer to the new trusted epoch.
+        platform.inner.sample = None;
+        sources.begin_clock_epoch();
+        trip.mark_clock_discontinuity();
+        timers = timers::Timers::new();
+        timers.arm(0, 510, None).unwrap();
+        supervisor = watchdog::Supervisor::new(10, [5_000]).unwrap();
+        kernel.begin_clock_epoch();
+        let empty = sources.evaluate(Some(10));
+        assert!(!empty.clock_error);
+        assert_eq!(empty.sample.data.speed.quality, Quality::Unavailable);
+        platform.inner.sample = Some(empty.sample);
+        let recovered = kernel
+            .drive_once_until(&mut platform, timers.next_deadline().unwrap())
+            .unwrap();
+        assert_eq!(recovered.iteration.clock_status, ClockStatus::Available);
+        assert_eq!(platform.deadline, Some(510));
+        assert_eq!(trip.snapshot().distance_mm, measured);
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+        assert_eq!(trip.metrics().elapsed_seconds.quality, Quality::Stale);
+        assert!(!supervisor.take_permit(Some(10)).unwrap());
+
+        sources.observe(0, speed(11), Some(11)).unwrap();
+        let new = sources.evaluate(Some(11));
+        trip.observe(11, new.sample.data.speed).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, measured);
+        platform.inner.now = Some(11);
+        platform.inner.sample = Some(new.sample);
+        assert_eq!(
+            kernel
+                .run_once(&mut platform)
+                .unwrap()
+                .next_telemetry_deadline_ms,
+            Some(5_011)
+        );
+        supervisor.report(0, Some(11)).unwrap();
+        assert!(supervisor.take_permit(Some(11)).unwrap());
+        assert_eq!(timers.poll(510).unwrap().unwrap().slot, 0);
+    }
+
+    #[test]
     fn drive_passes_deadline_and_preserves_present_retry_on_error() {
         use axia_telemetry::Sample;
         let mut platform = wait_platform();

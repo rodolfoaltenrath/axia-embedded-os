@@ -64,6 +64,13 @@ impl Aggregator {
         Self::default()
     }
 
+    /// Discard all captured fields and pending clock errors when the caller
+    /// establishes a new clock epoch. Old messages must be drained and other
+    /// clock consumers coordinated before accepting fresh captures.
+    pub fn begin_clock_epoch(&mut self) {
+        *self = Self::new();
+    }
+
     /// Reject missing/regressing clocks, future times and duplicate or older
     /// captures. A conflicting duplicate invalidates the affected field until
     /// a newer capture; older or identical duplicates leave it unchanged.
@@ -217,6 +224,41 @@ mod tests {
             value,
             captured_at_ms,
         })
+    }
+
+    #[test]
+    fn new_epoch_discards_all_fields_and_pending_clock_failure() {
+        let mut aggregate = Aggregator::new();
+        aggregate.merge(
+            Update {
+                speed: at(Reading::valid(50), 100),
+                rpm: at(Reading::valid(2000), 100),
+                ..Update::default()
+            },
+            Some(100),
+        );
+        aggregate.merge(Update::default(), None);
+        aggregate.begin_clock_epoch();
+        let empty = aggregate.evaluate();
+        assert!(!empty.clock_error);
+        assert_eq!(empty.sample.data.speed.quality, Quality::Unavailable);
+        assert_eq!(empty.sample.data.rpm.quality, Quality::Unavailable);
+        assert_eq!(empty.sample.captured_at_ms.speed, None);
+        assert_eq!(
+            aggregate
+                .merge(
+                    Update {
+                        speed: at(Reading::valid(45), 1),
+                        ..Update::default()
+                    },
+                    Some(1)
+                )
+                .accepted,
+            1
+        );
+        let fresh = aggregate.evaluate();
+        assert_eq!(fresh.sample.data.speed, Reading::valid(45));
+        assert_eq!(fresh.sample.data.rpm.quality, Quality::Unavailable);
     }
 
     #[test]

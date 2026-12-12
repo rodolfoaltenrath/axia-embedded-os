@@ -52,6 +52,13 @@ impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
         }
     }
 
+    /// Adopt a separately established clock epoch, retaining age limits but
+    /// discarding all sources, selections and timestamps. The caller must
+    /// discard old-epoch messages and coordinate every other clock consumer.
+    pub fn begin_clock_epoch(&mut self) {
+        *self = Self::new(self.max_age_ms);
+    }
+
     pub(crate) fn check_clock(&mut self, now_ms: Option<u64>) -> Result<u64, Error> {
         let Some(now) = now_ms else {
             self.selected = None;
@@ -151,6 +158,38 @@ mod tests {
             value: Reading::valid(value),
             captured_at_ms: time,
         }
+    }
+
+    #[test]
+    fn new_epoch_discards_selection_and_preserves_each_age_limit() {
+        let mut selector = Selector::<u16, 2>::new([3, 10]);
+        selector.observe(0, reading(40, 100), Some(100)).unwrap();
+        selector.observe(1, reading(30, 101), Some(101)).unwrap();
+        assert!(matches!(
+            selector.select(Some(101)),
+            Ok(Selection::Reading { source: 0, .. })
+        ));
+        selector.begin_clock_epoch();
+        assert_eq!(selector.select(Some(0)), Ok(Selection::Unavailable));
+        selector.observe(0, reading(41, 1), Some(1)).unwrap();
+        selector.observe(1, reading(31, 2), Some(2)).unwrap();
+        assert!(matches!(
+            selector.select(Some(2)),
+            Ok(Selection::Reading {
+                source: 0,
+                deadline_ms: Some(4),
+                ..
+            })
+        ));
+        assert!(matches!(
+            selector.select(Some(4)),
+            Ok(Selection::Reading {
+                source: 1,
+                deadline_ms: Some(12),
+                ..
+            })
+        ));
+        assert_eq!(selector.select(Some(12)), Ok(Selection::Unavailable));
     }
 
     #[test]

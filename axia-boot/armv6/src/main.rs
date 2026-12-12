@@ -557,6 +557,22 @@ extern "C" fn rust_main() -> ! {
         panic!("conflicting source recovery");
     }
     write0(b"AXIA: ARMv6 conflicting capture invalidation OK\n\0");
+    sources.begin_clock_epoch();
+    if sources.select(Some(0)) != Ok(axia_telemetry::arbitrate::Selection::Unavailable) {
+        panic!("old epoch source retained");
+    }
+    sources.observe(0, reading(45, 1), Some(1)).unwrap();
+    if !matches!(
+        sources.select(Some(1)),
+        Ok(axia_telemetry::arbitrate::Selection::Reading {
+            source: 0,
+            deadline_ms: Some(11),
+            ..
+        })
+    ) {
+        panic!("new epoch source");
+    }
+    write0(b"AXIA: ARMv6 source epoch recovery OK\n\0");
     // QEMU's virtual timer advances even with the startup's IRQ/FIQ mask.
     // The external smoke test timeout bounds this experiment; this polling
     // loop is not a general solution for missed counter wraps or CPU sleep.

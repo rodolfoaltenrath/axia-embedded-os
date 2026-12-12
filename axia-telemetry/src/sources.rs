@@ -154,6 +154,24 @@ impl<const N: usize> Sources<N> {
         }
     }
 
+    /// Adopt a separately established clock epoch. All field captures,
+    /// selection history and pending clock failures are discarded; per-source
+    /// age limits are retained. The caller must first discard queued old-epoch
+    /// messages and coordinate the kernel and all other clock consumers.
+    pub fn begin_clock_epoch(&mut self) {
+        self.speed.begin_clock_epoch();
+        self.rpm.begin_clock_epoch();
+        self.engine_temp.begin_clock_epoch();
+        self.voltage_tenths.begin_clock_epoch();
+        self.outside_temp.begin_clock_epoch();
+        self.distance_tenths.begin_clock_epoch();
+        self.elapsed_seconds.begin_clock_epoch();
+        self.average_tenths.begin_clock_epoch();
+        self.clock.begin_clock_epoch();
+        self.status.begin_clock_epoch();
+        self.pending_clock_error = false;
+    }
+
     /// Publish a partial source update. Each populated field is independently
     /// accepted or rejected; invalid source indexes do not change field data.
     /// A conflicting duplicate is rejected but invalidates that source's field.
@@ -372,6 +390,65 @@ mod tests {
             }),
             ..Update::default()
         }
+    }
+
+    #[test]
+    fn new_epoch_clears_all_fields_and_keeps_source_policies() {
+        let mut timeouts = SourceTimeouts::uniform([3, 10]);
+        timeouts.rpm = [8, 20];
+        let mut sources = Sources::new(timeouts);
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: speed(60, 100).speed,
+                    rpm: Some(Timed {
+                        value: Reading::valid(2000),
+                        captured_at_ms: 100,
+                    }),
+                    ..Update::default()
+                },
+                Some(100),
+            )
+            .unwrap();
+        sources.observe(1, speed(50, 101), Some(101)).unwrap();
+        assert_eq!(
+            sources.evaluate(Some(101)).sample.data.speed,
+            Reading::valid(60)
+        );
+        sources.observe(0, Update::default(), None).unwrap();
+        sources.begin_clock_epoch();
+        let empty = sources.evaluate(Some(0));
+        assert!(!empty.clock_error);
+        assert_eq!(empty.sample.data.speed.quality, Quality::Unavailable);
+        assert_eq!(empty.sample.data.rpm.quality, Quality::Unavailable);
+        assert_eq!(empty.next_deadline_ms, None);
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: speed(61, 1).speed,
+                    rpm: Some(Timed {
+                        value: Reading::valid(2100),
+                        captured_at_ms: 1,
+                    }),
+                    ..Update::default()
+                },
+                Some(1),
+            )
+            .unwrap();
+        sources.observe(1, speed(51, 2), Some(2)).unwrap();
+        let initial = sources.evaluate(Some(2));
+        assert_eq!(initial.sources.speed, Some(0));
+        assert_eq!(initial.next_deadline_ms, Some(4));
+        let fallback = sources.evaluate(Some(4));
+        assert_eq!(fallback.sources.speed, Some(1));
+        assert_eq!(fallback.sources.rpm, Some(0));
+        assert_eq!(fallback.next_deadline_ms, Some(9));
+        assert_eq!(
+            sources.evaluate(Some(9)).sample.data.rpm.quality,
+            Quality::Unavailable
+        );
     }
 
     #[test]
