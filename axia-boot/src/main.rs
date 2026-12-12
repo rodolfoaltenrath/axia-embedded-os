@@ -39,6 +39,17 @@ static TEST_TIMER_FIRED: AtomicBool = AtomicBool::new(false);
 static TEST_CLOCK_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "smoke")]
 static TEST_CLOCK_TICKS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "nmea-serial-smoke")]
+static NMEA_BYTES: cortex_m::interrupt::Mutex<RefCell<Queue<(u8, u32), 128>>> =
+    cortex_m::interrupt::Mutex::new(RefCell::new(Queue::new()));
+#[cfg(feature = "nmea-serial-smoke")]
+static NMEA_LOST: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "nmea-serial-smoke")]
+static NMEA_IRQS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "nmea-serial-smoke")]
+static NMEA_FORCE_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "nmea-serial-smoke")]
+static NMEA_FORCED_WAKE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "smoke")]
 #[exception]
@@ -62,9 +73,48 @@ fn SysTick() {
     }
 }
 
+// The default vector table routes external IRQs here. Only IRQ0 (UART0 RX)
+// accesses the queue; all other exceptions stop without touching shared data.
+#[cfg(feature = "nmea-serial-smoke")]
+#[exception]
+unsafe fn DefaultHandler(irqn: i16) {
+    if irqn != 0 {
+        loop {
+            cortex_m::asm::bkpt();
+        }
+    }
+    const DATA: *const u32 = 0x4000_4000 as *const u32;
+    const STATE: *mut u32 = 0x4000_4004 as *mut u32;
+    const STATUS: *mut u32 = 0x4000_400c as *mut u32;
+    // SAFETY: this handler is the exclusive reader of QEMU MPS2 UART0 RX.
+    let state = unsafe { core::ptr::read_volatile(STATE) };
+    // Clear the current IRQ before reading DATA: the read permits QEMU to
+    // deliver another byte, whose newly asserted interrupt must be preserved.
+    unsafe { core::ptr::write_volatile(STATUS, 2) };
+    if state & 8 != 0 {
+        NMEA_LOST.store(true, Ordering::Release);
+        unsafe { core::ptr::write_volatile(STATE, 8) };
+    }
+    if state & 2 != 0 {
+        let byte = unsafe { core::ptr::read_volatile(DATA) } as u8;
+        let ticks = TEST_CLOCK_TICKS.load(Ordering::Acquire);
+        cortex_m::interrupt::free(|cs| {
+            if NMEA_BYTES
+                .borrow(cs)
+                .borrow_mut()
+                .push((byte, ticks))
+                .is_err()
+            {
+                NMEA_LOST.store(true, Ordering::Release);
+            }
+        });
+        NMEA_IRQS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 // Cortex-M3 WFI wakes on an interrupt pending while PRIMASK masks its handler.
 // Keeping interrupts masked between the queue check and WFI closes the lost-wakeup
-// window. This applies only to this test platform and its one interrupt source.
+// window. This applies only to this test platform and its interrupt sources.
 #[cfg(feature = "smoke")]
 fn wait_for_test_input() -> bool {
     cortex_m::interrupt::free(|cs| {
@@ -143,9 +193,30 @@ impl axia_hal::WaitPlatform for MemoryPlatform<'_> {
         if TEST_CLOCK_MODE.load(Ordering::Acquire) {
             return cortex_m::interrupt::free(|cs| {
                 let now = self.monotonic_ms().ok_or("test clock unavailable")?;
+                #[cfg(feature = "nmea-serial-smoke")]
+                let nmea_pending =
+                    !NMEA_BYTES.borrow(cs).borrow().is_empty() || NMEA_LOST.load(Ordering::Acquire);
+                #[cfg(not(feature = "nmea-serial-smoke"))]
+                let nmea_pending = false;
                 if !TEST_INPUTS.borrow(cs).borrow().is_empty()
+                    || nmea_pending
                     || deadline_ms.is_some_and(|deadline| now >= deadline)
                 {
+                    return Ok(());
+                }
+                #[cfg(feature = "nmea-serial-smoke")]
+                if NMEA_FORCE_PENDING.swap(false, Ordering::AcqRel) {
+                    const NVIC_PENDING: *mut u32 = 0xe000_e200 as *mut u32;
+                    // SAFETY: the QEMU-only test owns IRQ0; interrupts are
+                    // masked across the pending check and WFI.
+                    unsafe { core::ptr::write_volatile(NVIC_PENDING, 1) };
+                    cortex_m::asm::dsb();
+                    self.wfi_count = self.wfi_count.saturating_add(1);
+                    cortex_m::asm::wfi();
+                    if unsafe { core::ptr::read_volatile(NVIC_PENDING) } & 1 == 0 {
+                        panic!("NMEA IRQ did not remain pending across WFI");
+                    }
+                    NMEA_FORCED_WAKE.store(true, Ordering::Release);
                     return Ok(());
                 }
                 // A pending SysTick wakes WFI even while its handler is masked;
@@ -638,8 +709,8 @@ fn main() -> ! {
     }
 }
 
-/// Synthetic NMEA input over the emulated MPS2 UART0. SysTick polling is
-/// intentional here; this is not an IRQ driver or a GP-430 implementation.
+/// Synthetic interrupt-driven NMEA input over the emulated MPS2 UART0.
+/// This is a QEMU test, not a GP-430 implementation.
 #[cfg(feature = "nmea-serial-smoke")]
 fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
     use axia_telemetry::{
@@ -649,38 +720,62 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
         trip::Trip,
         Quality, Reading,
     };
-    const DATA: *const u32 = 0x4000_4000 as *const u32;
-    const STATE: *const u32 = 0x4000_4004 as *const u32;
     const CTRL: *mut u32 = 0x4000_4008 as *mut u32;
     const BAUD: *mut u32 = 0x4000_4010 as *mut u32;
-    // SAFETY: this test exclusively owns UART0 on QEMU's MPS2 machine.
-    unsafe {
-        core::ptr::write_volatile(BAUD, 217);
-        core::ptr::write_volatile(CTRL, 2);
-    }
+    const NVIC_ENABLE: *mut u32 = 0xe000_e100 as *mut u32;
+    const NVIC_DISABLE: *mut u32 = 0xe000_e180 as *mut u32;
+    const NVIC_CLEAR: *mut u32 = 0xe000_e280 as *mut u32;
     let mut receiver = Receiver::new(3_000).unwrap();
     let mut sources = Sources::new(SourceTimeouts::uniform([5_000]));
     let mut trip = Trip::new(5_000);
     let mut loop_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
-    let start = platform.monotonic_ms().expect("serial probe clock");
+    let (start, start_ticks) = cortex_m::interrupt::free(|_| {
+        let start = platform.monotonic_ms().expect("serial probe clock");
+        let ticks = TEST_CLOCK_TICKS.load(Ordering::Acquire);
+        // SAFETY: this test exclusively owns UART0 and NVIC IRQ0 in QEMU.
+        unsafe {
+            core::ptr::write_volatile(NVIC_CLEAR, 1);
+            core::ptr::write_volatile(BAUD, 217);
+            core::ptr::write_volatile(CTRL, 2 | 8);
+            core::ptr::write_volatile(NVIC_ENABLE, 1);
+        }
+        (start, ticks)
+    });
     let end = start.checked_add(20_000).expect("serial probe deadline");
     let mut stage = 0;
     let mut speed_captured = None;
+    NMEA_FORCE_PENDING.store(true, Ordering::Release);
+    loop_kernel.drive_once_until(platform, None).unwrap();
+    if !NMEA_FORCED_WAKE.load(Ordering::Acquire) {
+        panic!("pending IRQ did not wake WFI");
+    }
     hprintln!("AXIA: NMEA serial ready");
     loop {
         let now = platform.monotonic_ms().expect("serial probe clock");
         if now >= end {
             panic!("NMEA serial probe timed out");
         }
-        // SAFETY: only this loop reads UART0, and RXFULL is checked first.
-        let state = unsafe { core::ptr::read_volatile(STATE) };
-        if state & 8 != 0 {
+        let (lost, byte) = cortex_m::interrupt::free(|cs| {
+            (
+                NMEA_LOST.swap(false, Ordering::AcqRel),
+                NMEA_BYTES.borrow(cs).borrow_mut().pop(),
+            )
+        });
+        if lost {
             receiver.input_lost();
             panic!("NMEA serial overrun");
         }
-        let event = if state & 2 != 0 {
-            let byte = unsafe { core::ptr::read_volatile(DATA) } as u8;
-            receiver.push(byte, Some(now)).expect("NMEA receipt clock")
+        let event = if let Some((byte, ticks)) = byte {
+            let offset = ticks.wrapping_sub(start_ticks);
+            if offset > 30_000 {
+                panic!("NMEA receipt tick outside test epoch");
+            }
+            let received = start
+                .checked_add(u64::from(offset))
+                .expect("NMEA receipt time");
+            receiver
+                .push(byte, Some(received))
+                .expect("NMEA receipt clock")
         } else {
             receiver.expire(Some(now)).expect("NMEA receipt clock")
         };
@@ -774,7 +869,84 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                     hprintln!("AXIA: NMEA serial no-fix OK");
                 }
                 (4, ReceiverEvent::FrameTimeout) => {
+                    if NMEA_IRQS.load(Ordering::Acquire) == 0 {
+                        panic!("NMEA RX interrupt was not handled");
+                    }
+                    hprintln!("AXIA: NMEA serial RX IRQ OK");
+                    hprintln!("AXIA: NMEA pending IRQ WFI OK");
                     hprintln!("AXIA: NMEA serial partial timeout OK");
+                    cortex_m::interrupt::free(|cs| {
+                        let mut queue = NMEA_BYTES.borrow(cs).borrow_mut();
+                        if !queue.is_empty() {
+                            panic!("NMEA queue not empty before saturation");
+                        }
+                        for _ in 0..128 {
+                            queue.push((b'X', start_ticks)).unwrap();
+                        }
+                    });
+                    hprintln!("AXIA: NMEA queue overflow armed");
+                    let overflow_deadline = now + 5_000;
+                    loop {
+                        cortex_m::interrupt::free(|_| {
+                            if !NMEA_LOST.load(Ordering::Acquire) {
+                                cortex_m::asm::dsb();
+                                cortex_m::asm::wfi();
+                            }
+                        });
+                        if NMEA_LOST.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if platform.monotonic_ms().unwrap() >= overflow_deadline {
+                            panic!("NMEA queue saturation did not signal loss");
+                        }
+                    }
+                    cortex_m::interrupt::free(|cs| {
+                        let mut queue = NMEA_BYTES.borrow(cs).borrow_mut();
+                        while queue.pop().is_some() {}
+                        NMEA_LOST.store(false, Ordering::Release);
+                    });
+                    receiver.input_lost();
+                    if sources
+                        .evaluate(platform.monotonic_ms())
+                        .sample
+                        .data
+                        .speed
+                        .quality
+                        != Quality::Unavailable
+                    {
+                        panic!("NMEA speed unexpectedly available after loss");
+                    }
+                    stage = 5;
+                    hprintln!("AXIA: NMEA queue loss OK");
+                }
+                (5, ReceiverEvent::Speed { reading, .. }) if reading == Reading::valid(41) => {
+                    sources
+                        .observe(
+                            0,
+                            Update {
+                                speed: Some(Timed {
+                                    value: reading,
+                                    captured_at_ms: now,
+                                }),
+                                ..Update::default()
+                            },
+                            Some(now),
+                        )
+                        .unwrap();
+                    let sample = sources.evaluate(Some(now)).sample;
+                    trip.observe(now, sample.data.speed).unwrap();
+                    platform.sample = Some(sample);
+                    if !loop_kernel.run_once(platform).unwrap().rendered
+                        || trip.metrics().distance_tenths.quality != Quality::Stale
+                    {
+                        panic!("NMEA recovery did not preserve trip gap");
+                    }
+                    cortex_m::interrupt::free(|_| unsafe {
+                        core::ptr::write_volatile(CTRL, 0);
+                        core::ptr::write_volatile(NVIC_DISABLE, 1);
+                        core::ptr::write_volatile(NVIC_CLEAR, 1);
+                    });
+                    hprintln!("AXIA: NMEA serial recovery OK");
                     return;
                 }
                 _ => panic!("unexpected NMEA serial event"),
