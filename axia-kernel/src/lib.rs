@@ -559,6 +559,33 @@ mod tests {
     }
 
     #[test]
+    fn drive_does_not_schedule_an_unrepresentable_telemetry_deadline() {
+        use axia_telemetry::Sample;
+        let mut platform = wait_platform();
+        platform.inner.now = Some(u64::MAX - 5);
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                speed: Reading::valid(42),
+                ..Telemetry::default()
+            },
+            platform.inner.now,
+        ));
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 10);
+        let first = kernel
+            .drive_once_until(&mut platform, Some(u64::MAX))
+            .unwrap();
+        assert_eq!(first.iteration.next_telemetry_deadline_ms, None);
+        assert_eq!(platform.deadline, Some(u64::MAX));
+        platform.inner.now = Some(u64::MAX);
+        let last = kernel.drive_once(&mut platform).unwrap();
+        assert_eq!(last.iteration.next_telemetry_deadline_ms, None);
+        assert_eq!(platform.deadline, None);
+        assert!(!last.iteration.rendered);
+        platform.inner.now = None;
+        assert!(kernel.drive_once(&mut platform).unwrap().iteration.rendered);
+    }
+
+    #[test]
     fn supervisor_deadline_wakes_idle_kernel_and_expiry_prevents_feed() {
         use watchdog::{Fault, Supervisor};
         let mut platform = wait_platform();

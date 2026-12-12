@@ -15,6 +15,8 @@ O teste também exercita seleção de fontes e espera a mensagem `AXIA: ARMv6 so
 
 A prova também confirma que uma data impossível na fonte prioritária permite selecionar uma reserva com captura mais recente e que uma nova captura válida recupera a fonte principal. A mensagem esperada é `AXIA: ARMv6 calendar source fallback OK`; não há relógio civil físico nesta bancada.
 
+A mensagem `AXIA: ARMv6 telemetry deadline overflow OK` confirma com tempos sintéticos que um prazo além do intervalo representável não é confundido com o último instante do relógio; a perda do relógio ainda invalida a leitura. O teste não simula a exaustão de um temporizador físico.
+
 A prova ARMv6 também desenha retângulos arredondados, bordas e uma máscara alfa em RGB565 e confere os pixels resultantes; a mensagem é `AXIA: ARMv6 rounded primitives and mask OK`. Essa prova usa somente memória, sem um driver físico de display.
 
 A mesma bancada testa a política cooperativa de supervisão do núcleo com dois participantes e o relógio emulado: verifica permissão após progresso de ambos e falha retida quando um deles para. A mensagem esperada é `AXIA: ARMv6 watchdog policy OK`. Não há watchdog de hardware nessa prova. Uma plataforma deverá escolher participantes e prazos, confirmar progresso real, combinar o prazo de supervisão com a espera e configurar e alimentar seu próprio watchdog independente imediatamente após obter a permissão. A política não substitui isolamento de falhas, validação dos prazos ou uma estratégia de recuperação do dispositivo.

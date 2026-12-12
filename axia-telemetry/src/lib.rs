@@ -345,7 +345,8 @@ impl Freshness {
         }
         self.data
     }
-    /// Earliest deadline among currently valid fields, for a platform timer.
+    /// Earliest representable deadline among currently valid fields, for a
+    /// platform timer. A deadline beyond u64::MAX cannot occur in this epoch.
     pub fn deadline_ms(&self) -> Option<u64> {
         let t = self.captured_at_ms;
         let d = self.data;
@@ -389,7 +390,7 @@ impl Freshness {
         .into_iter()
         .filter_map(|(valid, at, limit)| {
             if valid {
-                at.map(|at| at.saturating_add(limit))
+                at.and_then(|at| at.checked_add(limit))
             } else {
                 None
             }
@@ -430,6 +431,30 @@ mod tests {
         assert_eq!(t.clock_quality, Quality::Unavailable);
         assert_eq!(t.status, Status::Unavailable);
     }
+    #[test]
+    fn deadlines_beyond_clock_range_do_not_cause_a_false_immediate_wakeup() {
+        let captured = u64::MAX - 5;
+        let mut timeouts = Timeouts::uniform(10);
+        timeouts.rpm = 5;
+        let mut monitor = Freshness::with_timeouts(timeouts);
+        monitor.observe(Sample::uniform(
+            Telemetry {
+                speed: Reading::valid(42),
+                rpm: Reading::valid(1000),
+                ..Telemetry::default()
+            },
+            Some(captured),
+        ));
+        let initial = monitor.update(Some(captured));
+        assert_eq!(initial.speed.quality, Quality::Valid);
+        assert_eq!(monitor.deadline_ms(), Some(u64::MAX));
+        let last_tick = monitor.update(Some(u64::MAX));
+        assert_eq!(last_tick.rpm.quality, Quality::Stale);
+        assert_eq!(last_tick.speed.quality, Quality::Valid);
+        assert_eq!(monitor.deadline_ms(), None);
+        assert_eq!(monitor.update(None).speed.quality, Quality::Stale);
+    }
+
     #[test]
     fn expires_at_deadline_and_preserves_other_qualities_until_new_sample() {
         let mut monitor = Freshness::new(5000);

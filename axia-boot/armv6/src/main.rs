@@ -331,6 +331,21 @@ extern "C" fn rust_main() -> ! {
         panic!("counter backwards");
     }
     write0(b"AXIA: ARMv6 counter wrap and expiry OK\n\0");
+    let mut last_epoch = axia_telemetry::Freshness::new(10);
+    last_epoch.observe(Sample::uniform(
+        axia_telemetry::Telemetry {
+            speed: axia_telemetry::Reading::valid(42),
+            ..Default::default()
+        },
+        Some(u64::MAX - 5),
+    ));
+    if last_epoch.update(Some(u64::MAX)).speed.quality != axia_telemetry::Quality::Valid
+        || last_epoch.deadline_ms().is_some()
+        || last_epoch.update(None).speed.quality != axia_telemetry::Quality::Stale
+    {
+        panic!("unrepresentable telemetry deadline");
+    }
+    write0(b"AXIA: ARMv6 telemetry deadline overflow OK\n\0");
     let mut sources = axia_telemetry::arbitrate::Selector::<u16, 2>::new([10, 100]);
     let reading = |value, captured_at_ms| axia_telemetry::aggregate::Timed {
         value: axia_telemetry::Reading::valid(value),
