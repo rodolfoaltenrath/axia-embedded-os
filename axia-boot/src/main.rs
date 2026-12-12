@@ -827,7 +827,7 @@ fn main() -> ! {
 #[cfg(feature = "nmea-serial-smoke")]
 fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
     use axia_telemetry::{
-        aggregate::{Timed, Update},
+        aggregate::Update,
         nmea::{Receiver, ReceiverEvent},
         sources::{SourceTimeouts, Sources},
         trip::Trip,
@@ -880,7 +880,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
             (lost, byte)
         });
         if lost {
-            receiver.input_lost();
+            let loss = receiver.input_lost();
             if stage != 1 {
                 panic!("unexpected NMEA serial overrun");
             }
@@ -888,10 +888,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                 .observe(
                     0,
                     Update {
-                        speed: Some(Timed {
-                            value: Reading::unavailable(0),
-                            captured_at_ms: now,
-                        }),
+                        speed: loss.speed_update(None, now),
                         ..Update::default()
                     },
                     Some(now),
@@ -933,10 +930,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         .observe(
                             0,
                             Update {
-                                speed: Some(Timed {
-                                    value: reading,
-                                    captured_at_ms: now,
-                                }),
+                                speed: event.speed_update(Some(now), now),
                                 ..Update::default()
                             },
                             Some(now),
@@ -985,10 +979,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         .observe(
                             0,
                             Update {
-                                speed: Some(Timed {
-                                    value: reading,
-                                    captured_at_ms: now,
-                                }),
+                                speed: event.speed_update(Some(now), now),
                                 ..Update::default()
                             },
                             Some(now),
@@ -1041,10 +1032,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         .observe(
                             0,
                             Update {
-                                speed: Some(Timed {
-                                    value: Reading::unavailable(0),
-                                    captured_at_ms: now,
-                                }),
+                                speed: event.speed_update(None, now),
                                 ..Update::default()
                             },
                             Some(now),
@@ -1069,10 +1057,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         .observe(
                             0,
                             Update {
-                                speed: Some(Timed {
-                                    value: Reading::unavailable(0),
-                                    captured_at_ms: now,
-                                }),
+                                speed: event.speed_update(None, now),
                                 ..Update::default()
                             },
                             Some(now),
@@ -1096,10 +1081,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         .observe(
                             0,
                             Update {
-                                speed: Some(Timed {
-                                    value: reading,
-                                    captured_at_ms: now,
-                                }),
+                                speed: event.speed_update(None, now),
                                 ..Update::default()
                             },
                             Some(now),

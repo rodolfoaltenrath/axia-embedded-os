@@ -6,7 +6,7 @@
 //! checksum and fix status do not prove accuracy, freshness or suitability
 //! for a vehicle. The platform owns byte delivery, source selection, loss
 //! reporting and trustworthy acquisition timestamps.
-use crate::Reading;
+use crate::{aggregate::Timed, Quality, Reading};
 
 /// Maximum sentence length, including `$`, checksum and CRLF.
 pub const MAX_SENTENCE: usize = 82;
@@ -296,6 +296,44 @@ pub enum ReceiverEvent {
     InputLost,
 }
 
+impl ReceiverEvent {
+    /// Conservative mapping to a speed-source update. A valid speed requires
+    /// an independently established measurement time in the same clock epoch,
+    /// no later than the observation time. Receipt of the first byte does not
+    /// establish that time. Missing or future measurement times, unavailable
+    /// readings, rejected frames, timeouts and input loss invalidate speed at
+    /// the observation time; unrelated sentences do not refresh it.
+    ///
+    /// The caller must establish that `observed_at_ms` is trustworthy, feed
+    /// the result to the source selector and evaluate it, and propagate clock
+    /// faults separately. This policy cannot prove sensor accuracy or age.
+    pub fn speed_update(
+        self,
+        measured_at_ms: Option<u64>,
+        observed_at_ms: u64,
+    ) -> Option<Timed<Reading<u16>>> {
+        match self {
+            Self::Other => None,
+            Self::Speed { reading, .. } if reading.quality == Quality::Valid => {
+                match measured_at_ms.filter(|&time| time <= observed_at_ms) {
+                    Some(captured_at_ms) => Some(Timed {
+                        value: reading,
+                        captured_at_ms,
+                    }),
+                    None => Some(Timed {
+                        value: Reading::unavailable(0),
+                        captured_at_ms: observed_at_ms,
+                    }),
+                }
+            }
+            _ => Some(Timed {
+                value: Reading::unavailable(0),
+                captured_at_ms: observed_at_ms,
+            }),
+        }
+    }
+}
+
 /// Bounded NMEA framing with a platform-provided monotonic receipt clock.
 /// This does not read a UART, wake a CPU, or establish fix acquisition time.
 pub struct Receiver {
@@ -448,6 +486,108 @@ mod tests {
         frame(&format!(
             "GPRMC,123519,{status},4807.038,N,01131.000,E,{speed},084.4,230394,003.1,W,{mode}"
         ))
+    }
+
+    #[test]
+    fn speed_policy_requires_measurement_time_and_preserves_other_messages() {
+        let speed = ReceiverEvent::Speed {
+            reading: Reading::valid(41),
+            first_byte_ms: 95,
+        };
+        assert_eq!(
+            speed.speed_update(Some(90), 100),
+            Some(Timed {
+                value: Reading::valid(41),
+                captured_at_ms: 90,
+            })
+        );
+        for measured in [None, Some(101)] {
+            assert_eq!(
+                speed.speed_update(measured, 100),
+                Some(Timed {
+                    value: Reading::unavailable(0),
+                    captured_at_ms: 100,
+                })
+            );
+        }
+        assert_eq!(ReceiverEvent::Other.speed_update(None, 100), None);
+        for event in [
+            ReceiverEvent::Speed {
+                reading: Reading::unavailable(99),
+                first_byte_ms: 95,
+            },
+            ReceiverEvent::Rejected(Error::Checksum),
+            ReceiverEvent::FrameTimeout,
+            ReceiverEvent::InputLost,
+        ] {
+            assert_eq!(
+                event.speed_update(Some(90), 100),
+                Some(Timed {
+                    value: Reading::unavailable(0),
+                    captured_at_ms: 100,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn speed_policy_invalidates_unknown_time_and_allows_fallback() {
+        let mut sources = Sources::new(SourceTimeouts::uniform([100, 100]));
+        let event = ReceiverEvent::Speed {
+            reading: Reading::valid(41),
+            first_byte_ms: 95,
+        };
+        let update = |speed| Update {
+            speed,
+            ..Update::default()
+        };
+        sources
+            .observe(0, update(event.speed_update(Some(90), 100)), Some(100))
+            .unwrap();
+        sources
+            .observe(
+                1,
+                update(Some(Timed {
+                    value: Reading::valid(30),
+                    captured_at_ms: 100,
+                })),
+                Some(100),
+            )
+            .unwrap();
+        let selected = sources.evaluate(Some(100));
+        assert_eq!(selected.sources.speed, Some(0));
+        assert_eq!(selected.sample.captured_at_ms.speed, Some(90));
+        sources
+            .observe(
+                0,
+                update(ReceiverEvent::Other.speed_update(None, 101)),
+                Some(101),
+            )
+            .unwrap();
+        assert_eq!(sources.evaluate(Some(101)).sources.speed, Some(0));
+        sources
+            .observe(0, update(event.speed_update(None, 102)), Some(102))
+            .unwrap();
+        let fallback = sources.evaluate(Some(102));
+        assert_eq!(fallback.sources.speed, Some(1));
+        assert_eq!(fallback.sample.data.speed, Reading::valid(30));
+        assert_eq!(fallback.sample.captured_at_ms.speed, Some(100));
+
+        let mut same_tick = Sources::new(SourceTimeouts::uniform([100]));
+        same_tick
+            .observe(0, update(event.speed_update(Some(100), 100)), Some(100))
+            .unwrap();
+        assert_eq!(
+            same_tick.evaluate(Some(100)).sample.data.speed,
+            Reading::valid(41)
+        );
+        same_tick
+            .observe(0, update(event.speed_update(None, 100)), Some(100))
+            .unwrap();
+        assert_eq!(
+            same_tick.evaluate(Some(100)).sample.data.speed.quality,
+            Quality::Unavailable
+        );
     }
 
     #[test]
