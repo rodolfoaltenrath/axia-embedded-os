@@ -344,6 +344,10 @@ extern "C" fn rust_main() -> ! {
     let start = touch.map(1000, 1000);
     let end = touch.map(3000, 1000);
     pointer.sample(viewport, true, true, start);
+    if pointer.sample(viewport, true, false, end).is_some() {
+        panic!("startup touch gesture");
+    }
+    pointer.sample(viewport, true, true, start);
     pointer.sample(viewport, true, true, None);
     if pointer.sample(viewport, true, false, end).is_some() {
         panic!("interrupted touch gesture");
@@ -379,6 +383,7 @@ extern "C" fn rust_main() -> ! {
         panic!("affine touch mapping");
     }
     let mut calibrated_pointer = axia_ui::PointerGesture::default();
+    calibrated_pointer.sample(viewport, true, false, affine.map(900, 1275));
     calibrated_pointer.sample(viewport, true, true, affine.map(900, 1275));
     if !matches!(
         calibrated_pointer.sample(viewport, true, false, affine.map(400, 1225)),

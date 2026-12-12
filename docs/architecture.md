@@ -12,7 +12,7 @@ Quando a aplicação substitui o framebuffer ou perde seu conteúdo, `Kernel::in
 
 O desenho do painel usa o recorte próprio da região alterada e restaura o recorte anterior do framebuffer ao retornar. O recorte do chamador não limita a renderização do painel; preservá-lo permite que outros desenhos posteriores mantenham sua própria área. A plataforma continua responsável por coordenar esses desenhos e sua apresentação.
 
-No simulador, F alterna a área configurada e uma prévia com margens de 10% dessa área. O reconhecimento de arrasto recebe o viewport atual e cancela interações iniciadas na geometria anterior; a tela e a telemetria continuam ativas. A prévia é somente uma ferramenta visual, sem calibração ou relação comprovada com a moldura física.
+No simulador, F alterna a área configurada e uma prévia com margens de 10% dessa área. O reconhecimento de arrasto recebe o viewport atual e cancela interações iniciadas na geometria anterior; a tela e a telemetria continuam ativas. Ao iniciar, o reconhecedor exige observar o botão liberado com entrada ativa antes de aceitar um gesto; um toque já pressionado na primeira leitura não navega ao ser solto. A prévia é somente uma ferramenta visual, sem calibração ou relação comprovada com a moldura física.
 
 O painel ARMv6 oferece uma prévia semelhante pelo comando serial `v`. O tratador apenas enfileira bytes; a aplicação processa a mudança no laço principal e desperta quando há controle pendente. A prova QEMU verifica por captura de tela a limpeza da área fora do viewport, a navegação e o retorno à imagem original.
 

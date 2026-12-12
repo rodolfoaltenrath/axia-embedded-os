@@ -175,14 +175,23 @@ impl Swipe {
     }
 }
 
-/// Converts a stream of pointer samples into swipes. A lost pointer, focus,
-/// or viewport change cancels the gesture until the button is released.
-#[derive(Default)]
+/// Converts a stream of pointer samples into swipes. Startup, a lost pointer,
+/// focus, or viewport change require a release before a gesture can start.
 pub struct PointerGesture {
     swipe: Swipe,
     down: bool,
     cancelled: bool,
     viewport: Option<Rect>,
+}
+impl Default for PointerGesture {
+    fn default() -> Self {
+        Self {
+            swipe: Swipe::default(),
+            down: true,
+            cancelled: true,
+            viewport: None,
+        }
+    }
 }
 impl PointerGesture {
     /// `position` is None if the pointer is unavailable or outside the surface.
@@ -851,6 +860,8 @@ mod tests {
         let start = Some((300, 100));
         let end = Some((100, 100));
 
+        assert!(pointer.sample(viewport, true, false, start).is_none());
+
         assert!(pointer.sample(viewport, true, true, start).is_none());
         assert!(pointer.sample(viewport, true, true, None).is_none());
         assert!(pointer.sample(viewport, true, true, end).is_none());
@@ -874,6 +885,28 @@ mod tests {
             pointer.sample(viewport, true, false, end),
             Some(Event::Next)
         ));
+        assert!(pointer.sample(viewport, true, false, end).is_none());
+    }
+
+    #[test]
+    fn pointer_already_pressed_at_start_requires_a_new_gesture() {
+        let viewport = Rect::new(0, 0, 480, 272);
+        let mut pointer = PointerGesture::default();
+        let start = Some((300, 100));
+        let end = Some((100, 100));
+        assert!(pointer.sample(viewport, true, true, start).is_none());
+        assert!(pointer.sample(viewport, true, true, end).is_none());
+        assert!(pointer.sample(viewport, true, false, end).is_none());
+        assert!(pointer.sample(viewport, true, true, start).is_none());
+        assert!(matches!(
+            pointer.sample(viewport, true, false, end),
+            Some(Event::Next)
+        ));
+
+        let mut pointer = PointerGesture::default();
+        // A release while focus is unavailable is not a trustworthy release.
+        assert!(pointer.sample(viewport, false, false, start).is_none());
+        assert!(pointer.sample(viewport, true, true, start).is_none());
         assert!(pointer.sample(viewport, true, false, end).is_none());
     }
 

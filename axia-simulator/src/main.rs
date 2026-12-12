@@ -749,6 +749,35 @@ mod tests {
     }
 
     #[test]
+    fn held_pointer_at_start_cannot_navigate_until_released_and_pressed_again() {
+        #[derive(Default)]
+        struct Headless;
+        impl platform::Presenter for Headless {
+            type Error = ();
+            fn present(&mut self, _: &[u32]) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+        let viewport = Rect::new(0, 0, 480, 272);
+        let mut pointer = PointerGesture::default();
+        let mut platform = DesktopPlatform::new(Headless);
+        let mut kernel = Kernel::new(viewport);
+        pointer.sample(viewport, true, true, Some((350, 130)));
+        if let Some(event) = pointer.sample(viewport, true, false, Some((100, 130))) {
+            platform.enqueue(gesture_input(event));
+        }
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), axia_ui::Screen::Home);
+        pointer.sample(viewport, true, true, Some((350, 130)));
+        let event = pointer
+            .sample(viewport, true, false, Some((100, 130)))
+            .unwrap();
+        platform.enqueue(gesture_input(event));
+        kernel.run_once(&mut platform).unwrap();
+        assert_eq!(kernel.screen(), axia_ui::Screen::Engine);
+    }
+
+    #[test]
     fn calibrated_pointer_drives_swipe_in_viewport_coordinates() {
         let mapper = TouchMapper::new(
             Axis {
@@ -766,6 +795,9 @@ mod tests {
         let mut pointer = PointerGesture::default();
         let viewport = Rect::new(0, 0, 480, 272);
         let (x, y) = mapper.map(1000, 1000).unwrap();
+        assert!(pointer
+            .sample(viewport, true, false, Some((x, y)))
+            .is_none());
         assert!(pointer.sample(viewport, true, true, Some((x, y))).is_none());
         let (x, y) = mapper.map(3000, 1000).unwrap();
         assert!(matches!(
@@ -791,6 +823,7 @@ mod tests {
         let mut pointer = PointerGesture::default();
         let mut platform = DesktopPlatform::new(Headless);
         let mut kernel = Kernel::new(viewport);
+        pointer.sample(viewport, true, false, mapper.map(900, 1275));
         pointer.sample(viewport, true, true, mapper.map(900, 1275));
         assert!(pointer
             .sample(viewport, true, true, mapper.map(99, 200))
@@ -875,6 +908,7 @@ mod tests {
         let full = platform.presenter.0.clone();
 
         let mut pointer = PointerGesture::default();
+        pointer.sample(preview.current(), true, false, Some((350, 130)));
         assert!(pointer
             .sample(preview.current(), true, true, Some((350, 130)))
             .is_none());
