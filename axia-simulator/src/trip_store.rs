@@ -47,6 +47,35 @@ impl FileSlots {
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid slot")),
         }
     }
+
+    /// Reject links and non-regular files before reading or truncating a slot.
+    /// The store directory is still required to be exclusively controlled by
+    /// cooperating processes; metadata checks are not atomic against an
+    /// external process changing paths concurrently.
+    fn validate_slot(path: &Path) -> io::Result<()> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint slot is not a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkpoint slot has multiple hard links",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for FileSlots {
@@ -63,7 +92,9 @@ impl Slots for FileSlots {
     type Error = io::Error;
 
     fn read(&mut self, slot: usize, data: &mut [u8; RECORD_SIZE]) -> io::Result<()> {
-        let mut file = match File::open(self.path(slot)?) {
+        let path = self.path(slot)?;
+        Self::validate_slot(&path)?;
+        let mut file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 *data = [0xff; RECORD_SIZE];
@@ -94,6 +125,10 @@ impl Slots for FileSlots {
     fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> io::Result<()> {
         self.pending = None;
         let path = self.path(slot)?;
+        // Check both slots before truncation: aliases break the isolation
+        // required by the checkpoint protocol even when targeting the other.
+        Self::validate_slot(&self.path(1 - slot)?)?;
+        Self::validate_slot(&path)?;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -114,6 +149,7 @@ impl Slots for FileSlots {
         file.sync_all()?;
         for slot in 0..2 {
             if self.dirty[slot] {
+                Self::validate_slot(&self.path(slot)?)?;
                 OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -253,9 +289,9 @@ mod tests {
         // Model a prior operation ending without a successful sync.
         drop(store.pending.take());
         let first = directory.0.join("trip-0.axtr");
+        store.write(1, &bytes).unwrap();
         fs::remove_file(&first).unwrap();
         fs::create_dir(&first).unwrap();
-        store.write(1, &bytes).unwrap();
         // Syncing only the new slot would incorrectly succeed here.
         assert!(store.sync().is_err());
         assert_eq!(store.dirty, [true, true]);
@@ -264,6 +300,57 @@ mod tests {
         store.write(1, &bytes).unwrap();
         store.sync().unwrap();
         assert_eq!(store.dirty, [false, false]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_slots_are_rejected_before_any_checkpoint_is_truncated() {
+        use std::os::unix::fs::symlink;
+        for symbolic in [false, true] {
+            let directory = TestDirectory::new();
+            let first = directory.0.join("trip-0.axtr");
+            let second = directory.0.join("trip-1.axtr");
+            let original = [0x42; RECORD_SIZE];
+            fs::write(&first, original).unwrap();
+            if symbolic {
+                symlink("trip-0.axtr", &second).unwrap();
+            } else {
+                fs::hard_link(&first, &second).unwrap();
+            }
+            let mut store = FileSlots::open(&directory.0).unwrap();
+            let mut read = [0; RECORD_SIZE];
+            assert_eq!(
+                store.read(1, &mut read).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                store.write(0, &[0x99; RECORD_SIZE]).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&first).unwrap(), original);
+            fs::remove_file(&second).unwrap();
+            store.write(0, &[0x99; RECORD_SIZE]).unwrap();
+            store.sync().unwrap();
+            assert_eq!(fs::read(&first).unwrap(), [0x99; RECORD_SIZE]);
+        }
+    }
+
+    #[test]
+    fn non_regular_slot_is_not_overwritten_or_treated_as_empty() {
+        let directory = TestDirectory::new();
+        let slot = directory.0.join("trip-1.axtr");
+        fs::create_dir(&slot).unwrap();
+        let mut store = FileSlots::open(&directory.0).unwrap();
+        assert_eq!(
+            store.read(1, &mut [0; RECORD_SIZE]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            store.write(0, &[1; RECORD_SIZE]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!directory.0.join("trip-0.axtr").exists());
+        fs::remove_dir(slot).unwrap();
     }
 
     #[test]

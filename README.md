@@ -41,6 +41,8 @@ Há também uma [demonstração gráfica bare metal no QEMU ARMv6](axia-boot/arm
 
 Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador verifica a cada dez segundos se há alterações para salvar, grava o reset nos dois slots e verifica novamente ao fechar normalmente. Ao restaurar, distância, tempo e média ficam desatualizados porque o intervalo desligado é desconhecido; R inicia uma nova viagem. O arquivo `trip.lock` é mantido no diretório e impede a abertura simultânea por outra instância cooperante; não o remova enquanto estiver em uso. Sem essa opção, a viagem continua somente em memória.
 
+Os slots devem ser arquivos regulares separados. O simulador rejeita links simbólicos e, em Unix, arquivos com múltiplos links físicos; no Windows a verificação de links físicos ainda não está implementada. Não altere o diretório por outros programas enquanto o simulador estiver usando os checkpoints.
+
 Se uma gravação falhar durante a execução, o simulador avisa no terminal, sinaliza o sistema em alerta e tenta novamente na próxima verificação periódica. O alerta também indica falta de redundância entre os registros. Um reset fica pendente até ser gravado nos dois slots, antes de salvar dados posteriores. Até a confirmação, a gravação é incerta e dados anteriores podem reaparecer após uma interrupção. Erros ao abrir ou fechar o armazenamento são informados e encerram a execução; corrupção não é apagada automaticamente.
 
 O simulador atual lê checkpoints da versão anterior e grava no formato versão 2. Versões anteriores do simulador não leem o novo formato; preserve uma cópia do diretório se precisar voltar à versão antiga.
