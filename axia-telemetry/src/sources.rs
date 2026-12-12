@@ -156,6 +156,8 @@ impl<const N: usize> Sources<N> {
     /// accepted or rejected; invalid source indexes leave all fields untouched.
     /// A conflicting duplicate is rejected but invalidates that source's field.
     /// An impossible valid calendar is marked invalid before source selection.
+    /// A missing or regressing clock rejects the populated fields and
+    /// invalidates cached captures across all fields, even for an empty update.
     /// Always evaluate after an update, even if all fields were rejected.
     pub fn observe(
         &mut self,
@@ -166,11 +168,34 @@ impl<const N: usize> Sources<N> {
         if source >= N {
             return Err(Error::InvalidSource);
         }
+        // Advance all fields together: an invalid time on a partial update
+        // must invalidate even fields absent from that update.
+        let mut clock_ok = true;
+        macro_rules! check_clock {
+            ($($field:ident),+ $(,)?) => {
+                $(clock_ok &= self.$field.check_clock(now_ms).is_ok();)+
+            };
+        }
+        check_clock!(
+            speed,
+            rpm,
+            engine_temp,
+            voltage_tenths,
+            outside_temp,
+            distance_tenths,
+            elapsed_seconds,
+            average_tenths,
+            clock,
+            status
+        );
+        if !clock_ok {
+            self.invalidate_clock();
+        }
         let mut result = MergeResult::default();
         macro_rules! put {
             ($field:ident, $item:expr) => {
                 if let Some(item) = $item {
-                    if self.$field.observe(source, item, now_ms).is_ok() {
+                    if clock_ok && self.$field.observe(source, item, now_ms).is_ok() {
                         result.accepted += 1;
                     } else {
                         result.rejected += 1;
@@ -679,5 +704,34 @@ mod tests {
             sources.evaluate(Some(21)).sample.data.speed,
             Reading::valid(51)
         );
+    }
+
+    #[test]
+    fn missing_clock_on_partial_update_invalidates_all_pending_fields() {
+        let mut sources = Sources::new(SourceTimeouts::uniform([100]));
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: speed(50, 10).speed,
+                    rpm: Some(Timed {
+                        value: Reading::valid(2_000),
+                        captured_at_ms: 10,
+                    }),
+                    ..Update::default()
+                },
+                Some(10),
+            )
+            .unwrap();
+        let rejected = sources.observe(0, speed(51, 11), None).unwrap();
+        assert_eq!((rejected.accepted, rejected.rejected), (0, 1));
+        let lost = sources.evaluate(Some(11));
+        assert!(!lost.clock_error);
+        assert_eq!(lost.sample.data.speed.quality, Quality::Unavailable);
+        assert_eq!(lost.sample.data.rpm.quality, Quality::Unavailable);
+        sources.observe(0, speed(52, 12), Some(12)).unwrap();
+        let recovered = sources.evaluate(Some(12));
+        assert_eq!(recovered.sample.data.speed, Reading::valid(52));
+        assert_eq!(recovered.sample.data.rpm.quality, Quality::Unavailable);
     }
 }

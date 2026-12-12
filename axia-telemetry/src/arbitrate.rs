@@ -33,6 +33,7 @@ pub enum Selection<T: Copy> {
 /// otherwise it waits for another sample instead of moving time backwards.
 pub struct Selector<T: Copy + PartialEq, const N: usize> {
     sources: [Option<Timed<Reading<T>>>; N],
+    usable: [bool; N],
     max_age_ms: [u64; N],
     last_now_ms: Option<u64>,
     published_at_ms: Option<u64>,
@@ -43,6 +44,7 @@ impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
     pub const fn new(max_age_ms: [u64; N]) -> Self {
         Self {
             sources: [None; N],
+            usable: [false; N],
             max_age_ms,
             last_now_ms: None,
             published_at_ms: None,
@@ -50,13 +52,15 @@ impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
         }
     }
 
-    fn check_clock(&mut self, now_ms: Option<u64>) -> Result<u64, Error> {
+    pub(crate) fn check_clock(&mut self, now_ms: Option<u64>) -> Result<u64, Error> {
         let Some(now) = now_ms else {
             self.selected = None;
+            self.usable.fill(false);
             return Err(Error::ClockUnavailable);
         };
         if self.last_now_ms.is_some_and(|last| now < last) {
             self.selected = None;
+            self.usable.fill(false);
             return Err(Error::ClockWentBackwards);
         }
         self.last_now_ms = Some(now);
@@ -99,6 +103,7 @@ impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
             }
         }
         *slot = Some(reading);
+        self.usable[source] = true;
         Ok(())
     }
 
@@ -110,7 +115,8 @@ impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
         let now = self.check_clock(now_ms)?;
         for (source, item) in self.sources.iter().enumerate() {
             let Some(reading) = *item else { continue };
-            if reading.value.quality != Quality::Valid
+            if !self.usable[source]
+                || reading.value.quality != Quality::Valid
                 || now - reading.captured_at_ms >= self.max_age_ms[source]
             {
                 continue;
@@ -276,6 +282,31 @@ mod tests {
         selector.observe(0, reading(62, 12), Some(12)).unwrap();
         assert!(matches!(
             selector.select(Some(12)),
+            Ok(Selection::Reading { source: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn clock_failure_invalidates_unpublished_and_backup_captures() {
+        let mut selector = Selector::<u16, 2>::new([100, 100]);
+        selector.observe(0, reading(60, 10), Some(10)).unwrap();
+        selector.observe(1, reading(61, 11), Some(11)).unwrap();
+        assert_eq!(selector.select(None), Err(Error::ClockUnavailable));
+        assert_eq!(selector.select(Some(11)), Ok(Selection::Unavailable));
+        assert_eq!(
+            selector.observe(1, reading(61, 11), Some(11)),
+            Err(Error::OldOrDuplicateCapture)
+        );
+        selector.observe(1, reading(62, 12), Some(12)).unwrap();
+        assert!(matches!(
+            selector.select(Some(12)),
+            Ok(Selection::Reading { source: 1, .. })
+        ));
+        assert_eq!(selector.select(Some(11)), Err(Error::ClockWentBackwards));
+        assert_eq!(selector.select(Some(12)), Ok(Selection::Unavailable));
+        selector.observe(0, reading(63, 13), Some(13)).unwrap();
+        assert!(matches!(
+            selector.select(Some(13)),
             Ok(Selection::Reading { source: 0, .. })
         ));
     }
