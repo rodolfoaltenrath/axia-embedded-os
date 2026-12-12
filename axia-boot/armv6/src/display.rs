@@ -568,6 +568,7 @@ impl Platform for DisplayPlatform<'_> {
                 b'[' => return Some(Input::Previous),
                 b']' => return Some(Input::Next),
                 b'n' | b'N' => return Some(Input::ToggleTheme),
+                b'k' | b'K' => return Some(Input::ToggleContrast),
                 b'v' | b'V' => {
                     // Preserve toggle parity if several bytes are drained in
                     // one kernel iteration before the outer loop handles them.

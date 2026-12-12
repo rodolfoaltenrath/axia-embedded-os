@@ -103,7 +103,7 @@ pub fn export(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Export each screen with both palettes and three simulated data states.
+/// Export each screen with the available palettes and three simulated data states.
 /// Each case starts from a fresh kernel, making the captures independent.
 pub fn export_visual_matrix(directory: &Path) -> io::Result<()> {
     fs::create_dir_all(directory)?;
@@ -113,7 +113,11 @@ pub fn export_visual_matrix(directory: &Path) -> io::Result<()> {
     warning.engine_temp.quality = Quality::Invalid;
     warning.elapsed_seconds.quality = Quality::Stale;
     let unavailable = Telemetry::default();
-    for (theme, night) in [("dia", false), ("noite", true)] {
+    for (theme, night, high_contrast) in [
+        ("dia", false, false),
+        ("noite", true, false),
+        ("alto", false, true),
+    ] {
         for (scenario, data) in [
             ("normal", telemetry()),
             ("alerta", warning),
@@ -133,6 +137,11 @@ pub fn export_visual_matrix(directory: &Path) -> io::Result<()> {
                 if night {
                     platform
                         .push(Input::ToggleTheme)
+                        .map_err(io::Error::other)?;
+                }
+                if high_contrast {
+                    platform
+                        .push(Input::ToggleContrast)
                         .map_err(io::Error::other)?;
                 }
                 platform.push(input).map_err(io::Error::other)?;
@@ -180,10 +189,10 @@ mod tests {
         let second = TestDirectory::new();
         export_visual_matrix(&first.0).unwrap();
         export_visual_matrix(&second.0).unwrap();
-        assert_eq!(fs::read_dir(&first.0).unwrap().count(), 18);
+        assert_eq!(fs::read_dir(&first.0).unwrap().count(), 27);
         for screen in ["inicio", "motor", "viagem"] {
             let mut cases = Vec::new();
-            for theme in ["dia", "noite"] {
+            for theme in ["dia", "noite", "alto"] {
                 for scenario in ["normal", "alerta", "indisponivel"] {
                     let name = format!("{theme}-{scenario}-{screen}.bmp");
                     let bytes = fs::read(first.0.join(&name)).unwrap();

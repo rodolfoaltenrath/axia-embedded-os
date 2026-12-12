@@ -80,6 +80,49 @@ fn prompt(stream: &mut UnixStream) -> Result<()> {
     }
     Ok(())
 }
+fn title_brightness(guest: &mut Guest, monitor: &mut UnixStream) -> Result<u64> {
+    guest.check()?;
+    let path = guest.dir.join("contrast.ppm");
+    writeln!(monitor, "screendump {}", path.display())?;
+    prompt(monitor)?;
+    let bytes = fs::read(path)?;
+    let mut lines = bytes.splitn(4, |&byte| byte == b'\n');
+    if lines.next() != Some(&b"P6"[..])
+        || lines.next() != Some(&b"480 272"[..])
+        || lines.next() != Some(&b"255"[..])
+    {
+        return Err("captura de framebuffer inesperada".into());
+    }
+    let pixels = lines.next().ok_or("captura incompleta")?;
+    if pixels.len() != 480 * 272 * 3 {
+        return Err("captura incompleta".into());
+    }
+    let mut sum = 0u64;
+    for y in 84..101 {
+        for &byte in &pixels[(y * 480 + 15) * 3..(y * 480 + 160) * 3] {
+            sum += u64::from(byte);
+        }
+    }
+    Ok(sum)
+}
+fn wait_title(
+    guest: &mut Guest,
+    monitor: &mut UnixStream,
+    reference: u64,
+    ordering: std::cmp::Ordering,
+) -> Result<u64> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let current = title_brightness(guest, monitor)?;
+        if current.cmp(&reference) == ordering {
+            return Ok(current);
+        }
+        if Instant::now() >= deadline {
+            return Err("contraste do título não corresponde ao esperado".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
 fn status_color(guest: &mut Guest, monitor: &mut UnixStream, red: bool) -> Result<()> {
     let path = guest.dir.join("screen.ppm");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -168,6 +211,24 @@ fn main() -> Result<()> {
     guest.wait_marker("AXIA: QEMU live telemetry enabled\n", 0)?;
     guest.wait_marker("AXIA: QEMU telemetry update\n", 0)?;
     status_color(&mut guest, &mut monitor, false)?;
+    let day = title_brightness(&mut guest, &mut monitor)?;
+    let home = "AXIA: QEMU screen home\n";
+    let mut count = guest.check()?.matches(home).count();
+    serial.write_all(b"n")?;
+    guest.wait_marker(home, count)?;
+    let night = wait_title(&mut guest, &mut monitor, day, std::cmp::Ordering::Less)?;
+    count = guest.check()?.matches(home).count();
+    serial.write_all(b"k")?;
+    guest.wait_marker(home, count)?;
+    wait_title(&mut guest, &mut monitor, night, std::cmp::Ordering::Greater)?;
+    count = guest.check()?.matches(home).count();
+    serial.write_all(b"k")?;
+    guest.wait_marker(home, count)?;
+    wait_title(&mut guest, &mut monitor, night, std::cmp::Ordering::Equal)?;
+    count = guest.check()?.matches(home).count();
+    serial.write_all(b"n")?;
+    guest.wait_marker(home, count)?;
+    wait_title(&mut guest, &mut monitor, day, std::cmp::Ordering::Equal)?;
     serial.write_all(b"g")?;
     guest.wait_marker("AXIA: QEMU speed updates suppressed\n", 0)?;
     guest.wait_marker(
@@ -177,8 +238,9 @@ fn main() -> Result<()> {
     status_color(&mut guest, &mut monitor, true)?;
     serial.write_all(b"2")?;
     guest.wait_marker("AXIA: QEMU screen engine\n", 0)?;
+    let previous_home = guest.check()?.matches(home).count();
     serial.write_all(b"1")?;
-    guest.wait_marker("AXIA: QEMU screen home\n", 0)?;
+    guest.wait_marker(home, previous_home)?;
     serial.write_all(b"g")?;
     guest.wait_marker("AXIA: QEMU speed updates resumed\n", 0)?;
     guest.wait_marker(
@@ -200,6 +262,6 @@ fn main() -> Result<()> {
     guest.wait_marker("AXIA: QEMU screen home\n", home_count)?;
     guest.wait_marker("AXIA: QEMU telemetry update\n", telemetry_count)?;
     status_color(&mut guest, &mut monitor, true)?;
-    println!("AXIA: required speed recovery and persistent input loss warning OK");
+    println!("AXIA: contrast, required speed recovery and persistent input loss warning OK");
     Ok(())
 }

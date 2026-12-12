@@ -306,6 +306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Key::Key3 => platform.enqueue(Input::Trip),
                 Key::Home => platform.enqueue(Input::Home),
                 Key::N => platform.enqueue(Input::ToggleTheme),
+                Key::H => platform.enqueue(Input::ToggleContrast),
                 Key::F => kernel.set_viewport(viewport_preview.toggle()),
                 Key::D => {
                     let d = kernel.diagnostics();

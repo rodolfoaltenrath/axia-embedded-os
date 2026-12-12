@@ -10,6 +10,8 @@ Controles: arraste com o botão esquerdo do mouse dentro da área da interface e
 
 A tecla F alterna uma prévia com margens de 10% em cada lado da área configurada e retorna à área original. Isso permite experimentar tamanhos de área visível sem reiniciar o simulador; um arrasto em andamento é cancelado ao mudar a área. A prévia não calibra nem identifica a moldura do aparelho real.
 
+A tecla H alterna uma paleta de contraste reforçado. Ela usa as mesmas cores nos modos dia e noite; ao desativá-la, o tema escolhido com N reaparece. A paleta é experimental e ainda precisa ser avaliada no display físico, inclusive quanto ao brilho em ambiente escuro.
+
 Para testar falhas, V interrompe ou recupera a fonte principal simulada de velocidade, I alterna uma leitura principal fora da faixa de demonstração, B ativa ou desativa uma fonte reserva simulada (inicialmente desativada), M alterna os dados simulados de motor e C alterna o relógio. Com a reserva ativa, a velocidade pode continuar disponível quando a principal falha; o estado sinaliza alerta. A interface esconde leituras indisponíveis; os valores e as regras de alerta são simulados. Após uma lacuna de velocidade, distância e média permanecem desatualizadas até R iniciar uma nova viagem. Os limites da demonstração não definem limites para o veículo real.
 
 A tecla T simula perda da continuidade do relógio usado pela viagem. Os totais anteriores são conservados, mas distância, tempo e média ficam desatualizados até R iniciar outra viagem; a próxima leitura estabelece uma nova referência. O relógio do hospedeiro não é alterado e os demais temporizadores não são interrompidos.
@@ -18,7 +20,7 @@ A tecla D imprime no terminal os contadores de diagnóstico do núcleo, o total 
 
 Para gerar imagens fixas das três telas sem abrir uma janela, execute `cargo run -p axia-simulator -- --export-fixtures CAMINHO`. O diretório receberá `inicio.bmp`, `motor.bmp` e `viagem.bmp`, com dados simulados e relógio fixo. Use um diretório vazio: arquivos existentes não são substituídos e uma falha pode deixar uma exportação parcial.
 
-Para revisar mais estados, execute `cargo run --locked -p axia-simulator -- --export-visual-matrix CAMINHO`. São geradas 18 imagens BMP: três telas, temas dia e noite, e estados normal, alerta e indisponível. No alerta, a velocidade está indisponível, a temperatura do motor é inválida e o tempo de viagem está desatualizado. Os arquivos seguem o padrão `tema-estado-tela.bmp` e não substituem imagens existentes; uma falha pode deixar uma exportação parcial. A revisão no computador não valida a legibilidade no display físico.
+Para revisar mais estados, execute `cargo run --locked -p axia-simulator -- --export-visual-matrix CAMINHO`. São geradas 27 imagens BMP: três telas, paletas dia, noite e contraste reforçado, e estados normal, alerta e indisponível. No alerta, a velocidade está indisponível, a temperatura do motor é inválida e o tempo de viagem está desatualizado. Os arquivos seguem o padrão `tema-estado-tela.bmp` e não substituem imagens existentes; uma falha pode deixar uma exportação parcial. A revisão no computador não valida a legibilidade no display físico.
 
 Há também uma [demonstração gráfica bare metal no QEMU ARMv6](axia-boot/armv6/README.md#demonstração-gráfica-no-qemu), com dados simulados variáveis e navegação por comandos seriais; ela é independente do simulador desktop.
 

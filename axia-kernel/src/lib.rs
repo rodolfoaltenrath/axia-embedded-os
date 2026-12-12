@@ -106,6 +106,7 @@ impl Kernel {
                 Input::Engine => Event::Select(Screen::Engine),
                 Input::Trip => Event::Select(Screen::Trip),
                 Input::ToggleTheme => Event::ToggleTheme,
+                Input::ToggleContrast => Event::ToggleContrast,
             });
             count += 1;
         }

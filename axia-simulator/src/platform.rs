@@ -114,6 +114,7 @@ pub fn gesture_input(event: Event) -> Input {
         Event::Select(Screen::Engine) => Input::Engine,
         Event::Select(Screen::Trip) => Input::Trip,
         Event::ToggleTheme => Input::ToggleTheme,
+        Event::ToggleContrast => Input::ToggleContrast,
     }
 }
 

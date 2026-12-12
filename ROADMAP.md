@@ -62,7 +62,8 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** indicadores numéricos limitados à própria área, com redução de fonte ou marcador quando necessário; testes comparam atualização parcial e redesenho completo para cada campo e tela.
 - **Entregue:** fonte incorporada com conjuntos de glifos por tamanho, reduzindo dados sem alterar as imagens de referência testadas das três telas; os testes conferem os caracteres necessários e as imagens produzidas.
 - **Entregue:** exportação sem janela das três telas em BMP com dados fixos, para inspeção visual, sem substituir arquivos existentes.
-- **Entregue:** exportação visual em matriz gera 18 BMPs com três telas, dois temas e estados normal, alerta e indisponível; teste em Rust confere cobertura, imagens distintas e determinismo. As imagens permitem revisão no host e não comprovam legibilidade no display físico.
+- **Entregue:** exportação visual em matriz gera 27 BMPs com três telas, paletas dia, noite e contraste reforçado e estados normal, alerta e indisponível; teste em Rust confere cobertura, imagens distintas e determinismo. As imagens permitem revisão no host e não comprovam legibilidade no display físico.
+- **Entregue:** paleta opcional de contraste reforçado para o painel, alternada por H no simulador e K no QEMU; preserva a tela e o tema escolhido, e testes em Rust cobrem as três telas e o retorno ao tema anterior. A paleta precisa de avaliação no display e nas condições reais de iluminação.
 - **Entregue:** transformação de viewport compartilhada entre renderização e invalidação, com recorte e testes para geometrias fora da tela e extremos de coordenadas.
 - **Entregue:** modos diurno e noturno e simulador desktop com fonte de dados explicitamente simulada.
 - **Entregue:** controles do simulador para interromper e recuperar independentemente velocidade, dados de motor e relógio, exercitando a resposta a leituras indisponíveis.

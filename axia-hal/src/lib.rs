@@ -14,6 +14,7 @@ pub enum Input {
     Engine,
     Trip,
     ToggleTheme,
+    ToggleContrast,
 }
 
 /// A bounded FIFO for platform input or other `Copy` events.

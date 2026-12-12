@@ -107,6 +107,7 @@ pub enum Event {
     Select(Screen),
     Home,
     ToggleTheme,
+    ToggleContrast,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
@@ -120,7 +121,7 @@ pub fn render_recovery(fb: &mut Framebuffer<'_>, viewport: Rect, retry_available
     let previous = fb.clip();
     fb.set_clip(previous.intersect(viewport));
     fb.fill(viewport, BACKGROUND);
-    let mut p = Painter::new(fb, viewport, Theme::Day);
+    let mut p = Painter::new(fb, viewport, Theme::Day, false);
     p.text(14, 10, "QUIKSILVER", 10, p.gray);
     p.rect(14, 36, 452, 2, p.red);
     p.text(18, 54, "MODO RECUPERACAO", 20, p.white);
@@ -231,6 +232,7 @@ impl PointerGesture {
 pub struct Dashboard {
     screen: Screen,
     theme: Theme,
+    high_contrast: bool,
     viewport: Rect,
     data: Telemetry,
     dirty: Option<Rect>,
@@ -241,6 +243,7 @@ impl Dashboard {
         Self {
             screen: Screen::Home,
             theme: Theme::Day,
+            high_contrast: false,
             viewport,
             data: Telemetry::default(),
             dirty: Some(viewport),
@@ -293,6 +296,14 @@ impl Dashboard {
                 } else {
                     Theme::Day
                 };
+                self.dirty = Some(
+                    self.dirty
+                        .unwrap_or(Rect::new(0, 0, 0, 0))
+                        .union(self.viewport),
+                );
+            }
+            Event::ToggleContrast => {
+                self.high_contrast = !self.high_contrast;
                 self.dirty = Some(
                     self.dirty
                         .unwrap_or(Rect::new(0, 0, 0, 0))
@@ -394,7 +405,7 @@ impl Dashboard {
         fb.set_clip(dirty);
         fb.fill(dirty, Color(0, 0, 0));
         fb.fill(self.viewport, BACKGROUND);
-        let mut p = Painter::new(fb, self.viewport, self.theme);
+        let mut p = Painter::new(fb, self.viewport, self.theme, self.high_contrast);
         p.draw(self.screen, &self.data);
         fb.set_clip(previous_clip);
         Some(damage)
@@ -435,8 +446,16 @@ struct Painter<'a, 'b> {
     dim: Color,
 }
 impl<'a, 'b> Painter<'a, 'b> {
-    fn new(fb: &'a mut Framebuffer<'b>, v: Rect, theme: Theme) -> Self {
-        let (white, gray, red, green, dim) = if theme == Theme::Day {
+    fn new(fb: &'a mut Framebuffer<'b>, v: Rect, theme: Theme, high_contrast: bool) -> Self {
+        let (white, gray, red, green, dim) = if high_contrast {
+            (
+                Color(255, 255, 255),
+                Color(225, 225, 225),
+                Color(255, 96, 96),
+                Color(120, 255, 160),
+                Color(110, 110, 110),
+            )
+        } else if theme == Theme::Day {
             (
                 Color(238, 238, 238),
                 Color(153, 153, 153),
@@ -719,6 +738,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn high_contrast_preserves_screen_and_underlying_theme() {
+        for format in [PixelFormat::Rgb565, PixelFormat::Xrgb8888] {
+            let bpp = match format {
+                PixelFormat::Rgb565 => 2,
+                PixelFormat::Xrgb8888 => 4,
+            };
+            for screen in [Screen::Home, Screen::Engine, Screen::Trip] {
+                let viewport = Rect::new(0, 0, 480, 272);
+                let data = Telemetry {
+                    speed: Reading::valid(60),
+                    rpm: Reading::valid(2_000),
+                    distance_tenths: Reading::valid(42),
+                    status: Status::Normal,
+                    ..Telemetry::default()
+                };
+                let mut pixels = std::vec![0; 480 * 272 * bpp];
+                let mut dashboard = Dashboard::new(viewport);
+                dashboard.event(Event::Select(screen));
+                dashboard.event(Event::ToggleTheme);
+                dashboard.update(data);
+                let draw = |ui: &mut Dashboard, bytes: &mut [u8]| {
+                    let mut fb = Framebuffer::new(bytes, 480, 272, 480 * bpp, format).unwrap();
+                    assert_eq!(ui.render_damage(&mut fb), Some(viewport));
+                };
+                draw(&mut dashboard, &mut pixels);
+                let night = pixels.clone();
+                dashboard.event(Event::ToggleContrast);
+                draw(&mut dashboard, &mut pixels);
+                let high = pixels.clone();
+                assert_ne!(night, high);
+                dashboard.event(Event::ToggleTheme);
+                draw(&mut dashboard, &mut pixels);
+                assert_eq!(pixels, high);
+                dashboard.event(Event::ToggleContrast);
+                draw(&mut dashboard, &mut pixels);
+                let mut expected = std::vec![0; pixels.len()];
+                let mut fresh = Dashboard::new(viewport);
+                fresh.event(Event::Select(screen));
+                fresh.update(data);
+                draw(&mut fresh, &mut expected);
+                assert_eq!(pixels, expected);
+                assert_eq!(dashboard.screen(), screen);
+            }
+        }
+    }
+
+    #[test]
     fn dashboard_restores_caller_clip_after_full_partial_and_idle_rendering() {
         let mut pixels = [0; 80 * 50 * 4];
         let mut fb = Framebuffer::new(&mut pixels, 80, 50, 80 * 4, PixelFormat::Xrgb8888).unwrap();
@@ -831,7 +897,7 @@ mod tests {
                     a.set_clip(clip);
                     b.set_clip(clip);
                     let color = Color(210, 80, 45);
-                    let mut painter = Painter::new(&mut a, viewport, Theme::Day);
+                    let mut painter = Painter::new(&mut a, viewport, Theme::Day, false);
                     assert_eq!(painter.layout.scale, 1024);
                     painter.text(10, 10, "VELOCIDADE 123", 10, color);
                     assert_eq!(painter.fb.clip(), clip);
