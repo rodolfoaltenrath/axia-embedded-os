@@ -15,6 +15,7 @@ struct Guest {
     process: Child,
     dir: PathBuf,
     log: PathBuf,
+    allow_input_loss: bool,
 }
 impl Drop for Guest {
     fn drop(&mut self) {
@@ -30,7 +31,7 @@ impl Guest {
             || output.contains("display FAILED")
             || output.contains("QEMU fatal ")
             || output.contains("supervision fault")
-            || output.contains("UART input lost")
+            || (!self.allow_input_loss && output.contains("UART input lost"))
         {
             return Err(format!("QEMU falhou: {output}").into());
         }
@@ -153,7 +154,12 @@ fn main() -> Result<()> {
             return Err(error.into());
         }
     };
-    let mut guest = Guest { process, dir, log };
+    let mut guest = Guest {
+        process,
+        dir,
+        log,
+        allow_input_loss: false,
+    };
     guest.wait_marker("AXIA: QEMU raspi0 display ready\n", 0)?;
     let mut serial = connect(&serial_path, &mut guest)?;
     let mut monitor = connect(&monitor_path, &mut guest)?;
@@ -180,6 +186,20 @@ fn main() -> Result<()> {
         0,
     )?;
     status_color(&mut guest, &mut monitor, false)?;
-    println!("AXIA: required speed loss, warning, navigation and recovery OK");
+    guest.allow_input_loss = true;
+    serial.write_all(b"o")?;
+    guest.wait_marker("AXIA: QEMU UART input lost\n", 0)?;
+    status_color(&mut guest, &mut monitor, true)?;
+    let output = guest.check()?;
+    let engine_count = output.matches("AXIA: QEMU screen engine\n").count();
+    let home_count = output.matches("AXIA: QEMU screen home\n").count();
+    let telemetry_count = output.matches("AXIA: QEMU telemetry update\n").count();
+    serial.write_all(b"2")?;
+    guest.wait_marker("AXIA: QEMU screen engine\n", engine_count)?;
+    serial.write_all(b"1")?;
+    guest.wait_marker("AXIA: QEMU screen home\n", home_count)?;
+    guest.wait_marker("AXIA: QEMU telemetry update\n", telemetry_count)?;
+    status_color(&mut guest, &mut monitor, true)?;
+    println!("AXIA: required speed recovery and persistent input loss warning OK");
     Ok(())
 }

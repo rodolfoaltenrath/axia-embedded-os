@@ -1436,9 +1436,10 @@ extern "C" fn rust_main() -> ! {
         // independently published status still says normal.
         let missing_speed = !selected.missing_required(RequiredFields::SPEED).is_empty();
         #[cfg(feature = "qemu-display-storage")]
-        let local_warning = supervision.is_none() || storage_fault || missing_speed;
+        let local_warning =
+            supervision.is_none() || storage_fault || missing_speed || reported_drops != 0;
         #[cfg(not(feature = "qemu-display-storage"))]
-        let local_warning = supervision.is_none() || missing_speed;
+        let local_warning = supervision.is_none() || missing_speed || reported_drops != 0;
         kernel.set_local_warning(local_warning);
         #[cfg(feature = "qemu-display-probe")]
         {
