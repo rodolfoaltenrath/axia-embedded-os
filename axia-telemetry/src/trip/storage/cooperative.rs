@@ -532,4 +532,101 @@ mod tests {
         );
         assert_eq!(slots.writes, 0);
     }
+
+    #[test]
+    fn writer_recovers_from_each_backend_failure_without_losing_last_checkpoint() {
+        struct FaultDevice {
+            records: [[u8; RECORD_SIZE]; 2],
+            pending: Option<Request>,
+            fail_call: Option<usize>,
+            calls: usize,
+        }
+        impl FaultDevice {
+            fn fault(&mut self) -> bool {
+                let fail = self.fail_call == Some(self.calls);
+                self.calls += 1;
+                fail
+            }
+        }
+        impl AsyncSlots for FaultDevice {
+            type Error = ();
+            fn begin(&mut self, request: Request, _: u64) -> Result<(), ()> {
+                assert!(self.pending.is_none());
+                if self.fault() {
+                    return Err(());
+                }
+                self.pending = Some(request);
+                Ok(())
+            }
+            fn poll(&mut self, _: u64) -> Poll<Result<Response, ()>> {
+                let request = self.pending.take().unwrap();
+                if self.fault() {
+                    if let Request::Write(slot, data) = request {
+                        // A failed write can already have damaged its target.
+                        self.records[slot][..12].copy_from_slice(&data[..12]);
+                    }
+                    return Poll::Ready(Err(()));
+                }
+                Poll::Ready(Ok(match request {
+                    Request::Read(slot) => Response::Read(self.records[slot]),
+                    Request::Write(slot, data) => {
+                        self.records[slot] = data;
+                        Response::Done
+                    }
+                    Request::Sync => Response::Done,
+                }))
+            }
+        }
+
+        let mut initial = Device::new();
+        super::super::save(&mut initial, state()).unwrap();
+        super::super::save(&mut initial, state()).unwrap();
+        let prior = load(&mut initial).unwrap();
+        let mut next = state();
+        next.elapsed_ms += 1_000;
+        next.distance_mm += 10_000;
+        // The four operations each have a begin and completion call.
+        for failed_call in 0..8 {
+            let mut device = FaultDevice {
+                records: initial.records,
+                pending: None,
+                fail_call: Some(failed_call),
+                calls: 0,
+            };
+            let mut writer = Writer::new(prior);
+            assert_eq!(writer.begin(next, false), Ok(true));
+            let failure = loop {
+                let before = device.calls;
+                let result = writer.poll(&mut device, 0);
+                assert!(device.calls - before <= 1);
+                if let Poll::Ready(result) = result {
+                    break result;
+                }
+            };
+            assert_eq!(failure, Err(Failure::Storage(Error::Io(()))));
+            assert!(writer.is_uncertain());
+            // An error response is terminal for this simulated operation, so
+            // retrying is safe after re-reading the same isolated slots.
+            assert!(device.pending.is_none());
+            let mut observer = Device::new();
+            observer.records = device.records;
+            let visible = load(&mut observer).unwrap().unwrap().state;
+            assert!(visible == state() || visible == next);
+            device.fail_call = None;
+            assert_eq!(writer.begin(next, false), Ok(true));
+            let saved = loop {
+                let before = device.calls;
+                let result = writer.poll(&mut device, 1);
+                assert!(device.calls - before <= 1);
+                if let Poll::Ready(result) = result {
+                    break result.unwrap();
+                }
+            };
+            assert_eq!(saved.state, next);
+            assert!(saved.redundant);
+            assert!(!writer.is_uncertain());
+            observer.records = device.records;
+            assert_eq!(load(&mut observer).unwrap().unwrap().state, next);
+        }
+    }
 }
