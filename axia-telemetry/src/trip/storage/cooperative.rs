@@ -23,8 +23,9 @@ pub enum Response {
 }
 pub trait AsyncSlots {
     type Error;
-    /// True only when, after an error, there is no outstanding operation or
-    /// delayed response that could be confused with a subsequent request.
+    /// True only when there is no outstanding operation or delayed response
+    /// that could be confused with a subsequent request. Must be true after
+    /// every successful `poll`, and checked after an error before reuse.
     /// This concerns transport sequencing, not storage durability. If false,
     /// the owner must reinitialize the transport and reload both slots. This
     /// query must not block or perform I/O.
@@ -206,6 +207,7 @@ impl Loader {
             LoadPhase::Read0 | LoadPhase::Read1 => match slots.poll(now_ms) {
                 Poll::Pending => Ok(None),
                 Poll::Ready(Err(e)) => Err(Failure::Storage(Error::Io(e))),
+                Poll::Ready(Ok(_)) if !slots.is_synchronized() => Err(Failure::Protocol),
                 Poll::Ready(Ok(Response::Done)) => Err(Failure::Protocol),
                 Poll::Ready(Ok(Response::Read(data))) => {
                     let decoded = decode(&data);
@@ -358,7 +360,8 @@ fn advance<S: AsyncSlots>(
     fn poll<S: AsyncSlots>(slots: &mut S, now: u64) -> Result<Option<Response>, Failure<S::Error>> {
         match slots.poll(now) {
             Poll::Pending => Ok(None),
-            Poll::Ready(Ok(response)) => Ok(Some(response)),
+            Poll::Ready(Ok(response)) if slots.is_synchronized() => Ok(Some(response)),
+            Poll::Ready(Ok(_)) => Err(Failure::Protocol),
             Poll::Ready(Err(error)) => Err(Failure::Storage(Error::Io(error))),
         }
     }
@@ -668,6 +671,75 @@ mod tests {
                 writer.begin(state(), true),
                 Err(BeginError::ProtocolDesynchronized)
             );
+        }
+    }
+
+    #[test]
+    fn successful_reply_with_an_outstanding_operation_is_a_protocol_fault() {
+        struct Inconsistent {
+            pending: Option<Request>,
+            count: usize,
+            fail_at: usize,
+        }
+        impl AsyncSlots for Inconsistent {
+            type Error = ();
+            fn is_synchronized(&self) -> bool {
+                self.pending.is_none()
+            }
+            fn begin(&mut self, request: Request, _: u64) -> Result<(), ()> {
+                assert!(self.pending.is_none());
+                self.pending = Some(request);
+                self.count += 1;
+                Ok(())
+            }
+            fn poll(&mut self, _: u64) -> Poll<Result<Response, ()>> {
+                let request = self.pending.unwrap();
+                let response = match request {
+                    Request::Read(_) => Response::Read([0xff; RECORD_SIZE]),
+                    Request::Write(..) | Request::Sync => Response::Done,
+                };
+                if self.count != self.fail_at {
+                    self.pending = None;
+                }
+                Poll::Ready(Ok(response))
+            }
+        }
+        for fail_at in 1..=4 {
+            let mut backend = Inconsistent {
+                pending: None,
+                count: 0,
+                fail_at,
+            };
+            let mut writer = Writer::new(None);
+            assert_eq!(writer.begin(state(), false), Ok(true));
+            let result = loop {
+                if let Poll::Ready(result) = writer.poll(&mut backend, 0) {
+                    break result;
+                }
+            };
+            assert_eq!(result, Err(Failure::Protocol));
+            assert!(writer.is_uncertain());
+            assert_eq!(
+                writer.begin(state(), true),
+                Err(BeginError::ProtocolDesynchronized)
+            );
+            assert_eq!(backend.count, fail_at);
+        }
+        for fail_at in 1..=2 {
+            let mut backend = Inconsistent {
+                pending: None,
+                count: 0,
+                fail_at,
+            };
+            let mut loader = Loader::new();
+            let result = loop {
+                if let Poll::Ready(result) = loader.poll(&mut backend, 0) {
+                    break result;
+                }
+            };
+            assert_eq!(result, Err(Failure::Protocol));
+            assert!(loader.poll(&mut backend, 1).is_pending());
+            assert_eq!(backend.count, fail_at);
         }
     }
 
