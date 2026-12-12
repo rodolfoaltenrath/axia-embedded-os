@@ -6,6 +6,7 @@ edition = "2021"
 [features]
 qemu-mps2 = []
 smoke = ["qemu-mps2"]
+nmea-serial-smoke = ["smoke"]
 watchdog-smoke = []
 watchdog-hang = ["watchdog-smoke"]
 watchdog-retry-success = ["watchdog-smoke"]

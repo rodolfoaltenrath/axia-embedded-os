@@ -563,8 +563,10 @@ fn main() -> ! {
 
         // Synthetic incomplete NMEA input: the receiver's deadline must wake
         // the loop even if no more bytes arrive. No real UART is used here.
-        let mut receiver = axia_telemetry::nmea::Receiver::new(5).unwrap();
+        let mut receiver = axia_telemetry::nmea::Receiver::new(20).unwrap();
         let mut receiver_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+        // Exclude first-frame rendering from the short timeout experiment.
+        receiver_kernel.run_once(&mut platform).unwrap();
         let before_wfi = platform.wfi_count;
         let now = platform.monotonic_ms().expect("NMEA clock");
         if receiver.push(b'$', Some(now)) != Ok(None) {
@@ -590,10 +592,17 @@ fn main() -> ! {
             panic!("NMEA frame timeout did not complete across WFI");
         }
         hprintln!("AXIA: NMEA frame deadline across WFI OK");
+        #[cfg(feature = "nmea-serial-smoke")]
+        nmea_serial_probe(&mut platform);
         peripherals.SYST.disable_counter();
         peripherals.SYST.disable_interrupt();
         TEST_CLOCK_MODE.store(false, Ordering::Release);
-        if TEST_CLOCK_TICKS.load(Ordering::Acquire) > 1000 {
+        let tick_limit = if cfg!(feature = "nmea-serial-smoke") {
+            30_000
+        } else {
+            1000
+        };
+        if TEST_CLOCK_TICKS.load(Ordering::Acquire) > tick_limit {
             panic!("periodic counter did not wrap");
         }
         TEST_CLOCK_MODE.store(true, Ordering::Release);
@@ -626,6 +635,154 @@ fn main() -> ! {
     loop {
         // No interrupts are configured yet. A future platform must supply a wakeup source.
         cortex_m::asm::wfi();
+    }
+}
+
+/// Synthetic NMEA input over the emulated MPS2 UART0. SysTick polling is
+/// intentional here; this is not an IRQ driver or a GP-430 implementation.
+#[cfg(feature = "nmea-serial-smoke")]
+fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
+    use axia_telemetry::{
+        aggregate::{Timed, Update},
+        nmea::{Receiver, ReceiverEvent},
+        sources::{SourceTimeouts, Sources},
+        trip::Trip,
+        Quality, Reading,
+    };
+    const DATA: *const u32 = 0x4000_4000 as *const u32;
+    const STATE: *const u32 = 0x4000_4004 as *const u32;
+    const CTRL: *mut u32 = 0x4000_4008 as *mut u32;
+    const BAUD: *mut u32 = 0x4000_4010 as *mut u32;
+    // SAFETY: this test exclusively owns UART0 on QEMU's MPS2 machine.
+    unsafe {
+        core::ptr::write_volatile(BAUD, 217);
+        core::ptr::write_volatile(CTRL, 2);
+    }
+    let mut receiver = Receiver::new(3_000).unwrap();
+    let mut sources = Sources::new(SourceTimeouts::uniform([5_000]));
+    let mut trip = Trip::new(5_000);
+    let mut loop_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+    let start = platform.monotonic_ms().expect("serial probe clock");
+    let end = start.checked_add(20_000).expect("serial probe deadline");
+    let mut stage = 0;
+    let mut speed_captured = None;
+    hprintln!("AXIA: NMEA serial ready");
+    loop {
+        let now = platform.monotonic_ms().expect("serial probe clock");
+        if now >= end {
+            panic!("NMEA serial probe timed out");
+        }
+        // SAFETY: only this loop reads UART0, and RXFULL is checked first.
+        let state = unsafe { core::ptr::read_volatile(STATE) };
+        if state & 8 != 0 {
+            receiver.input_lost();
+            panic!("NMEA serial overrun");
+        }
+        let event = if state & 2 != 0 {
+            let byte = unsafe { core::ptr::read_volatile(DATA) } as u8;
+            receiver.push(byte, Some(now)).expect("NMEA receipt clock")
+        } else {
+            receiver.expire(Some(now)).expect("NMEA receipt clock")
+        };
+        if let Some(event) = event {
+            match (stage, event) {
+                (0, ReceiverEvent::Speed { reading, .. }) if reading == Reading::valid(41) => {
+                    // This fixture treats completion time as simulated capture;
+                    // it is not evidence of a real receiver's measurement age.
+                    sources
+                        .observe(
+                            0,
+                            Update {
+                                speed: Some(Timed {
+                                    value: reading,
+                                    captured_at_ms: now,
+                                }),
+                                ..Update::default()
+                            },
+                            Some(now),
+                        )
+                        .unwrap();
+                    let sample = sources.evaluate(Some(now)).sample;
+                    speed_captured = sample.captured_at_ms.speed;
+                    trip.observe(now, sample.data.speed).unwrap();
+                    platform.sample = Some(sample);
+                    if !loop_kernel.run_once(platform).unwrap().rendered {
+                        panic!("NMEA speed did not update display");
+                    }
+                    stage = 1;
+                    hprintln!("AXIA: NMEA serial speed OK");
+                }
+                (1, ReceiverEvent::Other) => {
+                    let sample = sources.evaluate(Some(now)).sample;
+                    if sample.data.speed != Reading::valid(41)
+                        || sample.captured_at_ms.speed != speed_captured
+                    {
+                        panic!("other NMEA sentence changed speed");
+                    }
+                    stage = 2;
+                    hprintln!("AXIA: NMEA serial other OK");
+                }
+                (2, ReceiverEvent::Rejected(axia_telemetry::nmea::Error::Checksum)) => {
+                    sources
+                        .observe(
+                            0,
+                            Update {
+                                speed: Some(Timed {
+                                    value: Reading::unavailable(0),
+                                    captured_at_ms: now,
+                                }),
+                                ..Update::default()
+                            },
+                            Some(now),
+                        )
+                        .unwrap();
+                    let sample = sources.evaluate(Some(now)).sample;
+                    trip.observe(now, sample.data.speed).unwrap();
+                    platform.sample = Some(sample);
+                    if !loop_kernel.run_once(platform).unwrap().rendered
+                        || sample.data.speed.quality != Quality::Unavailable
+                    {
+                        panic!("bad NMEA did not invalidate speed");
+                    }
+                    stage = 3;
+                    hprintln!("AXIA: NMEA serial checksum loss OK");
+                }
+                (3, ReceiverEvent::Speed { reading, .. })
+                    if reading.quality == Quality::Unavailable =>
+                {
+                    sources
+                        .observe(
+                            0,
+                            Update {
+                                speed: Some(Timed {
+                                    value: reading,
+                                    captured_at_ms: now,
+                                }),
+                                ..Update::default()
+                            },
+                            Some(now),
+                        )
+                        .unwrap();
+                    let sample = sources.evaluate(Some(now)).sample;
+                    trip.observe(now, sample.data.speed).unwrap();
+                    platform.sample = Some(sample);
+                    loop_kernel.run_once(platform).unwrap();
+                    if trip.metrics().distance_tenths.quality != Quality::Stale {
+                        panic!("trip did not record gap");
+                    }
+                    stage = 4;
+                    hprintln!("AXIA: NMEA serial no-fix OK");
+                }
+                (4, ReceiverEvent::FrameTimeout) => {
+                    hprintln!("AXIA: NMEA serial partial timeout OK");
+                    return;
+                }
+                _ => panic!("unexpected NMEA serial event"),
+            }
+        }
+        loop_kernel
+            .drive_once_until(platform, receiver.next_deadline().expect("NMEA deadline"))
+            .unwrap();
     }
 }
 

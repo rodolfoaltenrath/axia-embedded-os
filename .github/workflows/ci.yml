@@ -24,6 +24,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: rustfmt --edition 2021 --check scripts/qemu-required-speed-smoke.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-legacy-boot-smoke.rs
+      - run: rustfmt --edition 2021 --check scripts/qemu-mps2-nmea-smoke.rs
       - run: cargo check --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -42,6 +43,10 @@ jobs:
       - run: cargo build --locked -p axia-boot --features smoke --target thumbv7m-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/thumbv7m-none-eabi/release/axia-qemu-mps2
       - run: timeout 60s qemu-system-arm -M mps2-an385 -nographic -semihosting-config enable=on,target=native -kernel target/thumbv7m-none-eabi/release/axia-qemu-mps2
+      - run: cargo clippy --locked -p axia-boot --features nmea-serial-smoke --target thumbv7m-none-eabi -- -D warnings
+      - run: cargo build --locked -p axia-boot --features nmea-serial-smoke --target thumbv7m-none-eabi --release
+      - run: rustc --edition 2021 -D warnings scripts/qemu-mps2-nmea-smoke.rs -o /tmp/axia-mps2-nmea-smoke
+      - run: timeout 60s /tmp/axia-mps2-nmea-smoke target/thumbv7m-none-eabi/release/axia-qemu-mps2
       - run: cargo clippy --locked -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi -- -D warnings
       - run: cargo build --locked -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release
       - run: timeout 45s python3 scripts/qemu-mps2-watchdog-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog

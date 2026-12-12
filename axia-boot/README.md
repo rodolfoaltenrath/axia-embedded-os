@@ -13,6 +13,16 @@ O resultado esperado são as mensagens `AXIA: QEMU ARM boot OK; initial render O
 
 A mensagem `AXIA: debounced input deadline across WFI OK` confirma que a bancada passa o prazo de estabilização à espera, relê um sinal sintético após o despertar e entrega um comando ao núcleo quando o acionamento estabiliza. O teste usa SysTick e um sinal lógico da emulação, sem comprovar tempos, ruído ou interrupções de um botão físico.
 
+A variante `nmea-serial-smoke` recebe mensagens sintéticas pela UART0 emulada. Um teste hospedeiro em Rust envia RMC válida, outra sentença, checksum incorreto, ausência de fix e uma sentença parcial; a imagem verifica seleção, atualização da interface, lacuna da viagem e timeout. Em Linux, com o alvo e QEMU instalados:
+
+```sh
+cargo build --locked -p axia-boot --features nmea-serial-smoke --target thumbv7m-none-eabi --release
+rustc --edition 2021 -D warnings scripts/qemu-mps2-nmea-smoke.rs -o /tmp/axia-mps2-nmea-smoke
+/tmp/axia-mps2-nmea-smoke target/thumbv7m-none-eabi/release/axia-qemu-mps2
+```
+
+O resultado esperado é `AXIA: MPS2 serial NMEA integration OK`. A bancada consulta a UART a cada despertar periódico do SysTick, sem IRQ de recepção; o [modelo QEMU](https://github.com/qemu/qemu/blob/master/hw/char/cmsdk-apb-uart.c) aplica backpressure ao byte de entrada. O instante de leitura e o tempo de captura usado no teste são sintéticos: não demonstram a idade de um fix real, comportamento de sobrecarga física ou compatibilidade com o GP-430. O CI está configurado para executar a prova.
+
 O framebuffer não está conectado a um display virtual e a tela não é apresentada pelo QEMU. As mensagens e o encerramento de teste usam semihosting apenas nesta bancada; não são drivers do sistema. O semihosting concede ao convidado acesso ao hospedeiro: use-o apenas com imagens confiáveis. Não execute esta imagem no aparelho real.
 
 Fontes: [documentação QEMU MPS2](https://www.qemu.org/docs/master/system/arm/mps2.html), [mapa implementado pelo QEMU](https://github.com/qemu/qemu/blob/master/hw/arm/mps2.c) e [livro Rust Embedded: QEMU](https://doc.rust-lang.org/stable/embedded-book/start/qemu.html).
