@@ -23,6 +23,14 @@ pub enum Error {
     InvalidSpeed,
 }
 
+/// Only the speed field of supported RMC messages is decoded. Other standard
+/// identifiers carry no decoded fields and must not refresh any reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sentence {
+    Speed(Reading<u16>),
+    Other,
+}
+
 fn hex(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -84,6 +92,16 @@ fn valid_coordinate(raw: &[u8], direction: &[u8], degrees_digits: usize, max_deg
 /// On loss or rejected input, the caller must apply its own source-expiry or
 /// invalidation policy; this function does not maintain a previous reading.
 pub fn rmc_speed(sentence: &[u8]) -> Result<Reading<u16>, Error> {
+    match decode(sentence)? {
+        Sentence::Speed(speed) => Ok(speed),
+        Sentence::Other => Err(Error::Unsupported),
+    }
+}
+
+/// Check the frame and checksum before distinguishing supported RMC from
+/// another five-letter identifier. Other messages' fields are not
+/// validated. Unsupported RMC talkers or extensions remain errors.
+pub fn decode(sentence: &[u8]) -> Result<Sentence, Error> {
     if sentence.len() > MAX_SENTENCE {
         return Err(Error::TooLong);
     }
@@ -108,6 +126,19 @@ pub fn rmc_speed(sentence: &[u8]) -> Result<Reading<u16>, Error> {
     if payload.iter().fold(0, |sum, byte| sum ^ byte) != expected {
         return Err(Error::Checksum);
     }
+    if payload.len() < 6 || payload[5] != b',' || !payload[..5].iter().all(u8::is_ascii_uppercase) {
+        return Err(Error::Unsupported);
+    }
+    if &payload[2..5] != b"RMC" {
+        return Ok(Sentence::Other);
+    }
+    if !matches!(&payload[..5], b"GPRMC" | b"GNRMC") {
+        return Err(Error::Unsupported);
+    }
+    parse_rmc(payload).map(Sentence::Speed)
+}
+
+fn parse_rmc(payload: &[u8]) -> Result<Reading<u16>, Error> {
     let mut fields: [&[u8]; 13] = [&[]; 13];
     let mut count = 0;
     for field in payload.split(|&byte| byte == b',') {
@@ -117,7 +148,7 @@ pub fn rmc_speed(sentence: &[u8]) -> Result<Reading<u16>, Error> {
         *slot = field;
         count += 1;
     }
-    if count < 10 || count == 11 || !matches!(fields[0], b"GPRMC" | b"GNRMC") {
+    if count < 10 || count == 11 {
         return Err(Error::Unsupported);
     }
     match fields[2] {
@@ -203,7 +234,18 @@ impl Framer {
         self.len = 0;
     }
 
+    /// Compatibility form for RMC-only consumers; other messages are reported
+    /// as unsupported. Use `push_sentence` for a mixed stream.
     pub fn push(&mut self, byte: u8) -> Option<Result<Reading<u16>, Error>> {
+        self.push_sentence(byte).map(|result| {
+            result.and_then(|sentence| match sentence {
+                Sentence::Speed(speed) => Ok(speed),
+                Sentence::Other => Err(Error::Unsupported),
+            })
+        })
+    }
+
+    pub fn push_sentence(&mut self, byte: u8) -> Option<Result<Sentence, Error>> {
         if byte == b'$' {
             let interrupted = self.len != 0;
             self.buffer[0] = byte;
@@ -228,7 +270,7 @@ impl Framer {
         if byte != b'\n' {
             return None;
         }
-        let result = rmc_speed(&self.buffer[..self.len]);
+        let result = decode(&self.buffer[..self.len]);
         self.reset();
         Some(result)
     }
@@ -397,6 +439,39 @@ mod tests {
             .filter_map(|byte| stream.push(byte))
             .collect();
         assert_eq!(decoded, [Ok(Reading::valid(19))]);
+    }
+
+    #[test]
+    fn mixed_stream_distinguishes_other_sentences_from_unsupported_rmc() {
+        let speed = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let other = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+        let unsupported = frame("GLRMC,123519,A,4807,N,01131,E,10,0,010100");
+        assert_eq!(decode(other), Ok(Sentence::Other));
+        assert_eq!(rmc_speed(other), Err(Error::Unsupported));
+        assert_eq!(decode(unsupported.as_bytes()), Err(Error::Unsupported));
+        let mut damaged = other.to_vec();
+        damaged[10] ^= 1;
+        assert_eq!(decode(&damaged), Err(Error::Checksum));
+        let mut framer = Framer::new();
+        let mut results = Vec::new();
+        for byte in speed
+            .iter()
+            .chain(other)
+            .chain(unsupported.as_bytes())
+            .copied()
+        {
+            if let Some(result) = framer.push_sentence(byte) {
+                results.push(result);
+            }
+        }
+        assert_eq!(
+            results,
+            [
+                Ok(Sentence::Speed(Reading::valid(41))),
+                Ok(Sentence::Other),
+                Err(Error::Unsupported)
+            ]
+        );
     }
 
     #[test]

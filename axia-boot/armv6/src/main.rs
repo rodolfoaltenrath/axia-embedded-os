@@ -532,6 +532,15 @@ extern "C" fn rust_main() -> ! {
     if valid != axia_telemetry::Reading::valid(41) {
         panic!("RMC conversion");
     }
+    let mut other = None;
+    for &byte in b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n" {
+        if let Some(result) = nmea.push_sentence(byte) {
+            other = Some(result);
+        }
+    }
+    if other != Some(Ok(axia_telemetry::nmea::Sentence::Other)) {
+        panic!("mixed NMEA stream");
+    }
     let invalid = axia_telemetry::nmea::rmc_speed(b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n")
         .expect("RMC no fix");
     let mut gps =

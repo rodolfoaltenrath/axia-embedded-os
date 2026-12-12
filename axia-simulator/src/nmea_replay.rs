@@ -58,17 +58,9 @@ impl Replay {
             .map_or(remaining.len(), |index| index + 1);
         let line = &remaining[..length];
         self.cursor += length;
-        match nmea::rmc_speed(line) {
-            Ok(speed) => Event::Speed(speed),
-            Err(nmea::Error::Unsupported)
-                if line.len() > 6
-                    && line[0] == b'$'
-                    && line[6] == b','
-                    && line[1..6].iter().all(u8::is_ascii_uppercase)
-                    && &line[3..6] != b"RMC" =>
-            {
-                Event::Other
-            }
+        match nmea::decode(line) {
+            Ok(nmea::Sentence::Speed(speed)) => Event::Speed(speed),
+            Ok(nmea::Sentence::Other) => Event::Other,
             Err(_) => Event::Invalid,
         }
     }
