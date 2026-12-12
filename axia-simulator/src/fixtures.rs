@@ -103,6 +103,52 @@ pub fn export(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Export each screen with both palettes and three simulated data states.
+/// Each case starts from a fresh kernel, making the captures independent.
+pub fn export_visual_matrix(directory: &Path) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let mut warning = telemetry();
+    warning.status = Status::Warning;
+    warning.speed = Reading::unavailable(0);
+    warning.engine_temp.quality = Quality::Invalid;
+    warning.elapsed_seconds.quality = Quality::Stale;
+    let unavailable = Telemetry::default();
+    for (theme, night) in [("dia", false), ("noite", true)] {
+        for (scenario, data) in [
+            ("normal", telemetry()),
+            ("alerta", warning),
+            ("indisponivel", unavailable),
+        ] {
+            for (screen, input) in [
+                ("inicio", Input::Home),
+                ("motor", Input::Engine),
+                ("viagem", Input::Trip),
+            ] {
+                let mut platform = DesktopPlatform::new(Capture::default());
+                let mut kernel = Kernel::with_telemetry_timeout(
+                    Rect::new(0, 0, WIDTH as u32, HEIGHT as u32),
+                    u64::MAX,
+                );
+                platform.set_telemetry(Sample::uniform(data, Some(platform.now_ms())));
+                if night {
+                    platform
+                        .push(Input::ToggleTheme)
+                        .map_err(io::Error::other)?;
+                }
+                platform.push(input).map_err(io::Error::other)?;
+                if !kernel.run_once(&mut platform)?.presented {
+                    return Err(io::Error::other("tela não apresentada"));
+                }
+                write_bmp(
+                    &directory.join(format!("{theme}-{scenario}-{screen}.bmp")),
+                    &platform.presenter.pixels,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,11 +170,40 @@ mod tests {
     }
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            for name in ["inicio.bmp", "motor.bmp", "viagem.bmp"] {
-                let _ = fs::remove_file(self.0.join(name));
-            }
-            let _ = fs::remove_dir(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn visual_matrix_covers_screens_themes_and_data_states_without_overwriting() {
+        let first = TestDirectory::new();
+        let second = TestDirectory::new();
+        export_visual_matrix(&first.0).unwrap();
+        export_visual_matrix(&second.0).unwrap();
+        assert_eq!(fs::read_dir(&first.0).unwrap().count(), 18);
+        for screen in ["inicio", "motor", "viagem"] {
+            let mut cases = Vec::new();
+            for theme in ["dia", "noite"] {
+                for scenario in ["normal", "alerta", "indisponivel"] {
+                    let name = format!("{theme}-{scenario}-{screen}.bmp");
+                    let bytes = fs::read(first.0.join(&name)).unwrap();
+                    assert_eq!(&bytes[..2], b"BM");
+                    assert_eq!(bytes.len(), 54 + WIDTH * HEIGHT * 3);
+                    assert_eq!(bytes, fs::read(second.0.join(name)).unwrap());
+                    assert!(!cases.contains(&bytes));
+                    cases.push(bytes);
+                }
+            }
+        }
+        let original = fs::read(first.0.join("dia-normal-inicio.bmp")).unwrap();
+        assert_eq!(
+            export_visual_matrix(&first.0).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            fs::read(first.0.join("dia-normal-inicio.bmp")).unwrap(),
+            original
+        );
     }
 
     #[test]
