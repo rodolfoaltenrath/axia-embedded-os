@@ -8,7 +8,7 @@ use super::{
     decode, encode, select, Checkpoint, CheckpointWriter, Decoded, Error, ResumePolicy, Trip,
     TripState, RECORD_SIZE,
 };
-use core::task::Poll;
+use core::{cell::Cell, task::Poll};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -62,12 +62,17 @@ pub enum TimedDeadline {
 /// separately detect an unavailable clock. At the deadline, timeout takes
 /// precedence over an unobserved completion. Timeout cannot cancel a request:
 /// the owner must reinitialize the actual transport and reload the store.
+/// A status or deadline query that observes an unsynchronized idle backend
+/// also latches a fault, even if that backend later reports synchronized.
 pub struct TimedSlots<S> {
     inner: S,
     timeout_ms: u64,
     deadline: Option<u64>,
     last_now: Option<u64>,
     faulted: bool,
+    // A shared status query can observe an unsolicited response while idle.
+    // Preserve that observation even if the backend later changes its mind.
+    idle_desynchronized: Cell<bool>,
 }
 impl<S: AsyncSlots> TimedSlots<S> {
     /// Reject a zero timeout or a backend that is not initially synchronized.
@@ -81,21 +86,24 @@ impl<S: AsyncSlots> TimedSlots<S> {
             deadline: None,
             last_now: None,
             faulted: false,
+            idle_desynchronized: Cell::new(false),
         })
     }
 
     pub fn deadline(&self) -> TimedDeadline {
-        if self.faulted {
+        if self.faulted || self.idle_desynchronized.get() {
             TimedDeadline::Faulted
         } else if let Some(deadline) = self.deadline {
             TimedDeadline::Active(deadline)
+        } else if !self.is_synchronized() {
+            TimedDeadline::Faulted
         } else {
             TimedDeadline::Idle
         }
     }
 
     fn observe(&mut self, now: u64) -> Result<(), TimedError<S::Error>> {
-        if self.faulted {
+        if self.faulted || self.idle_desynchronized.get() {
             return Err(TimedError::Faulted);
         }
         if self.last_now.is_some_and(|last| now < last) {
@@ -110,7 +118,14 @@ impl<S: AsyncSlots> AsyncSlots for TimedSlots<S> {
     type Error = TimedError<S::Error>;
 
     fn is_synchronized(&self) -> bool {
-        !self.faulted && self.inner.is_synchronized()
+        if self.faulted || self.idle_desynchronized.get() {
+            return false;
+        }
+        let synchronized = self.inner.is_synchronized();
+        if !synchronized && self.deadline.is_none() {
+            self.idle_desynchronized.set(true);
+        }
+        synchronized
     }
 
     fn begin(&mut self, request: Request, now_ms: u64) -> Result<(), Self::Error> {
@@ -704,6 +719,55 @@ mod tests {
         backend.inner.pending = None;
         assert!(!backend.is_synchronized());
         assert_eq!(backend.begin(Request::Read(0), 2), Err(TimedError::Faulted));
+    }
+
+    #[test]
+    fn timed_slots_latches_desynchronization_seen_by_writer_before_begin() {
+        let mut backend = TimedSlots::new(Device::new(), 5).unwrap();
+        let mut writer = Writer::new(None);
+        writer.begin(state(), true).unwrap();
+        backend.inner.pending = Some(Request::Sync);
+        assert_eq!(
+            writer.poll(&mut backend, 1),
+            Poll::Ready(Err(Failure::Protocol))
+        );
+        assert_eq!(backend.inner.reads, 0);
+        backend.inner.pending = None;
+        assert_eq!(backend.deadline(), TimedDeadline::Faulted);
+        assert!(!backend.is_synchronized());
+        assert_eq!(backend.begin(Request::Read(0), 2), Err(TimedError::Faulted));
+        let mut loader = Loader::new();
+        assert_eq!(
+            loader.poll(&mut backend, 2),
+            Poll::Ready(Err(Failure::Protocol))
+        );
+        assert_eq!(backend.inner.reads, 0);
+    }
+
+    #[test]
+    fn timed_slots_latches_idle_desynchronization_on_deadline_query() {
+        let mut backend = TimedSlots::new(Device::new(), 5).unwrap();
+        backend.inner.pending = Some(Request::Sync);
+        assert_eq!(backend.deadline(), TimedDeadline::Faulted);
+        backend.inner.pending = None;
+        assert_eq!(backend.deadline(), TimedDeadline::Faulted);
+        assert_eq!(backend.begin(Request::Read(0), 2), Err(TimedError::Faulted));
+    }
+
+    #[test]
+    fn timed_slots_allows_unsynchronized_status_during_active_request() {
+        let mut backend = TimedSlots::new(Device::new(), 5).unwrap();
+        backend.begin(Request::Read(0), 1).unwrap();
+        assert!(!backend.is_synchronized());
+        assert_eq!(backend.deadline(), TimedDeadline::Active(6));
+        assert_eq!(backend.poll(2), Poll::Pending);
+        assert!(matches!(
+            backend.poll(3),
+            Poll::Ready(Ok(Response::Read(_)))
+        ));
+        assert!(backend.is_synchronized());
+        assert_eq!(backend.deadline(), TimedDeadline::Idle);
+        assert!(backend.begin(Request::Read(1), 4).is_ok());
     }
 
     #[test]
