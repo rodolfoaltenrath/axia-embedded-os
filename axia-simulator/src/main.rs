@@ -113,35 +113,42 @@ impl Simulation {
         let simulated_bounds = Bounds::new(0, 200).unwrap();
         let replay_event = self.replay.as_mut().map(nmea_replay::Replay::next_event);
         let primary = match replay_event {
-            None => Some(Reading::valid(speed)),
-            Some(nmea_replay::Event::Speed(reading)) => Some(reading),
-            Some(nmea_replay::Event::Other) => None,
-            Some(nmea_replay::Event::Invalid | nmea_replay::Event::End) => {
-                Some(Reading::unavailable(0))
-            }
+            None => Some(Timed {
+                value: Reading::valid(speed),
+                captured_at_ms: elapsed_ms,
+            }),
+            Some(event) => event.speed_update(elapsed_ms),
         };
         let primary = if self.speed_offline {
-            Some(Reading::unavailable(if self.speed_out_of_range {
-                500
-            } else {
-                primary.map_or(0, |reading| reading.value)
-            }))
+            Some(Timed {
+                value: Reading::unavailable(if self.speed_out_of_range {
+                    500
+                } else {
+                    primary.map_or(0, |reading| reading.value.value)
+                }),
+                captured_at_ms: elapsed_ms,
+            })
         } else if self.speed_out_of_range {
-            Some(Reading::valid(500))
+            Some(Timed {
+                value: Reading::valid(500),
+                captured_at_ms: elapsed_ms,
+            })
         } else {
             primary
         };
         let source_values = [
-            primary.map(|reading| simulated_bounds.check(reading)),
-            Some(simulated_bounds.check(simulated_reading(speed, !self.backup_enabled))),
+            primary.map(|reading| Timed {
+                value: simulated_bounds.check(reading.value),
+                ..reading
+            }),
+            Some(Timed {
+                value: simulated_bounds.check(simulated_reading(speed, !self.backup_enabled)),
+                captured_at_ms: elapsed_ms,
+            }),
         ];
         let mut accepted = true;
-        for (source, value) in source_values.into_iter().enumerate() {
-            let Some(value) = value else { continue };
-            let reading = Timed {
-                value,
-                captured_at_ms: elapsed_ms,
-            };
+        for (source, reading) in source_values.into_iter().enumerate() {
+            let Some(reading) = reading else { continue };
             if self.last_speed_sources[source] == Some(reading) {
                 continue;
             }
@@ -787,6 +794,51 @@ mod tests {
         assert_eq!(simulation.selected_speed_source, Some(1));
         assert_eq!(fallback.data.status, Status::Warning);
         assert_eq!(fallback.data.distance_tenths.quality, Quality::Valid);
+    }
+
+    #[test]
+    fn replay_mixed_stream_preserves_capture_and_invalidates_each_loss() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let other = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+        let broken = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*00\r\n";
+        let no_fix = b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n";
+        let mut bytes = Vec::new();
+        for line in [
+            &valid[..],
+            &other[..],
+            &broken[..],
+            &valid[..],
+            &no_fix[..],
+            &valid[..],
+        ] {
+            bytes.extend_from_slice(line);
+        }
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        let now = Local::now();
+        let initial = simulation.sample_with_capture_at(0, now);
+        assert_eq!(initial.data.speed, Reading::valid(41));
+        assert_eq!(initial.captured_at_ms.speed, Some(0));
+        let other = simulation.sample_with_capture_at(1_000, now);
+        assert_eq!(other.data.speed, Reading::valid(41));
+        assert_eq!(other.captured_at_ms.speed, Some(0));
+        let before_loss = simulation.trip.snapshot().distance_mm;
+        let checksum = simulation.sample_with_capture_at(2_000, now);
+        assert_eq!(checksum.data.speed.quality, Quality::Unavailable);
+        assert_eq!(checksum.data.distance_tenths.quality, Quality::Stale);
+        let recovered = simulation.sample_with_capture_at(3_000, now);
+        assert_eq!(recovered.data.speed, Reading::valid(41));
+        assert_eq!(recovered.captured_at_ms.speed, Some(3_000));
+        assert_eq!(simulation.trip.snapshot().distance_mm, before_loss);
+        let no_fix = simulation.sample_with_capture_at(4_000, now);
+        assert_eq!(no_fix.data.speed.quality, Quality::Unavailable);
+        let recovered = simulation.sample_with_capture_at(5_000, now);
+        assert_eq!(recovered.data.speed, Reading::valid(41));
+        assert_eq!(recovered.captured_at_ms.speed, Some(5_000));
+        let end = simulation.sample_with_capture_at(6_000, now);
+        assert_eq!(end.data.speed.quality, Quality::Unavailable);
+        assert_eq!(end.data.distance_tenths.quality, Quality::Stale);
+        assert_eq!(simulation.trip.snapshot().distance_mm, before_loss);
     }
 
     #[test]

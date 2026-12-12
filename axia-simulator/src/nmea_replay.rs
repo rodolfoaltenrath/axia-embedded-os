@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
-use axia_telemetry::{nmea, Reading};
+use axia_telemetry::{aggregate::Timed, nmea, Reading};
 
 const MAX_BYTES: u64 = 65_536;
 
@@ -16,8 +16,23 @@ pub struct Replay {
 pub enum Event {
     Speed(Reading<u16>),
     Other,
-    Invalid,
+    Invalid(nmea::Error),
     End,
+}
+impl Event {
+    /// The replay's timestamps describe the simulation, never a GPS fix.
+    pub fn speed_update(self, simulated_ms: u64) -> Option<Timed<Reading<u16>>> {
+        let event = match self {
+            Self::Speed(reading) => nmea::ReceiverEvent::Speed {
+                reading,
+                first_byte_ms: simulated_ms,
+            },
+            Self::Other => nmea::ReceiverEvent::Other,
+            Self::Invalid(error) => nmea::ReceiverEvent::Rejected(error),
+            Self::End => nmea::ReceiverEvent::InputLost,
+        };
+        event.speed_update(Some(simulated_ms), simulated_ms)
+    }
 }
 impl Replay {
     #[cfg(test)]
@@ -61,7 +76,7 @@ impl Replay {
         match nmea::decode(line) {
             Ok(nmea::Sentence::Speed(speed)) => Event::Speed(speed),
             Ok(nmea::Sentence::Other) => Event::Other,
-            Err(_) => Event::Invalid,
+            Err(error) => Event::Invalid(error),
         }
     }
 }
@@ -77,7 +92,7 @@ mod tests {
             cursor: 0,
         };
         assert_eq!(replay.next_event(), Event::Speed(Reading::valid(41)));
-        assert_eq!(replay.next_event(), Event::Invalid);
+        assert_eq!(replay.next_event(), Event::Invalid(nmea::Error::Checksum));
         assert_eq!(replay.next_event(), Event::Speed(Reading::unavailable(0)));
         assert_eq!(replay.next_event(), Event::End);
     }
@@ -91,9 +106,9 @@ mod tests {
         );
         bytes.extend_from_slice(b"$GPRMC,incomplete");
         let mut replay = Replay::from_bytes(bytes);
-        assert_eq!(replay.next_event(), Event::Invalid);
+        assert_eq!(replay.next_event(), Event::Invalid(nmea::Error::TooLong));
         assert_eq!(replay.next_event(), Event::Speed(Reading::valid(41)));
-        assert_eq!(replay.next_event(), Event::Invalid);
+        assert_eq!(replay.next_event(), Event::Invalid(nmea::Error::Framing));
         assert_eq!(replay.next_event(), Event::End);
     }
 
@@ -101,7 +116,7 @@ mod tests {
     fn only_verified_non_rmc_sentences_are_ignored() {
         let mut replay = Replay::from_bytes(b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*00\r\n".to_vec());
         assert_eq!(replay.next_event(), Event::Other);
-        assert_eq!(replay.next_event(), Event::Invalid);
+        assert_eq!(replay.next_event(), Event::Invalid(nmea::Error::Checksum));
         assert_eq!(replay.next_event(), Event::End);
     }
 }
