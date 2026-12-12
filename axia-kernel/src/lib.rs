@@ -454,6 +454,51 @@ mod tests {
         assert!(kernel.run_once(&mut platform).unwrap().rendered);
         assert_eq!(platform.pixels, normal_pixels);
     }
+    #[test]
+    fn recovered_clock_still_delivers_a_visible_unavailable_snapshot() {
+        use axia_telemetry::{
+            aggregate::{Timed, Update},
+            sources::{SourceTimeouts, Sources},
+            Quality, Reading,
+        };
+        let mut sources = Sources::new(SourceTimeouts::uniform([100]));
+        let speed = |at| Update {
+            speed: Some(Timed {
+                value: Reading::valid(42),
+                captured_at_ms: at,
+            }),
+            ..Update::default()
+        };
+        sources.observe(0, speed(1), Some(1)).unwrap();
+        let mut platform = TestPlatform {
+            pixels: [0; 480 * 272 * 2],
+            remaining: 0,
+            presentations: 0,
+            fail: false,
+            sample: Some(sources.evaluate(Some(1)).sample),
+            now: Some(1),
+        };
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        kernel.run_once(&mut platform).unwrap();
+        let normal = platform.pixels;
+        sources.observe(0, Update::default(), None).unwrap();
+        sources.observe(0, speed(2), Some(2)).unwrap();
+        let failed = sources.evaluate(Some(2));
+        assert!(failed.clock_error);
+        assert_eq!(failed.sample.data.speed.quality, Quality::Unavailable);
+        platform.sample = Some(failed.sample);
+        platform.now = Some(2);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_ne!(platform.pixels, normal);
+        sources.observe(0, speed(3), Some(3)).unwrap();
+        let restored = sources.evaluate(Some(3));
+        assert!(!restored.clock_error);
+        platform.sample = Some(restored.sample);
+        platform.now = Some(3);
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(platform.pixels, normal);
+    }
+
     impl Platform for TestPlatform {
         type PresentError = ();
         fn poll_input(&mut self) -> Option<Input> {

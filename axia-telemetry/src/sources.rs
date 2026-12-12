@@ -135,6 +135,7 @@ pub struct Sources<const N: usize> {
     average_tenths: Selector<u16, N>,
     clock: Selector<Clock, N>,
     status: Selector<Status, N>,
+    pending_clock_error: bool,
 }
 impl<const N: usize> Sources<N> {
     pub const fn new(t: SourceTimeouts<N>) -> Self {
@@ -149,6 +150,7 @@ impl<const N: usize> Sources<N> {
             average_tenths: Selector::new(t.average_tenths),
             clock: Selector::new(t.clock),
             status: Selector::new(t.status),
+            pending_clock_error: false,
         }
     }
 
@@ -158,6 +160,8 @@ impl<const N: usize> Sources<N> {
     /// An impossible valid calendar is marked invalid before source selection.
     /// A missing or regressing clock rejects the populated fields and
     /// invalidates cached captures across all fields, even for an empty update.
+    /// The next evaluation reports the clock failure even if time recovers
+    /// before then; updates in between cannot hide that failure.
     /// Always evaluate after an update, even if all fields were rejected.
     pub fn observe(
         &mut self,
@@ -190,6 +194,7 @@ impl<const N: usize> Sources<N> {
         );
         if !clock_ok {
             self.invalidate_clock();
+            self.pending_clock_error = true;
         }
         let mut result = MergeResult::default();
         macro_rules! put {
@@ -255,7 +260,7 @@ impl<const N: usize> Sources<N> {
             captured_at_ms: CaptureTimes::default(),
         };
         let mut deadline: Option<u64> = None;
-        let mut clock_error = false;
+        let mut clock_error = core::mem::take(&mut self.pending_clock_error);
         let mut sources = SourceIndices::default();
         macro_rules! select {
             ($selector:ident, $apply:expr) => {
@@ -725,13 +730,41 @@ mod tests {
             .unwrap();
         let rejected = sources.observe(0, speed(51, 11), None).unwrap();
         assert_eq!((rejected.accepted, rejected.rejected), (0, 1));
-        let lost = sources.evaluate(Some(11));
-        assert!(!lost.clock_error);
+        sources.observe(0, speed(52, 12), Some(12)).unwrap();
+        let lost = sources.evaluate(Some(12));
+        assert!(lost.clock_error);
         assert_eq!(lost.sample.data.speed.quality, Quality::Unavailable);
         assert_eq!(lost.sample.data.rpm.quality, Quality::Unavailable);
-        sources.observe(0, speed(52, 12), Some(12)).unwrap();
-        let recovered = sources.evaluate(Some(12));
-        assert_eq!(recovered.sample.data.speed, Reading::valid(52));
+        let still_lost = sources.evaluate(Some(12));
+        assert!(!still_lost.clock_error);
+        assert_eq!(still_lost.sample.data.speed.quality, Quality::Unavailable);
+        sources.observe(0, speed(53, 13), Some(13)).unwrap();
+        let recovered = sources.evaluate(Some(13));
+        assert_eq!(recovered.sample.data.speed, Reading::valid(53));
         assert_eq!(recovered.sample.data.rpm.quality, Quality::Unavailable);
+    }
+
+    #[test]
+    fn regression_on_empty_update_is_reported_after_clock_recovers() {
+        let mut sources = Sources::new(SourceTimeouts::uniform([100]));
+        sources.observe(0, speed(50, 10), Some(10)).unwrap();
+        assert_eq!(
+            sources.evaluate(Some(10)).sample.data.speed,
+            Reading::valid(50)
+        );
+        assert_eq!(
+            sources.observe(0, Update::default(), Some(9)).unwrap(),
+            MergeResult::default()
+        );
+        assert!(sources.evaluate(Some(10)).clock_error);
+        assert_eq!(
+            sources.evaluate(Some(10)).sample.data.speed.quality,
+            Quality::Unavailable
+        );
+        sources.observe(0, speed(51, 11), Some(11)).unwrap();
+        assert_eq!(
+            sources.evaluate(Some(11)).sample.data.speed,
+            Reading::valid(51)
+        );
     }
 }
