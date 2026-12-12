@@ -8,6 +8,8 @@ A bancada também usa tempos sintéticos para verificar a perda de continuidade 
 
 A mensagem `AXIA: ARMv6 retry recovery latch OK` confirma em memória que uma tentativa de recuperação interrompida retorna à recuperação mesmo se o limite de falhas aumentar. A verificação não usa armazenamento retido físico.
 
+`AXIA: ARMv6 legacy retry migration OK` confirma que um registro versão 2 ambíguo com falhas anteriores exige recuperação, mesmo com o limite aumentado.
+
 ```sh
 cargo +nightly build -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
 timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6

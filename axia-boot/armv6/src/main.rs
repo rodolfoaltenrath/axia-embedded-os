@@ -206,6 +206,15 @@ extern "C" fn rust_main() -> ! {
         panic!("retry recovery");
     }
     write0(b"AXIA: ARMv6 retry recovery latch OK\n\0");
+    // V2 Starting, generation 7, two prior failures, with a valid CRC-32.
+    let legacy = [65, 88, 66, 72, 2, 0, 2, 0, 7, 0, 0, 0, 220, 233, 81, 127];
+    let previous = axia_kernel::boot_history::History::decode(&legacy).unwrap();
+    let (migrated, mode) =
+        axia_kernel::boot_history::History::begin(Some(previous), u16::MAX).unwrap();
+    if mode != axia_kernel::boot_history::BootMode::Recovery || migrated.failed_starts != 3 {
+        panic!("legacy retry migration");
+    }
+    write0(b"AXIA: ARMv6 legacy retry migration OK\n\0");
     let mut trip = axia_telemetry::trip::Trip::new(60_000);
     trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();
     trip.observe(60_000, axia_telemetry::Reading::valid(0))

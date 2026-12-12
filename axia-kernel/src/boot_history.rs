@@ -4,8 +4,8 @@
 //! failures after readiness. The platform owns storage, ordering, atomicity,
 //! reset/power-loss semantics, and the decision to trust or initialize it.
 //! A corrupt or unsupported record must not silently become a fresh history.
-//! Version 3 distinguishes an in-flight retry; older Starting records do not
-//! contain enough information to recover that distinction after an upgrade.
+//! Version 3 distinguishes an in-flight retry. A version 2 Starting record
+//! with prior failures is ambiguous and migrates conservatively as a retry.
 
 pub const RECORD_SIZE: usize = 16;
 const MAGIC: [u8; 4] = *b"AXBH";
@@ -160,6 +160,9 @@ impl History {
         Ok(out)
     }
 
+    /// Decode and migrate legacy records. A version 2 `Starting` record with
+    /// prior failures may be an interrupted retry, so it is treated as
+    /// `RetryStarting`; `begin` will enter recovery even if the threshold rose.
     pub fn decode(bytes: &[u8; RECORD_SIZE]) -> Result<Self, Error> {
         if bytes[..4] != MAGIC {
             return Err(Error::Corrupt);
@@ -181,6 +184,9 @@ impl History {
             generation: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
             failed_starts: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
             phase: match bytes[5] {
+                0 if bytes[4] == 2 && u16::from_le_bytes(bytes[6..8].try_into().unwrap()) != 0 => {
+                    Phase::RetryStarting
+                }
                 0 => Phase::Starting,
                 1 => Phase::Ready,
                 2 => Phase::Recovery,
@@ -296,6 +302,49 @@ mod tests {
         let checksum = crc32(&older[..12]);
         older[12..].copy_from_slice(&checksum.to_le_bytes());
         assert_eq!(History::decode(&older), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn ambiguous_v2_start_enters_recovery_even_after_threshold_increases() {
+        fn legacy_start(failed_starts: u16, version: u8) -> [u8; RECORD_SIZE] {
+            let mut bytes = History {
+                generation: 7,
+                failed_starts,
+                phase: Phase::Starting,
+            }
+            .encode()
+            .unwrap();
+            bytes[4] = version;
+            let checksum = crc32(&bytes[..12]);
+            bytes[12..].copy_from_slice(&checksum.to_le_bytes());
+            bytes
+        }
+        // V2 did not record whether this was a normal boot or a retry. In
+        // both cases require a new explicit authorization after the reset.
+        let decoded = History::decode(&legacy_start(2, 2)).unwrap();
+        assert_eq!(decoded.phase, Phase::RetryStarting);
+        let (recovery, mode) = History::begin(Some(decoded), u16::MAX).unwrap();
+        assert_eq!(mode, BootMode::Recovery);
+        assert_eq!(recovery.failed_starts, 3);
+        let retry = recovery.authorize_retry().unwrap();
+        assert_eq!(
+            History::begin(Some(retry), u16::MAX).unwrap().1,
+            BootMode::Retry
+        );
+
+        let fresh = History::decode(&legacy_start(0, 2)).unwrap();
+        assert_eq!(fresh.phase, Phase::Starting);
+        assert_eq!(
+            History::begin(Some(fresh), u16::MAX).unwrap().1,
+            BootMode::Normal
+        );
+        // V1 had no authorized retries, so its starting state is unambiguous.
+        let old = History::decode(&legacy_start(2, 1)).unwrap();
+        assert_eq!(old.phase, Phase::Starting);
+        assert_eq!(
+            History::begin(Some(old), u16::MAX).unwrap().1,
+            BootMode::Normal
+        );
     }
 
     #[test]
