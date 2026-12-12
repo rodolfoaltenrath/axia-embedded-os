@@ -443,6 +443,70 @@ fn main() -> ! {
             panic!("task deadlines did not complete across WFI");
         }
         hprintln!("AXIA: task and telemetry deadlines across WFI OK");
+
+        // QEMU-only digital input experiment. The signal is synthetic; the
+        // platform must still arrange real interrupt/polling coverage and
+        // reread the input when the debounce deadline is reached.
+        use axia_hal::button::{Debouncer, State as ButtonState};
+        let mut button = Debouncer::new(5);
+        let mut button_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+        let before_wfi = platform.wfi_count;
+        let now = platform.monotonic_ms().expect("button clock");
+        if button.sample(Some(now), Some(false)) != Ok(ButtonState::Unknown) {
+            panic!("button initial state");
+        }
+        let mut released = false;
+        for _ in 0..1000 {
+            let deadline = button.next_deadline().expect("button deadline");
+            let step = button_kernel
+                .drive_once_until(&mut platform, deadline)
+                .expect("button wait");
+            if deadline.is_none() || !step.waited || platform.last_wait_deadline != deadline {
+                panic!("button deadline was not passed to wait");
+            }
+            let now = platform.monotonic_ms().expect("button clock");
+            if button.sample(Some(now), Some(false)) == Ok(ButtonState::Released) {
+                released = true;
+                break;
+            }
+        }
+        if !released || button.next_deadline() != Ok(None) {
+            panic!("button release did not stabilize");
+        }
+        let now = platform.monotonic_ms().expect("button clock");
+        if button.sample(Some(now), Some(true)) != Ok(ButtonState::Released) {
+            panic!("button press was accepted early");
+        }
+        let mut pressed = false;
+        for _ in 0..1000 {
+            let deadline = button.next_deadline().expect("button deadline");
+            let step = button_kernel
+                .drive_once_until(&mut platform, deadline)
+                .expect("button wait");
+            if deadline.is_none() || !step.waited || platform.last_wait_deadline != deadline {
+                panic!("button deadline was not passed to wait");
+            }
+            let now = platform.monotonic_ms().expect("button clock");
+            if button.sample(Some(now), Some(true)) == Ok(ButtonState::Pressed) {
+                pressed = true;
+                break;
+            }
+        }
+        if !pressed || platform.wfi_count <= before_wfi {
+            panic!("button press did not stabilize across WFI");
+        }
+        cortex_m::interrupt::free(|cs| {
+            TEST_INPUTS
+                .borrow(cs)
+                .borrow_mut()
+                .push(Input::Next)
+                .unwrap()
+        });
+        let delivered = button_kernel.run_once(&mut platform).expect("button input");
+        if delivered.inputs != 1 || button_kernel.screen() != axia_ui::Screen::Engine {
+            panic!("button input was not delivered");
+        }
+        hprintln!("AXIA: debounced input deadline across WFI OK");
         peripherals.SYST.disable_counter();
         peripherals.SYST.disable_interrupt();
         TEST_CLOCK_MODE.store(false, Ordering::Release);
