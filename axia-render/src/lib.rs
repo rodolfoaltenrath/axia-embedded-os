@@ -220,6 +220,9 @@ impl<'a> Framebuffer<'a> {
             return;
         }
         let r = self.clip.intersect(rect);
+        if r.w == 0 || r.h == 0 {
+            return;
+        }
         for y in r.y..r.y + r.h as i32 {
             for x in r.x..r.x + r.w as i32 {
                 self.blend_pixel(x, y, c, alpha);
@@ -278,6 +281,9 @@ impl<'a> Framebuffer<'a> {
 
     fn rounded(&mut self, rect: Rect, radius: u32, thickness: Option<u32>, color: Color) {
         let clipped = self.clip.intersect(rect);
+        if clipped.w == 0 || clipped.h == 0 {
+            return;
+        }
         let left = i64::from(rect.x);
         let top = i64::from(rect.y);
         let right = left + i64::from(rect.w);
@@ -335,6 +341,9 @@ impl<'a> Framebuffer<'a> {
             return Err(MaskError::BufferTooSmall);
         }
         let region = self.clip.intersect(Rect::new(x, y, width, height));
+        if region.w == 0 || region.h == 0 {
+            return Ok(());
+        }
         let start_x = i64::from(region.x);
         let start_y = i64::from(region.y);
         for py in start_y..start_y + i64::from(region.h) {
@@ -408,6 +417,9 @@ impl<'a> Framebuffer<'a> {
             (i64::from(cx) + radius).min(i64::from(self.clip.x) + i64::from(self.clip.w) - 1);
         let bottom =
             (i64::from(cy) + radius).min(i64::from(self.clip.y) + i64::from(self.clip.h) - 1);
+        if left > right || top > bottom {
+            return;
+        }
         let square = i128::from(radius) * i128::from(radius);
         for y in top..=bottom {
             for x in left..=right {
@@ -424,6 +436,25 @@ impl<'a> Framebuffer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_framebuffer_clips_large_shapes_without_scanning_rows() {
+        let mut bytes = [];
+        let mut fb =
+            Framebuffer::new(&mut bytes, 0, i32::MAX as u32, 0, PixelFormat::Rgb565).unwrap();
+        let rect = Rect::new(0, 0, 1, i32::MAX as u32);
+        fb.blend_fill(rect, Color(1, 2, 3), 128);
+        fb.fill_rounded(rect, 1, Color(1, 2, 3));
+        fb.stroke_rounded(rect, 1, 1, Color(1, 2, 3));
+        assert_eq!(
+            fb.blit_mask(0, 0, (1, 1), 1, &[128], Color(1, 2, 3)),
+            Ok(())
+        );
+        assert_eq!(
+            fb.blit_mask(0, 0, (1, 1), 1, &[], Color(1, 2, 3)),
+            Err(MaskError::BufferTooSmall)
+        );
+    }
 
     #[test]
     fn fill_matches_pixel_reference_with_clipping_and_padding() {

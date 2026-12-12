@@ -9,7 +9,7 @@ pub struct FileSlots {
     directory: PathBuf,
     // Keep the OS lock alive until the backend is dropped. The lock file is
     // deliberately retained on disk so it cannot be replaced between users.
-    _lock: File,
+    lock: File,
     pending: Option<File>,
     // Failed writes/syncs may have modified either slot. A later successful
     // sync must cover every write since the last confirmed sync.
@@ -34,7 +34,7 @@ impl FileSlots {
         })?;
         Ok(Self {
             directory: directory.to_owned(),
-            _lock: lock,
+            lock,
             pending: None,
             dirty: [false; 2],
         })
@@ -46,6 +46,16 @@ impl FileSlots {
             1 => Ok(self.directory.join("trip-1.axtr")),
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid slot")),
         }
+    }
+}
+
+impl Drop for FileSlots {
+    fn drop(&mut self) {
+        // A child created concurrently on Unix can briefly inherit the open
+        // file description before exec closes it. Explicitly unlock so that
+        // such an inherited descriptor does not prolong this backend's lock.
+        // Closing the file still provides the fallback if unlocking fails.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -363,6 +373,27 @@ mod tests {
         } else {
             assert!(result.is_ok());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_store_releases_lock_even_if_descriptor_is_duplicated() {
+        let directory = TestDirectory::new();
+        let store = FileSlots::open(&directory.0).unwrap();
+        let inherited = store.lock.try_clone().unwrap();
+        assert!(matches!(
+            FileSlots::open(&directory.0),
+            Err(ref error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(store);
+        let reopened = FileSlots::open(&directory.0).unwrap();
+        drop(inherited);
+        assert!(matches!(
+            FileSlots::open(&directory.0),
+            Err(ref error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(reopened);
+        assert!(FileSlots::open(&directory.0).is_ok());
     }
 
     #[test]
