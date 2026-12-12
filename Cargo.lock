@@ -91,6 +91,7 @@ dependencies = [
  "axia-telemetry",
  "axia-ui",
  "chrono",
+ "libc",
  "minifb",
  "windows-sys",
 ]

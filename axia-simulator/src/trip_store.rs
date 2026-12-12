@@ -96,6 +96,56 @@ impl FileSlots {
         }
         Ok(())
     }
+
+    /// Check the opened object before reading, truncating or syncing it. On
+    /// Unix NOFOLLOW protects the last path component and NONBLOCK prevents a
+    /// FIFO substituted during opening from blocking the caller.
+    fn open_checked(path: &Path, write: bool, create: bool) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(!write).write(write).create(create);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint slot is not a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkpoint slot has multiple hard links",
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            };
+            let mut information = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: the owned file handle and output buffer remain valid.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if information.nNumberOfLinks != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkpoint slot has multiple hard links or an unknown link count",
+                ));
+            }
+        }
+        Ok(file)
+    }
 }
 
 impl Drop for FileSlots {
@@ -114,7 +164,7 @@ impl Slots for FileSlots {
     fn read(&mut self, slot: usize, data: &mut [u8; RECORD_SIZE]) -> io::Result<()> {
         let path = self.path(slot)?;
         Self::validate_slot(&path)?;
-        let mut file = match File::open(path) {
+        let mut file = match Self::open_checked(&path, false, false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 *data = [0xff; RECORD_SIZE];
@@ -149,13 +199,10 @@ impl Slots for FileSlots {
         // required by the checkpoint protocol even when targeting the other.
         Self::validate_slot(&self.path(1 - slot)?)?;
         Self::validate_slot(&path)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-        // Opening with truncate can modify the slot even if write_all fails.
+        let mut file = Self::open_checked(&path, true, true)?;
+        // Truncation or writing can modify the slot even when an error occurs.
         self.dirty[slot] = true;
+        file.set_len(0)?;
         file.write_all(data)?;
         self.pending = Some(file);
         Ok(())
@@ -170,11 +217,7 @@ impl Slots for FileSlots {
         for slot in 0..2 {
             if self.dirty[slot] {
                 Self::validate_slot(&self.path(slot)?)?;
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(self.path(slot)?)?
-                    .sync_all()?;
+                Self::open_checked(&self.path(slot)?, true, false)?.sync_all()?;
             }
         }
         #[cfg(unix)]
@@ -212,6 +255,41 @@ mod tests {
             }
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_slot_rejects_substituted_links_and_fifo_before_truncation() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let directory = TestDirectory::new();
+        let slot = directory.0.join("trip-0.axtr");
+        let other = directory.0.join("trip-1.axtr");
+        fs::write(&slot, b"original").unwrap();
+        fs::write(&other, b"preserve").unwrap();
+
+        // Simulate replacement after the path check but before opening.
+        FileSlots::validate_slot(&slot).unwrap();
+        fs::remove_file(&slot).unwrap();
+        symlink(&other, &slot).unwrap();
+        assert!(FileSlots::open_checked(&slot, true, true).is_err());
+        assert!(FileSlots::open_checked(&slot, false, false).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"preserve");
+
+        fs::remove_file(&slot).unwrap();
+        fs::hard_link(&other, &slot).unwrap();
+        assert!(FileSlots::open_checked(&slot, true, true).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"preserve");
+
+        fs::remove_file(&slot).unwrap();
+        let fifo = CString::new(slot.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo is a valid, NUL-terminated path in our test directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(FileSlots::open_checked(&slot, false, false).is_err());
+        assert!(FileSlots::open_checked(&slot, true, true).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"preserve");
     }
 
     #[test]
