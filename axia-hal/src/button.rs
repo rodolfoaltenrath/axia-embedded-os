@@ -11,6 +11,14 @@ pub enum State {
     Pressed,
 }
 
+/// A confirmed change, or loss of an already confirmed press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Pressed,
+    Released,
+    Cancelled,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     ClockUnavailable,
@@ -49,6 +57,27 @@ impl Debouncer {
             return Err(fault);
         }
         Ok(self.candidate.map(|(_, deadline)| deadline))
+    }
+
+    /// Sample and report a change at most once. Establishing the initial
+    /// released state produces no change. Loss of a confirmed press produces
+    /// `Cancelled`, never `Released`. Clock faults return an error instead of
+    /// a change; the caller must cancel any active interaction on error.
+    /// Delivery and overflow handling remain the caller's responsibility.
+    pub fn sample_change(
+        &mut self,
+        now_ms: Option<u64>,
+        raw_pressed: Option<bool>,
+    ) -> Result<(State, Option<Change>), Fault> {
+        let previous = self.state;
+        let state = self.sample(now_ms, raw_pressed)?;
+        let change = match (previous, state) {
+            (State::Released, State::Pressed) => Some(Change::Pressed),
+            (State::Pressed, State::Released) => Some(Change::Released),
+            (State::Pressed, State::Unknown) => Some(Change::Cancelled),
+            _ => None,
+        };
+        Ok((state, change))
     }
 
     /// Sample the current input. `None` means the pin state is unavailable and
@@ -116,6 +145,105 @@ impl Debouncer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_are_single_shot_and_loss_cancels_a_press() {
+        let mut button = Debouncer::new(2);
+        assert_eq!(
+            button.sample_change(Some(0), Some(false)),
+            Ok((State::Unknown, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(2), Some(false)),
+            Ok((State::Released, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(3), Some(true)),
+            Ok((State::Released, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(5), Some(true)),
+            Ok((State::Pressed, Some(Change::Pressed)))
+        );
+        assert_eq!(
+            button.sample_change(Some(6), Some(true)),
+            Ok((State::Pressed, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(7), Some(false)),
+            Ok((State::Pressed, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(8), Some(true)),
+            Ok((State::Pressed, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(9), None),
+            Ok((State::Unknown, Some(Change::Cancelled)))
+        );
+        assert_eq!(
+            button.sample_change(Some(10), None),
+            Ok((State::Unknown, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(11), Some(true)),
+            Ok((State::Unknown, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(12), Some(false)),
+            Ok((State::Unknown, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(14), Some(false)),
+            Ok((State::Released, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(15), Some(true)),
+            Ok((State::Released, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(17), Some(true)),
+            Ok((State::Pressed, Some(Change::Pressed)))
+        );
+        assert_eq!(
+            button.sample_change(Some(18), Some(false)),
+            Ok((State::Pressed, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(20), Some(false)),
+            Ok((State::Released, Some(Change::Released)))
+        );
+        assert_eq!(
+            button.sample_change(Some(21), Some(false)),
+            Ok((State::Released, None))
+        );
+        assert_eq!(
+            button.sample_change(None, None),
+            Err(Fault::ClockUnavailable)
+        );
+        assert_eq!(
+            button.sample_change(Some(22), Some(false)),
+            Err(Fault::ClockUnavailable)
+        );
+    }
+
+    #[test]
+    fn clock_failure_while_pressed_is_an_error_not_a_release() {
+        let mut button = Debouncer::new(0);
+        assert_eq!(
+            button.sample_change(Some(10), Some(false)),
+            Ok((State::Released, None))
+        );
+        assert_eq!(
+            button.sample_change(Some(10), Some(true)),
+            Ok((State::Pressed, Some(Change::Pressed)))
+        );
+        assert_eq!(
+            button.sample_change(Some(9), Some(false)),
+            Err(Fault::ClockWentBackwards)
+        );
+        assert_eq!(button.next_deadline(), Err(Fault::ClockWentBackwards));
+    }
 
     #[test]
     fn requires_release_and_filters_press_and_release_bounces() {

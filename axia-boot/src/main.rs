@@ -447,7 +447,7 @@ fn main() -> ! {
         // QEMU-only digital input experiment. The signal is synthetic; the
         // platform must still arrange real interrupt/polling coverage and
         // reread the input when the debounce deadline is reached.
-        use axia_hal::button::{Debouncer, State as ButtonState};
+        use axia_hal::button::{Change as ButtonChange, Debouncer, State as ButtonState};
         let mut button = Debouncer::new(5);
         let mut button_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
         let before_wfi = platform.wfi_count;
@@ -487,13 +487,19 @@ fn main() -> ! {
                 panic!("button deadline was not passed to wait");
             }
             let now = platform.monotonic_ms().expect("button clock");
-            if button.sample(Some(now), Some(true)) == Ok(ButtonState::Pressed) {
+            if button.sample_change(Some(now), Some(true))
+                == Ok((ButtonState::Pressed, Some(ButtonChange::Pressed)))
+            {
                 pressed = true;
                 break;
             }
         }
         if !pressed || platform.wfi_count <= before_wfi {
             panic!("button press did not stabilize across WFI");
+        }
+        let now = platform.monotonic_ms().expect("button clock");
+        if button.sample_change(Some(now), Some(true)) != Ok((ButtonState::Pressed, None)) {
+            panic!("held button repeated its press");
         }
         cortex_m::interrupt::free(|cs| {
             TEST_INPUTS
