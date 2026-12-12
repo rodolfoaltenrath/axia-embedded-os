@@ -108,6 +108,8 @@ rustc --edition 2021 -D warnings scripts/qemu-required-speed-smoke.rs -o /tmp/ax
 
 Compile antes a imagem `qemu-display-probe`, como na prova gráfica. O teste usa sockets Unix e QEMU no host; não define quais campos são obrigatórios no GP-430.
 
+A mesma prova em Rust também ativa o contraste reforçado, reduz o viewport, navega para a tela de motor e retorna. Ela compara capturas integrais para confirmar o retorno à tela anterior e a restauração do viewport e contraste. As comparações usam dados estáticos sintéticos e não comprovam legibilidade no display físico.
+
 Na variante persistente, a prova também alterna o viewport enquanto uma confirmação de armazenamento está retida, antes de continuar a navegação e o reset. Isso verifica que essas ações são processadas durante a espera cooperativa, sem estabelecer um limite de latência no hardware real.
 
 Para verificar sem janela, execute `python3 scripts/qemu-raspi-display-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display`; o teste envia comandos seriais e usa o monitor do QEMU para capturar e comparar as telas e os temas. Passe `--save arquivo.ppm` para guardar a tela inicial sem sobrescrever outro arquivo. No Windows com QEMU e Python no WSL, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-raspi-display-smoke.ps1 -Distribution FedoraLinux-44`; omita `-Distribution` para usar a distribuição padrão.

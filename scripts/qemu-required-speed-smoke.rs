@@ -80,9 +80,9 @@ fn prompt(stream: &mut UnixStream) -> Result<()> {
     }
     Ok(())
 }
-fn title_brightness(guest: &mut Guest, monitor: &mut UnixStream) -> Result<u64> {
+fn capture_frame(guest: &mut Guest, monitor: &mut UnixStream) -> Result<Vec<u8>> {
     guest.check()?;
-    let path = guest.dir.join("contrast.ppm");
+    let path = guest.dir.join("screen.ppm");
     writeln!(monitor, "screendump {}", path.display())?;
     prompt(monitor)?;
     let bytes = fs::read(path)?;
@@ -97,13 +97,36 @@ fn title_brightness(guest: &mut Guest, monitor: &mut UnixStream) -> Result<u64> 
     if pixels.len() != 480 * 272 * 3 {
         return Err("captura incompleta".into());
     }
+    Ok(pixels.to_vec())
+}
+fn wait_frame(
+    guest: &mut Guest,
+    monitor: &mut UnixStream,
+    predicate: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pixels = capture_frame(guest, monitor)?;
+        if predicate(&pixels) {
+            return Ok(pixels);
+        }
+        if Instant::now() >= deadline {
+            return Err("framebuffer não alcançou o estado esperado".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+fn title_sum(pixels: &[u8]) -> u64 {
     let mut sum = 0u64;
     for y in 84..101 {
         for &byte in &pixels[(y * 480 + 15) * 3..(y * 480 + 160) * 3] {
             sum += u64::from(byte);
         }
     }
-    Ok(sum)
+    sum
+}
+fn title_brightness(guest: &mut Guest, monitor: &mut UnixStream) -> Result<u64> {
+    Ok(title_sum(&capture_frame(guest, monitor)?))
 }
 fn wait_title(
     guest: &mut Guest,
@@ -124,24 +147,9 @@ fn wait_title(
     }
 }
 fn status_color(guest: &mut Guest, monitor: &mut UnixStream, red: bool) -> Result<()> {
-    let path = guest.dir.join("screen.ppm");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        guest.check()?;
-        write!(monitor, "screendump {}\n", path.display())?;
-        prompt(monitor)?;
-        let bytes = fs::read(&path)?;
-        let mut lines = bytes.splitn(4, |&byte| byte == b'\n');
-        if lines.next() != Some(&b"P6"[..])
-            || lines.next() != Some(&b"480 272"[..])
-            || lines.next() != Some(&b"255"[..])
-        {
-            return Err("captura de framebuffer inesperada".into());
-        }
-        let pixels = lines.next().ok_or("captura incompleta")?;
-        if pixels.len() != 480 * 272 * 3 {
-            return Err("captura incompleta".into());
-        }
+        let pixels = capture_frame(guest, monitor)?;
         let offset = (214 * 480 + 16) * 3;
         let (r, g, b) = (
             pixels[offset] as u16,
@@ -207,13 +215,46 @@ fn main() -> Result<()> {
     let mut serial = connect(&serial_path, &mut guest)?;
     let mut monitor = connect(&monitor_path, &mut guest)?;
     prompt(&mut monitor)?;
+    guest.wait_marker("AXIA: QEMU startup confirmed\n", 0)?;
+    let marker_offset = (71 * 480 + 14) * 3;
+    let baseline = wait_frame(&mut guest, &mut monitor, |pixels| {
+        pixels[marker_offset] > 150
+            && u16::from(pixels[marker_offset]) > u16::from(pixels[marker_offset + 1]) * 2
+    })?;
+    let home = "AXIA: QEMU screen home\n";
+    let engine = "AXIA: QEMU screen engine\n";
+    let mut count = guest.check()?.matches(home).count();
+    serial.write_all(b"k")?;
+    guest.wait_marker(home, count)?;
+    let high = wait_frame(&mut guest, &mut monitor, |pixels| {
+        title_sum(pixels) > title_sum(&baseline)
+    })?;
+    serial.write_all(b"v")?;
+    guest.wait_marker("AXIA: QEMU viewport inset\n", 0)?;
+    let inset = wait_frame(&mut guest, &mut monitor, |pixels| {
+        pixels[marker_offset..marker_offset + 3] == [0, 0, 0] && pixels != high
+    })?;
+    let engine_count = guest.check()?.matches(engine).count();
+    serial.write_all(b"2")?;
+    guest.wait_marker(engine, engine_count)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels != inset)?;
+    count = guest.check()?.matches(home).count();
+    serial.write_all(b"1")?;
+    guest.wait_marker(home, count)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels == inset)?;
+    serial.write_all(b"v")?;
+    guest.wait_marker("AXIA: QEMU viewport full\n", 0)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels == high)?;
+    count = guest.check()?.matches(home).count();
+    serial.write_all(b"k")?;
+    guest.wait_marker(home, count)?;
+    wait_frame(&mut guest, &mut monitor, |pixels| pixels == baseline)?;
     serial.write_all(b"l")?;
     guest.wait_marker("AXIA: QEMU live telemetry enabled\n", 0)?;
     guest.wait_marker("AXIA: QEMU telemetry update\n", 0)?;
     status_color(&mut guest, &mut monitor, false)?;
     let day = title_brightness(&mut guest, &mut monitor)?;
-    let home = "AXIA: QEMU screen home\n";
-    let mut count = guest.check()?.matches(home).count();
+    count = guest.check()?.matches(home).count();
     serial.write_all(b"n")?;
     guest.wait_marker(home, count)?;
     let night = wait_title(&mut guest, &mut monitor, day, std::cmp::Ordering::Less)?;
@@ -236,8 +277,9 @@ fn main() -> Result<()> {
         0,
     )?;
     status_color(&mut guest, &mut monitor, true)?;
+    let previous_engine = guest.check()?.matches(engine).count();
     serial.write_all(b"2")?;
-    guest.wait_marker("AXIA: QEMU screen engine\n", 0)?;
+    guest.wait_marker(engine, previous_engine)?;
     let previous_home = guest.check()?.matches(home).count();
     serial.write_all(b"1")?;
     guest.wait_marker(home, previous_home)?;
@@ -262,6 +304,8 @@ fn main() -> Result<()> {
     guest.wait_marker("AXIA: QEMU screen home\n", home_count)?;
     guest.wait_marker("AXIA: QEMU telemetry update\n", telemetry_count)?;
     status_color(&mut guest, &mut monitor, true)?;
-    println!("AXIA: contrast, required speed recovery and persistent input loss warning OK");
+    println!(
+        "AXIA: viewport, contrast, required speed recovery and persistent input loss warning OK"
+    );
     Ok(())
 }
