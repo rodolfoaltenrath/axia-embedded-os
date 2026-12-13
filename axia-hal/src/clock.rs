@@ -13,6 +13,15 @@ pub enum ClockError {
     Faulted,
 }
 
+/// A platform cannot safely schedule the next sample with the requested interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduleError {
+    NotStarted,
+    Faulted,
+    InvalidInterval,
+    DeadlineOverflow,
+}
+
 /// Pure arithmetic only: no timer registers, interrupts or synchronization.
 /// After an error, the clock remains faulted. Creating a replacement starts a
 /// new epoch; consumers must be reset or otherwise explicitly resynchronized.
@@ -54,6 +63,27 @@ impl CounterClock {
     /// account for clock tolerances, phase, interrupt latency and missed wraps.
     pub const fn max_sample_interval_ms(&self) -> u64 {
         (self.max_step as u64 * 1_000) / self.frequency_hz as u64
+    }
+
+    /// Deadline in this clock's epoch, based on its last accepted sample.
+    /// The interval must be positive and no larger than the nominal whole-ms
+    /// bound. The platform must choose a margin for latency and clock tolerance,
+    /// program a real wakeup, and sample again by the deadline. A zero bound
+    /// requires a finer-resolution mechanism; an unrepresentable deadline must
+    /// not be treated as permission to sleep indefinitely.
+    pub fn next_sample_deadline_ms(&self, interval_ms: u64) -> Result<u64, ScheduleError> {
+        if self.faulted {
+            return Err(ScheduleError::Faulted);
+        }
+        if self.previous.is_none() {
+            return Err(ScheduleError::NotStarted);
+        }
+        if interval_ms == 0 || interval_ms > self.max_sample_interval_ms() {
+            return Err(ScheduleError::InvalidInterval);
+        }
+        self.millis
+            .checked_add(interval_ms)
+            .ok_or(ScheduleError::DeadlineOverflow)
     }
 
     /// Permanently invalidate this instance when the platform detects an
@@ -164,6 +194,43 @@ mod tests {
                 .unwrap()
                 .max_sample_interval_ms(),
             2_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn sample_deadline_follows_last_read_and_fails_closed() {
+        let mut clock = CounterClock::new(8, 3_000, 100).unwrap();
+        assert_eq!(
+            clock.next_sample_deadline_ms(10),
+            Err(ScheduleError::NotStarted)
+        );
+        assert_eq!(clock.sample(250), Ok(0));
+        assert_eq!(
+            clock.next_sample_deadline_ms(0),
+            Err(ScheduleError::InvalidInterval)
+        );
+        assert_eq!(
+            clock.next_sample_deadline_ms(34),
+            Err(ScheduleError::InvalidInterval)
+        );
+        assert_eq!(clock.next_sample_deadline_ms(10), Ok(10));
+        assert_eq!(clock.sample(6), Ok(4));
+        assert_eq!(clock.next_sample_deadline_ms(10), Ok(14));
+        clock.millis = u64::MAX - 3;
+        assert_eq!(
+            clock.next_sample_deadline_ms(4),
+            Err(ScheduleError::DeadlineOverflow)
+        );
+        clock.mark_unavailable();
+        assert_eq!(
+            clock.next_sample_deadline_ms(10),
+            Err(ScheduleError::Faulted)
+        );
+        let mut fast = CounterClock::new(32, u32::MAX, 1).unwrap();
+        fast.sample(0).unwrap();
+        assert_eq!(
+            fast.next_sample_deadline_ms(1),
+            Err(ScheduleError::InvalidInterval)
         );
     }
 

@@ -585,6 +585,27 @@ fn main() -> ! {
             panic!("periodic deadline never expired");
         }
 
+        // The test clock is offset by 200 ms in this platform. Give the
+        // kernel a shorter sampling deadline even when telemetry is expired.
+        let refresh_deadline = platform
+            .test_clock
+            .as_ref()
+            .unwrap()
+            .next_sample_deadline_ms(5)
+            .unwrap()
+            .checked_add(200)
+            .unwrap();
+        let refresh_wait = kernel
+            .drive_once_until(&mut platform, Some(refresh_deadline))
+            .expect("counter refresh wait");
+        if !refresh_wait.waited
+            || refresh_wait.iteration.next_telemetry_deadline_ms.is_some()
+            || platform.last_wait_deadline != Some(refresh_deadline)
+        {
+            panic!("counter sampling deadline");
+        }
+        hprintln!("AXIA: Cortex-M3 counter refresh deadline OK");
+
         // Exercise the same WFI path with both kernel freshness and external
         // task deadlines. SysTick is still only a logical, interrupt-counted
         // clock; this verifies coordination, not real-time accuracy.
