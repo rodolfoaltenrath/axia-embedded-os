@@ -1234,6 +1234,149 @@ mod tests {
         }
     }
     #[test]
+    fn partial_damage_matches_clean_frames_across_scaled_viewports() {
+        const WIDTH: usize = 480;
+        const HEIGHT: usize = 272;
+        let changes: [fn(&mut Telemetry); 14] = [
+            |d| d.speed = Reading::valid(u16::MAX),
+            |d| d.rpm = Reading::valid(6_500),
+            |d| d.engine_temp = Reading::valid(115),
+            |d| d.voltage_tenths = Reading::valid(137),
+            |d| d.outside_temp = Reading::valid(-12),
+            |d| d.distance_tenths = Reading::valid(4_289),
+            |d| d.elapsed_seconds = Reading::valid(12_345),
+            |d| d.average_tenths = Reading::valid(732),
+            |d| {
+                d.day = 13;
+                d.month = 12;
+                d.year = 2026;
+                d.hour = 23;
+                d.minute = 59;
+                d.clock_quality = Quality::Valid;
+            },
+            |d| d.status = Status::Warning,
+            |d| {
+                d.speed.quality = Quality::Stale;
+                d.rpm.quality = Quality::Stale;
+                d.engine_temp.quality = Quality::Stale;
+                d.voltage_tenths.quality = Quality::Stale;
+                d.outside_temp.quality = Quality::Stale;
+                d.distance_tenths.quality = Quality::Stale;
+                d.elapsed_seconds.quality = Quality::Stale;
+                d.average_tenths.quality = Quality::Stale;
+                d.clock_quality = Quality::Stale;
+            },
+            |d| {
+                d.speed.quality = Quality::Invalid;
+                d.rpm.quality = Quality::Invalid;
+                d.engine_temp.quality = Quality::Invalid;
+                d.voltage_tenths.quality = Quality::Invalid;
+                d.outside_temp.quality = Quality::Invalid;
+                d.distance_tenths.quality = Quality::Invalid;
+                d.elapsed_seconds.quality = Quality::Invalid;
+                d.average_tenths.quality = Quality::Invalid;
+                d.clock_quality = Quality::Invalid;
+            },
+            |d| *d = Telemetry::default(),
+            |d| d.status = Status::Normal,
+        ];
+        for format in [PixelFormat::Rgb565, PixelFormat::Xrgb8888] {
+            let bpp = match format {
+                PixelFormat::Rgb565 => 2,
+                PixelFormat::Xrgb8888 => 4,
+            };
+            let stride = WIDTH * bpp + 8;
+            for viewport in [
+                Rect::new(0, 0, 480, 272),
+                Rect::new(48, 27, 384, 218),
+                Rect::new(17, 19, 319, 143),
+                Rect::new(-37, -11, 384, 218),
+            ] {
+                for screen in [Screen::Home, Screen::Engine, Screen::Trip] {
+                    for palette in 0..3 {
+                        let mut actual = std::vec![0xa5; stride * HEIGHT];
+                        let mut expected = actual.clone();
+                        let mut partial = Dashboard::new(viewport);
+                        partial.event(Event::Select(screen));
+                        if palette == 1 {
+                            partial.event(Event::ToggleTheme);
+                        }
+                        if palette == 2 {
+                            partial.event(Event::ToggleContrast);
+                        }
+                        partial.render(
+                            &mut Framebuffer::new(
+                                &mut actual,
+                                WIDTH as u32,
+                                HEIGHT as u32,
+                                stride,
+                                format,
+                            )
+                            .unwrap(),
+                        );
+                        let mut data = Telemetry::default();
+                        for (step, change) in changes.iter().enumerate() {
+                            let before = actual.clone();
+                            change(&mut data);
+                            partial.update(data);
+                            let damage = partial.render_damage(
+                                &mut Framebuffer::new(
+                                    &mut actual,
+                                    WIDTH as u32,
+                                    HEIGHT as u32,
+                                    stride,
+                                    format,
+                                )
+                                .unwrap(),
+                            );
+                            let mut clean = Dashboard::new(viewport);
+                            clean.event(Event::Select(screen));
+                            if palette == 1 {
+                                clean.event(Event::ToggleTheme);
+                            }
+                            if palette == 2 {
+                                clean.event(Event::ToggleContrast);
+                            }
+                            clean.update(data);
+                            clean.render(
+                                &mut Framebuffer::new(
+                                    &mut expected,
+                                    WIDTH as u32,
+                                    HEIGHT as u32,
+                                    stride,
+                                    format,
+                                )
+                                .unwrap(),
+                            );
+                            assert!(actual == expected, "viewport {viewport:?}, screen {screen:?}, palette {palette}, step {step}, bpp {bpp}");
+                            for y in 0..HEIGHT {
+                                for x in 0..WIDTH {
+                                    let offset = y * stride + x * bpp;
+                                    if before[offset..offset + bpp] != actual[offset..offset + bpp]
+                                    {
+                                        let rect = damage.expect("changed pixels require damage");
+                                        assert!(
+                                            x as i64 >= i64::from(rect.x)
+                                                && (x as i64)
+                                                    < i64::from(rect.x) + i64::from(rect.w)
+                                                && y as i64 >= i64::from(rect.y)
+                                                && (y as i64)
+                                                    < i64::from(rect.y) + i64::from(rect.h),
+                                            "changed pixel outside damage: ({x}, {y}), {rect:?}"
+                                        );
+                                    }
+                                }
+                                assert!(actual[y * stride + WIDTH * bpp..(y + 1) * stride]
+                                    .iter()
+                                    .all(|&byte| byte == 0xa5));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn numeric_values_shrink_to_fit_before_using_placeholder() {
         assert_eq!(fitted_size("90", 32, 42), Some(32));
         assert!(fitted_size("100", 32, 42).is_some());
