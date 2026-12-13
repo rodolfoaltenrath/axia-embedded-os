@@ -47,6 +47,10 @@ pub struct Evaluation {
     /// Selected source index per field, or None if no source is eligible.
     pub sources: SourceIndices,
     pub next_deadline_ms: Option<u64>,
+    /// Expiry of the selected speed, independent of other field deadlines.
+    /// None also covers an unrepresentable deadline or no selected speed;
+    /// check `sources.speed` to distinguish availability.
+    pub speed_deadline_ms: Option<u64>,
     /// The clock is absent or went backwards. Every field is unavailable.
     pub clock_error: bool,
 }
@@ -281,10 +285,11 @@ impl<const N: usize> Sources<N> {
             captured_at_ms: CaptureTimes::default(),
         };
         let mut deadline: Option<u64> = None;
+        let mut speed_deadline = None;
         let mut clock_error = core::mem::take(&mut self.pending_clock_error);
         let mut sources = SourceIndices::default();
         macro_rules! select {
-            ($selector:ident, $apply:expr) => {
+            ($selector:ident, $apply:expr $(, $record:expr)?) => {
                 match self.$selector.select(now_ms) {
                     Ok(Selection::Reading {
                         source,
@@ -294,6 +299,7 @@ impl<const N: usize> Sources<N> {
                     }) => {
                         sources.$selector = Some(source);
                         $apply(&mut sample, reading);
+                        $( $record(deadline_ms); )?
                         if let Some(next) = deadline_ms {
                             deadline = Some(deadline.map_or(next, |old| old.min(next)));
                         }
@@ -311,7 +317,14 @@ impl<const N: usize> Sources<N> {
                 });
             };
         }
-        field!(speed);
+        select!(
+            speed,
+            |sample: &mut Sample, reading: Timed<_>| {
+                sample.data.speed = reading.value;
+                sample.captured_at_ms.speed = Some(reading.captured_at_ms);
+            },
+            |value| speed_deadline = value
+        );
         field!(rpm);
         field!(engine_temp);
         field!(voltage_tenths);
@@ -352,6 +365,7 @@ impl<const N: usize> Sources<N> {
                 },
                 sources: SourceIndices::default(),
                 next_deadline_ms: None,
+                speed_deadline_ms: None,
                 clock_error: true,
             };
         }
@@ -359,6 +373,7 @@ impl<const N: usize> Sources<N> {
             sample,
             sources,
             next_deadline_ms: deadline,
+            speed_deadline_ms: speed_deadline,
             clock_error: false,
         }
     }
@@ -390,6 +405,89 @@ mod tests {
             }),
             ..Update::default()
         }
+    }
+
+    #[test]
+    fn speed_deadline_is_independent_and_follows_failover_and_clock_faults() {
+        let mut timeouts = SourceTimeouts::uniform([10, 20]);
+        timeouts.rpm = [3, 20];
+        let mut sources = Sources::new(timeouts);
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: speed(60, 0).speed,
+                    rpm: Some(Timed {
+                        value: Reading::valid(2000),
+                        captured_at_ms: 0,
+                    }),
+                    ..Update::default()
+                },
+                Some(0),
+            )
+            .unwrap();
+        sources.observe(1, speed(50, 1), Some(1)).unwrap();
+        let selected = sources.evaluate(Some(1));
+        assert_eq!(selected.sources.speed, Some(0));
+        assert_eq!(selected.next_deadline_ms, Some(3));
+        assert_eq!(selected.speed_deadline_ms, Some(10));
+        let fallback = sources.evaluate(Some(10));
+        assert_eq!(fallback.sources.speed, Some(1));
+        assert_eq!(fallback.speed_deadline_ms, Some(21));
+        assert_eq!(sources.evaluate(Some(21)).speed_deadline_ms, None);
+        assert_eq!(sources.evaluate(None).speed_deadline_ms, None);
+
+        let mut near_limit = Sources::new(SourceTimeouts::uniform([10]));
+        near_limit
+            .observe(0, speed(1, u64::MAX - 2), Some(u64::MAX - 2))
+            .unwrap();
+        let selected = near_limit.evaluate(Some(u64::MAX - 1));
+        assert_eq!(selected.sources.speed, Some(0));
+        assert_eq!(selected.speed_deadline_ms, None);
+    }
+
+    #[test]
+    fn selected_speed_deadline_prevents_trip_from_bridging_a_missed_expiry() {
+        use crate::trip::Trip;
+        let mut timeouts = SourceTimeouts::uniform([1_000]);
+        timeouts.rpm = [100];
+        let mut sources = Sources::new(timeouts);
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: speed(36, 0).speed,
+                    rpm: Some(Timed {
+                        value: Reading::valid(2_000),
+                        captured_at_ms: 0,
+                    }),
+                    ..Update::default()
+                },
+                Some(0),
+            )
+            .unwrap();
+        let selected = sources.evaluate(Some(0));
+        let mut trip = Trip::new(10_000);
+        trip.observe_until(0, selected.sample.data.speed, selected.speed_deadline_ms)
+            .unwrap();
+        // An unrelated field expires first and must not truncate speed validity.
+        let selected = sources.evaluate(Some(500));
+        trip.observe_until(500, selected.sample.data.speed, selected.speed_deadline_ms)
+            .unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 5_000);
+        assert!(trip.snapshot().complete);
+        // A new reading cannot retroactively fill an unobserved expiry.
+        sources.observe(0, speed(36, 1_500), Some(1_500)).unwrap();
+        let selected = sources.evaluate(Some(1_500));
+        trip.observe_until(
+            1_500,
+            selected.sample.data.speed,
+            selected.speed_deadline_ms,
+        )
+        .unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 5_000);
+        assert_eq!(trip.snapshot().elapsed_ms, 1_500);
+        assert!(!trip.snapshot().complete);
     }
 
     #[test]

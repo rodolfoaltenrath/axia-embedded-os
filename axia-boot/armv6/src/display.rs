@@ -1193,17 +1193,20 @@ extern "C" fn rust_main() -> ! {
     #[cfg(feature = "qemu-display-storage")]
     let mut storage_fault = true;
     let now = clock.sample().expect("QEMU clock").1;
+    let mut sources = Sources::new(SourceTimeouts::uniform([5_000, 5_000]));
+    publish_speeds(&mut sources, sample.speed.value, now, true, true, false);
     #[cfg(not(feature = "qemu-display-storage"))]
-    trip.observe(now, sample.speed)
-        .expect("initial trip sample");
+    {
+        let speed = sources.evaluate(Some(now));
+        trip.observe_until(now, speed.sample.data.speed, speed.speed_deadline_ms)
+            .expect("initial trip sample");
+    }
     if !cfg!(feature = "qemu-display-probe") || cfg!(feature = "qemu-display-storage") {
         let metrics = trip.metrics();
         sample.distance_tenths = metrics.distance_tenths;
         sample.elapsed_seconds = metrics.elapsed_seconds;
         sample.average_tenths = metrics.average_tenths;
     }
-    let mut sources = Sources::new(SourceTimeouts::uniform([5_000, 5_000]));
-    publish_speeds(&mut sources, sample.speed.value, now, true, true, false);
     publish(&mut sources, sample, now);
     let initial = sources.evaluate(Some(now));
     if initial.clock_error {
@@ -1423,11 +1426,11 @@ extern "C" fn rust_main() -> ! {
                 }
                 #[cfg(feature = "qemu-display-storage")]
                 if loader.is_none() {
-                    trip.observe(now, speed.sample.data.speed)
+                    trip.observe_until(now, speed.sample.data.speed, speed.speed_deadline_ms)
                         .expect("trip sample");
                 }
                 #[cfg(not(feature = "qemu-display-storage"))]
-                trip.observe(now, speed.sample.data.speed)
+                trip.observe_until(now, speed.sample.data.speed, speed.speed_deadline_ms)
                     .expect("trip sample");
                 next.status = if platform.primary_speed
                     && platform.backup_speed

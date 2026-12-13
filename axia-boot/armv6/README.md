@@ -97,6 +97,8 @@ O comando `k` alterna a paleta de contraste reforçado. Ela é comum aos modos d
 
 O comando serial `v` alterna o viewport completo e uma prévia com margens. A mudança é aplicada no laço principal após a entrada acordar a bancada; tela, tema e telemetria são preservados. A prova gráfica com `--probe` captura a área reduzida, navega e confirma a restauração da imagem original. Essa geometria é apenas demonstrativa.
 
+A viagem do painel usa também o prazo da velocidade selecionada: se o processamento ultrapassar esse limite, o intervalo sem cobertura não é integrado à distância. Os prazos das fontes são parâmetros sintéticos da bancada.
+
 O painel considera a velocidade obrigatória como política de demonstração, independentemente do estado fornecido pela fonte. A imagem `qemu-display-probe` aceita `g` para suspender e retomar apenas as atualizações sintéticas de velocidade, mantendo a fonte de estado ativa. A prova em Rust abaixo verifica por captura que a expiração provoca alerta mesmo quando o estado recebido é normal, permite navegação e volta ao normal após a recuperação:
 
 Perdas na fila serial ou erros de recepção também ativam o alerta local até o reinício da bancada, mesmo após novas atualizações de telemetria. Os comandos perdidos não são recuperados e o contador não é persistente. A prova injeta uma perda, verifica o alerta e confirma que a navegação continua funcionando. Essa política é limitada à serial emulada do QEMU.
