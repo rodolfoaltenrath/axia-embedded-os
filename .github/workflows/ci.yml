@@ -22,6 +22,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev
       - run: cargo fmt --all -- --check
+      - run: rustfmt --edition 2021 --check scripts/check-reproducible.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-required-speed-smoke.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-legacy-boot-smoke.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-mps2-nmea-smoke.rs
@@ -39,6 +40,11 @@ jobs:
           targets: thumbv7m-none-eabi, armv7a-none-eabi
           components: clippy, llvm-tools
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm
+      - run: rustc --edition 2021 -D warnings --test scripts/check-reproducible.rs -o /tmp/axia-repro-tests
+      - run: /tmp/axia-repro-tests
+      - run: rustc --edition 2021 -D warnings scripts/check-reproducible.rs -o /tmp/axia-check-reproducible
+      - run: /tmp/axia-check-reproducible mps2
+      - run: /tmp/axia-check-reproducible virt
       - run: cargo clippy --locked -p axia-boot --features smoke --target thumbv7m-none-eabi -- -D warnings
       - run: cargo clippy --locked -p axia-boot-virt --features smoke --target armv7a-none-eabi -- -D warnings
       - run: cargo build --locked -p axia-boot --features smoke --target thumbv7m-none-eabi --release
@@ -71,6 +77,8 @@ jobs:
         with:
           components: rust-src, llvm-tools, clippy
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm
+      - run: rustc --edition 2021 -D warnings scripts/check-reproducible.rs -o /tmp/axia-check-reproducible
+      - run: /tmp/axia-check-reproducible armv6
       - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/armv6-none-eabi/release/axia-qemu-armv6
       - run: timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6

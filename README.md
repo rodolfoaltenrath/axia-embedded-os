@@ -51,6 +51,17 @@ O simulador atual lê checkpoints da versão anterior e grava no formato versão
 
 Para verificar: `cargo fmt --all -- --check`, `cargo check --locked --workspace`, `cargo clippy --locked --workspace --all-targets -- -D warnings` e `cargo test --locked --workspace`. O CI configura essas verificações para Linux e Windows; em Linux, a compilação do simulador pode exigir bibliotecas de desenvolvimento do Wayland e `libxkbcommon`. `--locked` impede mudanças automáticas no `Cargo.lock`, mas não fixa o compilador nem garante builds binariamente reproduzíveis.
 
+Para comparar duas compilações isoladas da mesma imagem de teste, execute na raiz do repositório:
+
+```sh
+rustc --edition 2021 -D warnings scripts/check-reproducible.rs -o /tmp/axia-check-reproducible
+/tmp/axia-check-reproducible mps2
+/tmp/axia-check-reproducible virt
+/tmp/axia-check-reproducible armv6
+```
+
+A ferramenta usa diretórios temporários separados, `--locked` e `SOURCE_DATE_EPOCH=0`, compara cada ELF byte a byte e remove os diretórios ao terminar normalmente. As bancadas exigem os alvos e toolchains descritos nos respectivos READMEs; ARMv6 usa nightly com `rust-src`. Os dois builds compartilham código-fonte, máquina, compilador e ambiente: resultados iguais não demonstram reprodutibilidade entre máquinas ou versões. O CI está configurado para executar as três comparações.
+
 No Windows, `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\memory-report.ps1 -Build` compila as três bancadas e apresenta o tamanho de suas seções ELF. É necessário o componente Rust `llvm-tools`, além dos toolchains e alvos descritos nas bancadas. Sem `-Build`, o script analisa as imagens já compiladas.
 
 A arquitetura e limitações estão em [docs/architecture.md](docs/architecture.md); as referências originais estão em `assets/references`. As bibliotecas `axia-render`, `axia-telemetry`, `axia-ui` e `axia-kernel` são `no_std`; a janela é somente uma ferramenta de desenvolvimento. O núcleo também inicializa nas bancadas QEMU [Cortex-M3](axia-boot/README.md) e [ARMv7-A](axia-boot/virt/README.md), com renderização em memória. Ele ainda não inicializa no hardware real; gerenciamento de memória, interrupções e drivers permanecem para etapas futuras.
