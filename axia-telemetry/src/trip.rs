@@ -14,7 +14,7 @@ pub enum TripError {
     ConflictingSample,
     ArithmeticOverflow,
     InvalidState,
-    /// A valid input cannot already be expired at its observation time.
+    /// A valid input was already expired; it was treated as unavailable.
     InvalidSpeedDeadline,
 }
 
@@ -155,8 +155,27 @@ impl Trip {
     /// this exact observation still covers the preceding half-open interval.
     /// `None` means no representable deadline, not proof of unlimited freshness;
     /// the caller must propagate source changes and schedule its own wakeups.
-    /// A valid reading already expired at `now_ms` is rejected without change.
+    /// A valid reading already expired at `now_ms` is recorded as unavailable
+    /// and returns `InvalidSpeedDeadline`. It cannot preserve an old speed or
+    /// hide a later clock regression. Clock and arithmetic errors take precedence.
     pub fn observe_until(
+        &mut self,
+        now_ms: u64,
+        speed_kmh: Reading<u16>,
+        valid_until_ms: Option<u64>,
+    ) -> Result<(), TripError> {
+        if speed_kmh.quality == Quality::Valid
+            && valid_until_ms.is_some_and(|deadline| now_ms >= deadline)
+        {
+            return match self.observe_current(now_ms, Reading::unavailable(speed_kmh.value), None) {
+                Ok(()) | Err(TripError::ConflictingSample) => Err(TripError::InvalidSpeedDeadline),
+                Err(error) => Err(error),
+            };
+        }
+        self.observe_current(now_ms, speed_kmh, valid_until_ms)
+    }
+
+    fn observe_current(
         &mut self,
         now_ms: u64,
         speed_kmh: Reading<u16>,
@@ -174,15 +193,16 @@ impl Trip {
             return Err(TripError::ClockWentBackwards);
         }
         let current_speed = (speed_kmh.quality == Quality::Valid).then_some(speed_kmh.value);
-        if current_speed.is_some() && valid_until_ms.is_some_and(|deadline| now_ms >= deadline) {
-            return Err(TripError::InvalidSpeedDeadline);
-        }
         let current_deadline = current_speed.and(valid_until_ms);
         let Some((previous_ms, previous_speed)) = self.previous else {
             self.previous = Some((now_ms, current_speed));
             self.previous_valid_until = current_deadline;
             if current_speed.is_some() {
                 self.state.started = true;
+            } else if self.state.started {
+                // A restored journey has no anchor yet, but an unavailable
+                // first observation still proves speed coverage was lost.
+                self.state.complete = false;
             }
             return Ok(());
         };
@@ -367,12 +387,20 @@ mod tests {
         let speed = Reading::valid(36);
         let mut trip = Trip::new(10_000);
         trip.observe_until(10, speed, Some(20)).unwrap();
-        let before = trip.snapshot();
         assert_eq!(
             trip.observe_until(15, speed, Some(15)),
             Err(TripError::InvalidSpeedDeadline)
         );
-        assert_eq!(trip.snapshot(), before);
+        assert_eq!(trip.snapshot().elapsed_ms, 5);
+        assert_eq!(trip.snapshot().distance_mm, 0);
+        assert!(!trip.snapshot().complete);
+        trip.observe_until(16, speed, Some(30)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 0);
+        trip.observe_until(17, speed, Some(30)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 10);
+
+        let mut trip = Trip::new(10_000);
+        trip.observe_until(10, speed, Some(20)).unwrap();
         trip.observe_until(10, speed, Some(100)).unwrap();
         trip.observe(10, speed).unwrap();
         trip.observe_until(21, speed, Some(30)).unwrap();
@@ -389,6 +417,90 @@ mod tests {
             backward.observe_until(11, speed, Some(20)),
             Err(TripError::ClockWentBackwards)
         );
+    }
+
+    #[test]
+    fn expired_input_records_time_and_cannot_hide_regression_or_conflict() {
+        let speed = Reading::valid(36);
+        let mut trip = Trip::new(10_000);
+        trip.observe_until(10, speed, Some(100)).unwrap();
+        assert_eq!(
+            trip.observe_until(20, speed, Some(20)),
+            Err(TripError::InvalidSpeedDeadline)
+        );
+        assert_eq!(
+            trip.observe_until(19, speed, Some(30)),
+            Err(TripError::ClockWentBackwards)
+        );
+        assert_eq!(
+            trip.observe_until(21, speed, Some(30)),
+            Err(TripError::ClockWentBackwards)
+        );
+
+        let mut same_tick = Trip::new(10_000);
+        same_tick.observe_until(10, speed, Some(100)).unwrap();
+        assert_eq!(
+            same_tick.observe_until(10, speed, Some(10)),
+            Err(TripError::InvalidSpeedDeadline)
+        );
+        assert!(!same_tick.snapshot().complete);
+        same_tick.observe_until(11, speed, Some(30)).unwrap();
+        assert_eq!(same_tick.snapshot().distance_mm, 0);
+
+        let mut not_started = Trip::new(10_000);
+        assert_eq!(
+            not_started.observe_until(10, speed, Some(9)),
+            Err(TripError::InvalidSpeedDeadline)
+        );
+        assert!(!not_started.snapshot().started);
+        assert_eq!(
+            not_started.observe_until(9, speed, Some(20)),
+            Err(TripError::ClockWentBackwards)
+        );
+    }
+
+    #[test]
+    fn expired_first_observation_invalidates_restored_distance() {
+        let state = TripState {
+            elapsed_ms: 1_000,
+            distance_mm: 1_000,
+            started: true,
+            ..TripState::default()
+        };
+        let mut trip = Trip::restore(state, 1_000, ResumePolicy::Continuous).unwrap();
+        assert_eq!(
+            trip.observe_until(10, Reading::valid(36), Some(10)),
+            Err(TripError::InvalidSpeedDeadline)
+        );
+        assert_eq!(trip.snapshot().distance_mm, state.distance_mm);
+        assert_eq!(trip.snapshot().elapsed_ms, state.elapsed_ms);
+        assert!(!trip.snapshot().complete);
+        assert!(trip.snapshot().elapsed_complete);
+        assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+        trip.observe_until(11, Reading::valid(36), Some(100))
+            .unwrap();
+        assert_eq!(trip.snapshot().distance_mm, state.distance_mm);
+
+        let mut unavailable = Trip::restore(state, 1_000, ResumePolicy::Continuous).unwrap();
+        unavailable.observe(10, Reading::unavailable(0)).unwrap();
+        assert!(!unavailable.snapshot().complete);
+        assert!(unavailable.snapshot().elapsed_complete);
+    }
+
+    #[test]
+    fn arithmetic_failure_takes_precedence_over_expired_input() {
+        let state = TripState {
+            elapsed_ms: u64::MAX,
+            started: true,
+            ..TripState::default()
+        };
+        let mut trip = Trip::restore(state, 10, ResumePolicy::Continuous).unwrap();
+        trip.observe_until(0, Reading::valid(36), Some(10)).unwrap();
+        assert_eq!(
+            trip.observe_until(1, Reading::valid(36), Some(1)),
+            Err(TripError::ArithmeticOverflow)
+        );
+        assert_eq!(trip.snapshot(), state);
     }
 
     #[test]
