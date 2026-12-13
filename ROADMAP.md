@@ -14,7 +14,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 - **Entregue:** relatório reproduzível de seções ELF das três bancadas e verificações de alinhamento e limites das imagens ARMv6 e ARMv7-A.
 - **Entregue:** observação da profundidade de pilha nas bancadas QEMU ARMv6, ARMv7-A e Cortex-M3 por preenchimento e leitura do ponteiro; valores limitados aos cenários executados e às regiões efetivamente escritas.
 - **Entregue:** a prova Cortex-M3 verifica a marca contra um endereço escrito em uma função de teste que já retornou; essa função também influencia o valor observado. O teste hospedeiro em Rust verifica o relatório da variante serial.
-- **Entregue:** ferramenta em Rust recompila cada bancada QEMU duas vezes em diretórios isolados e compara o ELF byte a byte. O CI está configurado para executar a comparação nas três bancadas; a prova usa o mesmo código-fonte, ambiente e ferramentas e não demonstra reprodutibilidade entre máquinas ou versões.
+- **Entregue:** ferramenta em Rust recompila cada bancada QEMU a partir de duas cópias do código em caminhos distintos e compara o ELF byte a byte. O CI está configurado para executar a comparação nas três bancadas; a prova usa o mesmo ambiente e ferramentas e não demonstra reprodutibilidade entre máquinas ou versões.
 - **Planejado:** versões mínimas de ferramentas, builds reproduzíveis, medição de uso máximo de pilha e consumo de memória no dispositivo.
 
 ## 2. Núcleo e inicialização

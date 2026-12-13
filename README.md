@@ -60,7 +60,7 @@ rustc --edition 2021 -D warnings scripts/check-reproducible.rs -o /tmp/axia-chec
 /tmp/axia-check-reproducible armv6
 ```
 
-A ferramenta usa diretórios temporários separados, `--locked` e `SOURCE_DATE_EPOCH=0`, compara cada ELF byte a byte e remove os diretórios ao terminar normalmente. As bancadas exigem os alvos e toolchains descritos nos respectivos READMEs; ARMv6 usa nightly com `rust-src`. Os dois builds compartilham código-fonte, máquina, compilador e ambiente: resultados iguais não demonstram reprodutibilidade entre máquinas ou versões. O CI está configurado para executar as três comparações.
+A ferramenta usa Git para copiar arquivos rastreados e não ignorados da árvore de trabalho para dois caminhos temporários distintos, incluindo alterações ainda não commitadas. Arquivos ausentes, nomes que não sejam UTF-8, links simbólicos e arquivos não regulares são recusados; arquivos ignorados e `.git` não são incluídos. Mantenha a árvore estável durante a cópia. A ferramenta usa `--locked` e `SOURCE_DATE_EPOCH=0`, compara cada ELF byte a byte e remove os diretórios ao terminar normalmente. As bancadas exigem os alvos e toolchains descritos nos respectivos READMEs; ARMv6 usa nightly com `rust-src`. Os dois builds compartilham máquina, compilador e ambiente: resultados iguais não demonstram reprodutibilidade entre máquinas ou versões. O CI está configurado para executar as três comparações.
 
 No Windows, `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\memory-report.ps1 -Build` compila as três bancadas e apresenta o tamanho de suas seções ELF. É necessário o componente Rust `llvm-tools`, além dos toolchains e alvos descritos nas bancadas. Sem `-Build`, o script analisa as imagens já compiladas.
 

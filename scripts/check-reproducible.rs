@@ -1,10 +1,10 @@
-//! Compare isolated release builds of one QEMU image in the current workspace.
+//! Compare isolated release builds of one QEMU image from two source copies.
 //! This checks only the selected artifact and the current source and tools.
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,64 @@ impl Drop for Temporary {
             eprintln!("falha ao remover {}: {error}", self.0.display());
         }
     }
+}
+
+/// Copy each file's bytes once into both snapshots, preserving permissions.
+/// Refuse symlinks and non-regular files so a snapshot cannot traverse outside
+/// the workspace or block reading from a special file.
+fn snapshot(root: &Path, first: &Path, second: &Path, files: &[&str]) -> Result<()> {
+    fs::create_dir(first)?;
+    fs::create_dir(second)?;
+    for file in files {
+        let path = Path::new(file);
+        if path.as_os_str().is_empty()
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(format!("caminho inválido: {file:?}").into());
+        }
+        let mut source = root.to_path_buf();
+        for component in path.components() {
+            source.push(component);
+            if fs::symlink_metadata(&source)?.file_type().is_symlink() {
+                return Err(format!("link simbólico: {file:?}").into());
+            }
+        }
+        let metadata = fs::symlink_metadata(&source)?;
+        if !metadata.file_type().is_file() {
+            return Err(format!("não é arquivo regular: {file:?}").into());
+        }
+        let bytes = fs::read(&source)?;
+        for destination in [first.join(path), second.join(path)] {
+            fs::create_dir_all(destination.parent().ok_or("caminho sem diretório")?)?;
+            fs::write(&destination, &bytes)?;
+            fs::set_permissions(&destination, metadata.permissions())?;
+        }
+    }
+    Ok(())
+}
+
+fn workspace_files(root: &Path) -> Result<Vec<String>> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("git ls-files terminou com {}", output.status).into());
+    }
+    output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| Ok(std::str::from_utf8(entry)?.to_owned()))
+        .collect()
 }
 
 struct Image {
@@ -135,9 +193,14 @@ fn main() -> Result<()> {
         return Err("execute na raiz do workspace Axia".into());
     }
     let temp = Temporary::new()?;
-    println!("AXIA: compilando {name} duas vezes em diretórios separados");
-    let a = build(&root, &temp.0.join("first"), &image)?;
-    let b = build(&root, &temp.0.join("second"), &image)?;
+    let files = workspace_files(&root)?;
+    let paths: Vec<&str> = files.iter().map(String::as_str).collect();
+    let first = temp.0.join("source-first");
+    let second = temp.0.join("source-second");
+    snapshot(&root, &first, &second, &paths)?;
+    println!("AXIA: compilando {name} em duas cópias do código");
+    let a = build(&first, &temp.0.join("target-first"), &image)?;
+    let b = build(&second, &temp.0.join("target-second"), &image)?;
     let length = compare(&a, &b)?;
     println!("AXIA: {name}: {length} bytes idênticos nos dois builds");
     Ok(())
@@ -167,6 +230,82 @@ mod tests {
         fs::write(&left, [])?;
         fs::write(&right, [])?;
         assert!(compare(&left, &right).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn copies_the_same_source_into_both_snapshots_and_rejects_traversal() -> Result<()> {
+        let temp = Temporary::new()?;
+        let root = temp.0.join("source");
+        fs::create_dir_all(root.join("nested"))?;
+        fs::write(root.join("nested/file"), b"snapshot")?;
+        let first = temp.0.join("first");
+        let second = temp.0.join("second");
+        snapshot(&root, &first, &second, &["nested/file"])?;
+        assert_eq!(fs::read(first.join("nested/file"))?, b"snapshot");
+        assert_eq!(fs::read(second.join("nested/file"))?, b"snapshot");
+        assert!(snapshot(
+            &root,
+            &temp.0.join("bad1"),
+            &temp.0.join("bad2"),
+            &["../outside"]
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_tracked_modifications_and_untracked_files_but_not_ignored_files() -> Result<()> {
+        let temp = Temporary::new()?;
+        let root = temp.0.join("repo");
+        fs::create_dir(&root)?;
+        assert!(Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()?
+            .success());
+        fs::write(root.join("tracked"), b"old")?;
+        fs::write(root.join(".gitignore"), b"ignored\n")?;
+        assert!(Command::new("git")
+            .current_dir(&root)
+            .args(["add", "tracked", ".gitignore"])
+            .status()?
+            .success());
+        fs::write(root.join("tracked"), b"modified")?;
+        fs::write(root.join("untracked"), b"new")?;
+        fs::write(root.join("ignored"), b"excluded")?;
+        let files = workspace_files(&root)?;
+        assert!(files.iter().any(|name| name == "tracked"));
+        assert!(files.iter().any(|name| name == "untracked"));
+        assert!(!files.iter().any(|name| name == "ignored"));
+        let paths: Vec<&str> = files.iter().map(String::as_str).collect();
+        let first = temp.0.join("first");
+        let second = temp.0.join("second");
+        snapshot(&root, &first, &second, &paths)?;
+        assert_eq!(fs::read(first.join("tracked"))?, b"modified");
+        assert_eq!(fs::read(second.join("untracked"))?, b"new");
+        assert!(!first.join("ignored").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_inputs() -> Result<()> {
+        let temp = Temporary::new()?;
+        let root = temp.0.join("source");
+        fs::create_dir(&root)?;
+        std::os::unix::fs::symlink("/dev/null", root.join("link"))?;
+        assert!(snapshot(&root, &temp.0.join("one"), &temp.0.join("two"), &["link"]).is_err());
+        fs::create_dir(root.join("real"))?;
+        fs::write(root.join("real/file"), b"data")?;
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked-dir"))?;
+        assert!(snapshot(
+            &root,
+            &temp.0.join("three"),
+            &temp.0.join("four"),
+            &["linked-dir/file"]
+        )
+        .is_err());
         Ok(())
     }
 
