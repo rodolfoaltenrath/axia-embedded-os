@@ -47,6 +47,23 @@ impl CounterClock {
         })
     }
 
+    /// Largest whole-millisecond interval whose nominal duration does not
+    /// exceed `max_step` counter ticks at the configured frequency. Zero means
+    /// a millisecond scheduler cannot express a positive safe interval.
+    /// This is an arithmetic bound, not a wakeup guarantee: the platform must
+    /// account for clock tolerances, phase, interrupt latency and missed wraps.
+    pub const fn max_sample_interval_ms(&self) -> u64 {
+        (self.max_step as u64 * 1_000) / self.frequency_hz as u64
+    }
+
+    /// Permanently invalidate this instance when the platform detects an
+    /// unavailable counter or loss of continuity that arithmetic cannot see.
+    /// Subsequent samples return `Faulted`; a replacement establishes a new
+    /// epoch and requires coordination with every clock consumer.
+    pub fn mark_unavailable(&mut self) {
+        self.faulted = true;
+    }
+
     /// Read a raw counter sample. Repeated samples are allowed. Conversion
     /// carries fractional milliseconds so frequent polls do not lose time.
     pub fn sample(&mut self, raw: u32) -> Result<u64, ClockError> {
@@ -120,6 +137,47 @@ mod tests {
         assert_eq!(backwards.sample(100), Ok(0));
         assert_eq!(backwards.sample(99), Err(ClockError::StepTooLarge));
         assert_eq!(backwards.sample(101), Err(ClockError::Faulted));
+    }
+
+    #[test]
+    fn reports_a_conservative_whole_millisecond_sampling_bound() {
+        assert_eq!(
+            CounterClock::new(8, 1_000, 100)
+                .unwrap()
+                .max_sample_interval_ms(),
+            100
+        );
+        assert_eq!(
+            CounterClock::new(8, 3_000, 100)
+                .unwrap()
+                .max_sample_interval_ms(),
+            33
+        );
+        assert_eq!(
+            CounterClock::new(32, u32::MAX, 1)
+                .unwrap()
+                .max_sample_interval_ms(),
+            0
+        );
+        assert_eq!(
+            CounterClock::new(32, 1, 2_000_000_000)
+                .unwrap()
+                .max_sample_interval_ms(),
+            2_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn reported_counter_loss_latches_until_replaced() {
+        let mut clock = CounterClock::new(8, 1_000, 100).unwrap();
+        assert_eq!(clock.sample(100), Ok(0));
+        assert_eq!(clock.sample(105), Ok(5));
+        clock.mark_unavailable();
+        clock.mark_unavailable();
+        assert_eq!(clock.sample(106), Err(ClockError::Faulted));
+        let mut replacement = CounterClock::new(8, 1_000, 100).unwrap();
+        assert_eq!(replacement.sample(106), Ok(0));
+        assert_eq!(replacement.sample(107), Ok(1));
     }
 
     #[test]

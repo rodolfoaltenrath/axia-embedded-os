@@ -79,6 +79,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm
       - run: rustc --edition 2021 -D warnings scripts/check-reproducible.rs -o /tmp/axia-check-reproducible
       - run: /tmp/axia-check-reproducible armv6
+      - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi -- -D warnings
       - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/armv6-none-eabi/release/axia-qemu-armv6
       - run: timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6

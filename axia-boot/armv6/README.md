@@ -4,6 +4,8 @@ Esta imagem `no_std` é exclusiva do QEMU `raspi0` (ARM1176/ARMv6). O mapa de RA
 
 O alvo `armv6-none-eabi` exige `core` compilado a partir das fontes com nightly e `rust-src`. Com Rust nightly, `rust-src` e `qemu-system-arm` instalados, na raiz:
 
+A mensagem `AXIA: ARMv6 counter external loss OK` verifica o limite nominal de amostragem e a retenção de uma falha informada à extensão de contador. Os valores são sintéticos e não comprovam comportamento de temporizador físico.
+
 A bancada também usa tempos sintéticos para verificar a perda de continuidade do relógio da viagem e a retomada em outra época. A mensagem `AXIA: ARMv6 trip clock discontinuity OK` não demonstra detecção de falhas em um relógio físico.
 
 `AXIA: ARMv6 trip clock regression latched OK` verifica com horários sintéticos que uma regressão bloqueia a viagem até a plataforma estabelecer outra época.

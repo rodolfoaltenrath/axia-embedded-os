@@ -506,6 +506,15 @@ extern "C" fn rust_main() -> ! {
         panic!("counter backwards");
     }
     write0(b"AXIA: ARMv6 counter wrap and expiry OK\n\0");
+    let mut observed_clock = CounterClock::new(8, 3_000, 100).unwrap();
+    if observed_clock.max_sample_interval_ms() != 33 || observed_clock.sample(1) != Ok(0) {
+        panic!("counter sampling bound");
+    }
+    observed_clock.mark_unavailable();
+    if observed_clock.sample(2) != Err(axia_hal::clock::ClockError::Faulted) {
+        panic!("external counter loss");
+    }
+    write0(b"AXIA: ARMv6 counter external loss OK\n\0");
     let mut last_epoch = axia_telemetry::Freshness::new(10);
     last_epoch.observe(Sample::uniform(
         axia_telemetry::Telemetry {
