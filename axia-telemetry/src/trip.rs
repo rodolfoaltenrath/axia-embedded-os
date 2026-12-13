@@ -14,6 +14,8 @@ pub enum TripError {
     ConflictingSample,
     ArithmeticOverflow,
     InvalidState,
+    /// A valid input cannot already be expired at its observation time.
+    InvalidSpeedDeadline,
 }
 
 /// Persistent data only; durability depends on the storage implementation.
@@ -60,6 +62,7 @@ pub struct TripMetrics {
 pub struct Trip {
     state: TripState,
     previous: Option<(u64, Option<u16>)>,
+    previous_valid_until: Option<u64>,
     max_gap_ms: u64,
     clock_faulted: bool,
 }
@@ -68,6 +71,7 @@ impl Trip {
         Self {
             state: TripState::default(),
             previous: None,
+            previous_valid_until: None,
             max_gap_ms,
             clock_faulted: false,
         }
@@ -93,6 +97,7 @@ impl Trip {
         let mut trip = Self {
             state,
             previous: None,
+            previous_valid_until: None,
             max_gap_ms,
             clock_faulted: false,
         };
@@ -108,6 +113,7 @@ impl Trip {
     pub fn reset(&mut self) {
         self.state = TripState::default();
         self.previous = None;
+        self.previous_valid_until = None;
         self.clock_faulted = false;
     }
 
@@ -119,6 +125,7 @@ impl Trip {
     /// clock and all future observations share a trustworthy epoch.
     pub fn mark_clock_discontinuity(&mut self) {
         self.previous = None;
+        self.previous_valid_until = None;
         self.clock_faulted = false;
         if self.state.started {
             self.state.complete = false;
@@ -134,14 +141,46 @@ impl Trip {
     /// marks distance incomplete. A regressing timestamp marks time and
     /// distance incomplete and blocks observations until the caller explicitly
     /// establishes a trusted epoch with `mark_clock_discontinuity` or resets
-    /// the trip. Arithmetic overflow leaves state intact.
+    /// the trip. Arithmetic overflow leaves state intact. This form does not
+    /// supply an expiry for the new speed; use `observe_until` when one exists.
+    /// Repeating a timestamp cannot extend an already recorded deadline.
     pub fn observe(&mut self, now_ms: u64, speed_kmh: Reading<u16>) -> Result<(), TripError> {
+        self.observe_until(now_ms, speed_kmh, None)
+    }
+
+    /// Observe speed with its exclusive source-expiry deadline, when known.
+    /// If the previous valid speed expired before this observation, the whole
+    /// unobserved interval is conservatively excluded from distance and marked
+    /// incomplete, even if a new valid speed is available now. A deadline at
+    /// this exact observation still covers the preceding half-open interval.
+    /// `None` means no representable deadline, not proof of unlimited freshness;
+    /// the caller must propagate source changes and schedule its own wakeups.
+    /// A valid reading already expired at `now_ms` is rejected without change.
+    pub fn observe_until(
+        &mut self,
+        now_ms: u64,
+        speed_kmh: Reading<u16>,
+        valid_until_ms: Option<u64>,
+    ) -> Result<(), TripError> {
         if self.clock_faulted {
             return Err(TripError::ClockWentBackwards);
         }
+        if self
+            .previous
+            .is_some_and(|(previous_ms, _)| now_ms < previous_ms)
+        {
+            self.mark_clock_discontinuity();
+            self.clock_faulted = true;
+            return Err(TripError::ClockWentBackwards);
+        }
         let current_speed = (speed_kmh.quality == Quality::Valid).then_some(speed_kmh.value);
+        if current_speed.is_some() && valid_until_ms.is_some_and(|deadline| now_ms >= deadline) {
+            return Err(TripError::InvalidSpeedDeadline);
+        }
+        let current_deadline = current_speed.and(valid_until_ms);
         let Some((previous_ms, previous_speed)) = self.previous else {
             self.previous = Some((now_ms, current_speed));
+            self.previous_valid_until = current_deadline;
             if current_speed.is_some() {
                 self.state.started = true;
             }
@@ -154,14 +193,28 @@ impl Trip {
         };
         if delta == 0 {
             if previous_speed == current_speed {
+                self.previous_valid_until = match (self.previous_valid_until, current_deadline) {
+                    (Some(old), Some(new)) => Some(old.min(new)),
+                    (Some(old), None) => Some(old),
+                    (None, deadline) => deadline,
+                };
                 return Ok(());
             }
             if self.state.started {
                 self.state.complete = false;
             }
             self.previous = Some((previous_ms, None));
+            self.previous_valid_until = None;
             return Err(TripError::ConflictingSample);
         }
+        let previous_speed = if self
+            .previous_valid_until
+            .is_some_and(|deadline| now_ms > deadline)
+        {
+            None
+        } else {
+            previous_speed
+        };
         let mut next = self.state;
         // Before the first valid speed, establish time anchors but do not invent
         // a journey start time or count an unknown interval.
@@ -199,6 +252,7 @@ impl Trip {
         }
         self.state = next;
         self.previous = Some((now_ms, current_speed));
+        self.previous_valid_until = current_deadline;
         Ok(())
     }
 
@@ -287,6 +341,56 @@ mod tests {
         assert_eq!(trip.metrics().distance_tenths, Reading::valid(10));
         assert_eq!(trip.metrics().average_tenths, Reading::valid(300));
     }
+    #[test]
+    fn expired_speed_deadline_cannot_bridge_a_delayed_observation() {
+        let speed = Reading::valid(36);
+        let mut late = Trip::new(10_000);
+        late.observe_until(0, speed, Some(1_000)).unwrap();
+        late.observe_until(1_500, speed, Some(3_000)).unwrap();
+        assert_eq!(late.snapshot().distance_mm, 0);
+        assert_eq!(late.snapshot().elapsed_ms, 1_500);
+        assert!(!late.snapshot().complete);
+        assert!(late.snapshot().elapsed_complete);
+        late.observe_until(2_000, speed, Some(3_000)).unwrap();
+        assert_eq!(late.snapshot().distance_mm, 5_000);
+        assert_eq!(late.metrics().distance_tenths.quality, Quality::Stale);
+
+        let mut boundary = Trip::new(10_000);
+        boundary.observe_until(0, speed, Some(1_000)).unwrap();
+        boundary.observe_until(1_000, speed, Some(2_000)).unwrap();
+        assert_eq!(boundary.snapshot().distance_mm, 10_000);
+        assert!(boundary.snapshot().complete);
+    }
+
+    #[test]
+    fn deadline_rejection_and_duplicates_cannot_extend_old_validity() {
+        let speed = Reading::valid(36);
+        let mut trip = Trip::new(10_000);
+        trip.observe_until(10, speed, Some(20)).unwrap();
+        let before = trip.snapshot();
+        assert_eq!(
+            trip.observe_until(15, speed, Some(15)),
+            Err(TripError::InvalidSpeedDeadline)
+        );
+        assert_eq!(trip.snapshot(), before);
+        trip.observe_until(10, speed, Some(100)).unwrap();
+        trip.observe(10, speed).unwrap();
+        trip.observe_until(21, speed, Some(30)).unwrap();
+        assert_eq!(trip.snapshot().distance_mm, 0);
+        assert!(!trip.snapshot().complete);
+
+        let mut backward = Trip::new(10_000);
+        backward.observe_until(10, speed, Some(20)).unwrap();
+        assert_eq!(
+            backward.observe_until(9, speed, Some(9)),
+            Err(TripError::ClockWentBackwards)
+        );
+        assert_eq!(
+            backward.observe_until(11, speed, Some(20)),
+            Err(TripError::ClockWentBackwards)
+        );
+    }
+
     #[test]
     fn fractional_distance_does_not_drift_across_many_samples() {
         let mut trip = Trip::new(1);

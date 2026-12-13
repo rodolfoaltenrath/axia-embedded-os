@@ -195,21 +195,27 @@ impl Simulation {
         let selected = accepted
             .then(|| self.speed_sources.select(Some(elapsed_ms)))
             .and_then(Result::ok);
-        let speed_reading = match selected {
+        let (speed_reading, speed_deadline) = match selected {
             Some(Selection::Reading {
-                source, reading, ..
+                source,
+                reading,
+                deadline_ms,
             }) => {
                 self.selected_speed_source = Some(source);
                 self.selected_speed_at_ms = Some(reading.captured_at_ms);
-                reading.value
+                (reading.value, deadline_ms)
             }
             _ => {
                 self.selected_speed_source = None;
                 self.selected_speed_at_ms = None;
-                Reading::unavailable(speed)
+                (Reading::unavailable(speed), None)
             }
         };
-        let trip = if self.trip.observe(elapsed_ms, speed_reading).is_ok() {
+        let trip = if self
+            .trip
+            .observe_until(elapsed_ms, speed_reading, speed_deadline)
+            .is_ok()
+        {
             self.trip.metrics()
         } else {
             TripMetrics {
@@ -703,6 +709,22 @@ mod tests {
         assert_eq!(reset.distance_tenths, Reading::valid(0));
         assert_eq!(reset.elapsed_seconds, Reading::valid(0));
         assert_eq!(reset.average_tenths.quality, Quality::Unavailable);
+    }
+
+    #[test]
+    fn delayed_sampling_does_not_integrate_past_source_expiry() {
+        let now = Local::now();
+        let mut simulation = Simulation::new();
+        simulation.trip = Trip::new(10_000);
+        simulation.sample_at(0, now);
+        simulation.sample_at(4_000, now);
+        let trip = simulation.trip.snapshot();
+        assert_eq!(trip.elapsed_ms, 4_000);
+        assert_eq!(trip.distance_mm, 0);
+        assert!(!trip.complete);
+        assert!(trip.elapsed_complete);
+        simulation.sample_at(5_000, now);
+        assert!(simulation.trip.snapshot().distance_mm > 0);
     }
 
     #[test]
