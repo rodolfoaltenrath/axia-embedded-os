@@ -25,6 +25,7 @@ impl Event {
             Self::Speed(reading) => nmea::ReceiverEvent::Speed {
                 reading,
                 first_byte_ms: simulated_ms,
+                last_byte_ms: simulated_ms,
             },
             Self::Other => nmea::ReceiverEvent::Other,
             Self::Invalid(error) => nmea::ReceiverEvent::Rejected(error),

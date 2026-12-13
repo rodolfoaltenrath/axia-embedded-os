@@ -289,6 +289,8 @@ pub enum ReceiverEvent {
     Speed {
         reading: Reading<u16>,
         first_byte_ms: u64,
+        /// Receipt time of the final byte; neither time is a fix timestamp.
+        last_byte_ms: u64,
     },
     Other,
     Rejected(Error),
@@ -299,8 +301,9 @@ pub enum ReceiverEvent {
 impl ReceiverEvent {
     /// Conservative mapping to a speed-source update. A valid speed requires
     /// an independently established measurement time in the same clock epoch,
-    /// no later than first-byte receipt; the first byte must be no later than
-    /// observation. This conservatively assumes the reported fix was acquired
+    /// no later than first-byte receipt; first-byte receipt must be no later
+    /// than last-byte receipt, and completion must precede observation. This
+    /// conservatively assumes the reported fix was acquired
     /// before transmission. Receipt alone does not establish measurement time.
     /// Missing or inconsistent times, unavailable readings, rejected frames,
     /// timeouts and input loss invalidate speed at
@@ -319,10 +322,13 @@ impl ReceiverEvent {
             Self::Speed {
                 reading,
                 first_byte_ms,
+                last_byte_ms,
             } if reading.quality == Quality::Valid => {
-                match measured_at_ms
-                    .filter(|&time| time <= first_byte_ms && first_byte_ms <= observed_at_ms)
-                {
+                match measured_at_ms.filter(|&time| {
+                    time <= first_byte_ms
+                        && first_byte_ms <= last_byte_ms
+                        && last_byte_ms <= observed_at_ms
+                }) {
                     Some(captured_at_ms) => Some(Timed {
                         value: reading,
                         captured_at_ms,
@@ -465,6 +471,7 @@ impl Receiver {
             Ok(Sentence::Speed(reading)) => ReceiverEvent::Speed {
                 reading,
                 first_byte_ms: start.expect("framer starts with a timestamp"),
+                last_byte_ms: now,
             },
             Ok(Sentence::Other) => ReceiverEvent::Other,
             Err(error) => ReceiverEvent::Rejected(error),
@@ -500,6 +507,7 @@ mod tests {
         let speed = ReceiverEvent::Speed {
             reading: Reading::valid(41),
             first_byte_ms: 95,
+            last_byte_ms: 99,
         };
         assert_eq!(
             speed.speed_update(Some(90), 100),
@@ -520,7 +528,8 @@ mod tests {
         assert_eq!(
             ReceiverEvent::Speed {
                 reading: Reading::valid(41),
-                first_byte_ms: 101
+                first_byte_ms: 101,
+                last_byte_ms: 101
             }
             .speed_update(Some(90), 100),
             Some(Timed {
@@ -532,11 +541,30 @@ mod tests {
             speed.speed_update(Some(95), 100).unwrap().captured_at_ms,
             95
         );
+        for (start, end, observed) in [(95, 101, 100), (95, 94, 100)] {
+            let event = ReceiverEvent::Speed {
+                reading: Reading::valid(41),
+                first_byte_ms: start,
+                last_byte_ms: end,
+            };
+            assert_eq!(
+                event.speed_update(Some(90), observed),
+                Some(Timed {
+                    value: Reading::unavailable(0),
+                    captured_at_ms: observed,
+                })
+            );
+        }
+        assert_eq!(
+            speed.speed_update(Some(90), 99).unwrap().value,
+            Reading::valid(41)
+        );
         assert_eq!(ReceiverEvent::Other.speed_update(None, 100), None);
         for event in [
             ReceiverEvent::Speed {
                 reading: Reading::unavailable(99),
                 first_byte_ms: 95,
+                last_byte_ms: 99,
             },
             ReceiverEvent::Rejected(Error::Checksum),
             ReceiverEvent::FrameTimeout,
@@ -558,6 +586,7 @@ mod tests {
         let event = ReceiverEvent::Speed {
             reading: Reading::valid(41),
             first_byte_ms: 95,
+            last_byte_ms: 99,
         };
         let update = |speed| Update {
             speed,
@@ -599,6 +628,7 @@ mod tests {
         let event = ReceiverEvent::Speed {
             reading: Reading::valid(41),
             first_byte_ms: 100,
+            last_byte_ms: 100,
         };
         same_tick
             .observe(0, update(event.speed_update(Some(100), 100)), Some(100))
@@ -807,7 +837,23 @@ mod tests {
             event,
             Some(ReceiverEvent::Speed {
                 reading: Reading::valid(41),
-                first_byte_ms: 100
+                first_byte_ms: 100,
+                last_byte_ms: 199
+            })
+        );
+        let event = event.unwrap();
+        assert_eq!(
+            event.speed_update(Some(90), 198),
+            Some(Timed {
+                value: Reading::unavailable(0),
+                captured_at_ms: 198,
+            })
+        );
+        assert_eq!(
+            event.speed_update(Some(90), 199),
+            Some(Timed {
+                value: Reading::valid(41),
+                captured_at_ms: 90,
             })
         );
         assert_eq!(receiver.next_deadline(), Ok(None));
@@ -837,7 +883,8 @@ mod tests {
             event,
             Some(ReceiverEvent::Speed {
                 reading: Reading::valid(41),
-                first_byte_ms: 10
+                first_byte_ms: 10,
+                last_byte_ms: 11
             })
         );
         assert_eq!(receiver.push(b'$', Some(12)), Ok(None));
@@ -934,11 +981,12 @@ mod tests {
         let Some(ReceiverEvent::Speed {
             reading,
             first_byte_ms,
+            last_byte_ms,
         }) = event
         else {
             panic!("missing speed");
         };
-        assert_eq!(first_byte_ms, 100);
+        assert_eq!((first_byte_ms, last_byte_ms), (100, 100));
         // This fixture independently establishes that the measurement was at
         // 90. A physical platform must establish that relationship itself.
         let mut sources = Sources::new(SourceTimeouts::uniform([1_000]));

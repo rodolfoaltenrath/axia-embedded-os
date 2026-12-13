@@ -914,6 +914,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                     ReceiverEvent::Speed {
                         reading,
                         first_byte_ms,
+                        ..
                     },
                 ) if reading == Reading::valid(41) => {
                     // Synthetic capture coincides with first-byte receipt; this
@@ -970,6 +971,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                     ReceiverEvent::Speed {
                         reading,
                         first_byte_ms,
+                        ..
                     },
                 ) if reading == Reading::valid(41) => {
                     sources
