@@ -170,7 +170,7 @@ fn run(image: &std::ffi::OsStr, qemu: &std::ffi::OsStr, hold_sync: bool) -> Resu
         storage.write_all(&slots[0])?;
     }
     ensure_no_storage_request(&mut storage)?;
-    serial.write_all(b"r")?;
+    serial.write_all(b"ry")?;
     let engine = guest
         .output()?
         .matches("AXIA: QEMU screen engine\n")
@@ -179,7 +179,8 @@ fn run(image: &std::ffi::OsStr, qemu: &std::ffi::OsStr, hold_sync: bool) -> Resu
     guest.wait("AXIA: QEMU screen engine\n", engine)?;
     ensure_no_storage_request(&mut storage)?;
     let after = guest.output()?;
-    if after.matches("AXIA: QEMU trip reset\n").count() != reset_count
+    if after.contains("AXIA: QEMU new clock epoch started\n")
+        || after.matches("AXIA: QEMU trip reset\n").count() != reset_count
         || after.contains("AXIA: QEMU dashboard reset saved\n")
         || after.contains("AXIA: QEMU dashboard checkpoint saved\n")
     {

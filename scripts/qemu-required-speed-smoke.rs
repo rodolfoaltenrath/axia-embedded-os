@@ -375,6 +375,36 @@ fn main() -> Result<()> {
     serial.write_all(b"k")?;
     guest.wait_marker(home, home_count)?;
     wait_frame(&mut guest, &mut monitor, |pixels| pixels == unavailable)?;
-    println!("AXIA: viewport, contrast, telemetry, input loss and clock fault mode OK");
+    let trip_count = guest.check()?.matches("AXIA: QEMU screen trip\n").count();
+    let telemetry_count = guest
+        .check()?
+        .matches("AXIA: QEMU telemetry update\n")
+        .count();
+    let incomplete_count = guest
+        .check()?
+        .matches("AXIA: QEMU trip distance incomplete\n")
+        .count();
+    let permit_count = guest
+        .check()?
+        .matches("AXIA: QEMU supervision permit\n")
+        .count();
+    // Wait for the acknowledgment before sending more: the probe drains all
+    // old input at the explicit synthetic epoch boundary.
+    serial.write_all(b"y")?;
+    guest.wait_marker("AXIA: QEMU old input queued for clock retry\n", 0)?;
+    guest.wait_marker("AXIA: QEMU new clock epoch started\n", 0)?;
+    guest.wait_marker("AXIA: QEMU telemetry update\n", telemetry_count)?;
+    guest.wait_marker("AXIA: QEMU trip distance incomplete\n", incomplete_count)?;
+    guest.wait_marker("AXIA: QEMU supervision permit\n", permit_count)?;
+    if guest.check()?.matches("AXIA: QEMU screen trip\n").count() != trip_count {
+        return Err("comando antigo atravessou a troca de época".into());
+    }
+    wait_frame(&mut guest, &mut monitor, |pixels| {
+        speed_area(pixels) != missing_speed
+    })?;
+    let engine_count = guest.check()?.matches(engine).count();
+    serial.write_all(b"2")?;
+    guest.wait_marker(engine, engine_count)?;
+    println!("AXIA: viewport, contrast, clock fault and explicit synthetic recovery OK");
     Ok(())
 }

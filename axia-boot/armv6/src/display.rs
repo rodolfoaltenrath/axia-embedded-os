@@ -528,6 +528,8 @@ struct DisplayPlatform<'a> {
     source_change: bool,
     viewport_toggle: bool,
     control_pending: bool,
+    #[cfg(all(feature = "qemu-display-probe", not(feature = "qemu-display-storage")))]
+    clock_retry: bool,
     #[cfg(feature = "qemu-display-probe")]
     partial_reported: bool,
     #[cfg(feature = "qemu-display-probe")]
@@ -551,6 +553,22 @@ impl Platform for DisplayPlatform<'_> {
             // With no trustworthy clock, retain only presentation controls.
             // Commands that affect trip, sources, storage or test hardware
             // must not pretend to complete in this degraded mode.
+            #[cfg(all(feature = "qemu-display-probe", not(feature = "qemu-display-storage")))]
+            if self.clock.failed && data == b'y' {
+                // Inject an old command to verify that the boundary discards it.
+                let queued = with_irq_masked(|| unsafe {
+                    (&mut *core::ptr::addr_of_mut!(UART_EVENTS))
+                        .push(b'3')
+                        .is_ok()
+                });
+                if queued {
+                    self.clock_retry = true;
+                    write0(b"AXIA: QEMU old input queued for clock retry\n\0");
+                    return None;
+                }
+                write0(b"AXIA: QEMU clock retry input busy\n\0");
+                continue;
+            }
             if self.clock.failed
                 && !matches!(
                     data,
@@ -1022,7 +1040,7 @@ fn clock_fault_mode(
     platform: &mut DisplayPlatform<'_>,
     kernel: &mut Kernel,
     inset: &mut bool,
-) -> ! {
+) -> QemuClock {
     platform.clock.failed = true;
     platform.sample = None;
     kernel.set_local_warning(true);
@@ -1065,6 +1083,28 @@ fn clock_fault_mode(
                 axia_ui::Screen::Trip => write0(b"AXIA: QEMU screen trip\n\0"),
             }
         }
+        #[cfg(all(feature = "qemu-display-probe", not(feature = "qemu-display-storage")))]
+        if core::mem::take(&mut platform.clock_retry) {
+            // The test sender waits for the acknowledgment before sending more.
+            // Discard queued input and drain the emulated FIFO at the boundary.
+            let quiet = with_irq_masked(|| unsafe {
+                let queue = &mut *core::ptr::addr_of_mut!(UART_EVENTS);
+                while queue.pop().is_some() {}
+                for _ in 0..64 {
+                    if core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0 {
+                        break;
+                    }
+                    let _ = core::ptr::read_volatile(UART_DATA as *const u32);
+                }
+                core::ptr::read_volatile(UART_FLAGS as *const u32) & UART_RX_EMPTY != 0
+            });
+            if quiet {
+                if let Some(clock) = QemuClock::new() {
+                    return clock;
+                }
+            }
+            write0(b"AXIA: QEMU clock retry unavailable\n\0");
+        }
         if iteration.more_input_possible || platform.control_pending {
             continue;
         }
@@ -1099,6 +1139,26 @@ fn clock_fault_mode(
     }
 }
 
+fn test_sample() -> Telemetry {
+    Telemetry {
+        speed: Reading::valid(65),
+        rpm: Reading::valid(2_380),
+        engine_temp: Reading::valid(90),
+        voltage_tenths: Reading::valid(139),
+        outside_temp: Reading::valid(24),
+        distance_tenths: Reading::valid(428),
+        elapsed_seconds: Reading::valid(2_280),
+        average_tenths: Reading::valid(676),
+        day: 10,
+        month: 12,
+        year: 2026,
+        hour: 15,
+        minute: 12,
+        clock_quality: Quality::Valid,
+        status: Status::Normal,
+    }
+}
+
 #[no_mangle]
 extern "C" fn rust_main() -> ! {
     let boot = begin_boot();
@@ -1121,23 +1181,7 @@ extern "C" fn rust_main() -> ! {
     }
     // SAFETY: this single-core image enters once, and owns the staging buffer.
     let pixels = unsafe { &mut *core::ptr::addr_of_mut!(PIXELS) };
-    let mut sample = Telemetry {
-        speed: Reading::valid(65),
-        rpm: Reading::valid(2_380),
-        engine_temp: Reading::valid(90),
-        voltage_tenths: Reading::valid(139),
-        outside_temp: Reading::valid(24),
-        distance_tenths: Reading::valid(428),
-        elapsed_seconds: Reading::valid(2_280),
-        average_tenths: Reading::valid(676),
-        day: 10,
-        month: 12,
-        year: 2026,
-        hour: 15,
-        minute: 12,
-        clock_quality: Quality::Valid,
-        status: Status::Normal,
-    };
+    let mut sample = test_sample();
     let mut clock = QemuClock::new().expect("QEMU clock");
     let mut trip = Trip::new(3_000);
     #[cfg(feature = "qemu-display-storage")]
@@ -1183,6 +1227,8 @@ extern "C" fn rust_main() -> ! {
         source_change: false,
         viewport_toggle: false,
         control_pending: false,
+        #[cfg(all(feature = "qemu-display-probe", not(feature = "qemu-display-storage")))]
+        clock_retry: false,
         #[cfg(feature = "qemu-display-probe")]
         partial_reported: false,
         #[cfg(feature = "qemu-display-probe")]
@@ -1234,14 +1280,54 @@ extern "C" fn rust_main() -> ! {
     #[cfg(feature = "qemu-display-probe")]
     let mut previously_hidden_speed_fault = false;
     macro_rules! enter_clock_fault {
-        () => {{
+        ($target:lifetime) => {{
             #[cfg(feature = "qemu-display-storage")]
             async_slots.clock_unavailable();
             trip.mark_clock_discontinuity();
-            clock_fault_mode(&mut platform, &mut kernel, &mut inset_viewport)
+            let replacement = clock_fault_mode(&mut platform, &mut kernel, &mut inset_viewport);
+            #[cfg(all(feature = "qemu-display-probe", not(feature = "qemu-display-storage")))]
+            {
+                sources.begin_clock_epoch();
+                kernel.begin_clock_epoch();
+                timers = Timers::new();
+                sampling = !platform.paused;
+                if sampling {
+                    timers.arm(0, 1, Some(1_000)).unwrap();
+                }
+                timers.arm(2, 1_000, Some(1_000)).unwrap();
+                supervision = supervision.and_then(|old| {
+                    if old.fault().is_none() {
+                        Some(Supervisor::new(0, [8_000, 4_500]).unwrap())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(supervisor) = supervision.as_mut() {
+                    assert_eq!(supervisor.take_permit(Some(0)), Ok(false));
+                }
+                startup_permits = 0;
+                sample = test_sample();
+                let metrics = trip.metrics();
+                sample.distance_tenths = metrics.distance_tenths;
+                sample.elapsed_seconds = metrics.elapsed_seconds;
+                sample.average_tenths = metrics.average_tenths;
+                platform.sample = None;
+                platform.reset_trip = false;
+                platform.source_change = false;
+                platform.control_pending = false;
+                platform.force_pending = false;
+                platform.force_timer_pending = false;
+                previous_speed_source = None;
+                previously_hidden_speed_fault = false;
+                platform.clock = replacement;
+                write0(b"AXIA: QEMU new clock epoch started\n\0");
+            }
+            #[cfg(not(all(feature = "qemu-display-probe", not(feature = "qemu-display-storage"))))]
+            let _ = replacement;
+            continue $target;
         }};
     }
-    loop {
+    'main_loop: loop {
         // The IRQ handler never logs; report new loss in the main loop.
         let dropped = with_irq_masked(|| unsafe {
             core::ptr::read_volatile(core::ptr::addr_of!(UART_DROPPED))
@@ -1251,7 +1337,7 @@ extern "C" fn rust_main() -> ! {
             write0(b"AXIA: QEMU UART input lost\n\0");
         }
         let Some((_, now)) = platform.clock.sample() else {
-            enter_clock_fault!();
+            enter_clock_fault!('main_loop);
         };
         if core::mem::take(&mut platform.viewport_toggle) {
             inset_viewport = !inset_viewport;
@@ -1570,7 +1656,7 @@ extern "C" fn rust_main() -> ! {
             Ok(result) if result.iteration.clock_status == axia_kernel::ClockStatus::Available => {
                 result
             }
-            Ok(_) | Err(axia_kernel::DriveError::Wait(_)) => enter_clock_fault!(),
+            Ok(_) | Err(axia_kernel::DriveError::Wait(_)) => enter_clock_fault!('main_loop),
             Err(axia_kernel::DriveError::Present(never)) => match never {},
         };
         if result.iteration.presented {
