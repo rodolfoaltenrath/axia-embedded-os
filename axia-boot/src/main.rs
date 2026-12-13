@@ -909,14 +909,20 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
         };
         if let Some(event) = event {
             match (stage, event) {
-                (0, ReceiverEvent::Speed { reading, .. }) if reading == Reading::valid(41) => {
-                    // This fixture treats completion time as simulated capture;
-                    // it is not evidence of a real receiver's measurement age.
+                (
+                    0,
+                    ReceiverEvent::Speed {
+                        reading,
+                        first_byte_ms,
+                    },
+                ) if reading == Reading::valid(41) => {
+                    // Synthetic capture coincides with first-byte receipt; this
+                    // is not evidence of a real receiver's measurement age.
                     sources
                         .observe(
                             0,
                             Update {
-                                speed: event.speed_update(Some(now), now),
+                                speed: event.speed_update(Some(first_byte_ms), now),
                                 ..Update::default()
                             },
                             Some(now),
@@ -959,14 +965,18 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                     }
                     continue;
                 }
-                (2 | 5 | 7, ReceiverEvent::Speed { reading, .. })
-                    if reading == Reading::valid(41) =>
-                {
+                (
+                    2 | 5 | 7,
+                    ReceiverEvent::Speed {
+                        reading,
+                        first_byte_ms,
+                    },
+                ) if reading == Reading::valid(41) => {
                     sources
                         .observe(
                             0,
                             Update {
-                                speed: event.speed_update(Some(now), now),
+                                speed: event.speed_update(Some(first_byte_ms), now),
                                 ..Update::default()
                             },
                             Some(now),

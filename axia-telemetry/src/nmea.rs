@@ -299,9 +299,11 @@ pub enum ReceiverEvent {
 impl ReceiverEvent {
     /// Conservative mapping to a speed-source update. A valid speed requires
     /// an independently established measurement time in the same clock epoch,
-    /// no later than the observation time. Receipt of the first byte does not
-    /// establish that time. Missing or future measurement times, unavailable
-    /// readings, rejected frames, timeouts and input loss invalidate speed at
+    /// no later than first-byte receipt; the first byte must be no later than
+    /// observation. This conservatively assumes the reported fix was acquired
+    /// before transmission. Receipt alone does not establish measurement time.
+    /// Missing or inconsistent times, unavailable readings, rejected frames,
+    /// timeouts and input loss invalidate speed at
     /// the observation time; unrelated sentences do not refresh it.
     ///
     /// The caller must establish that `observed_at_ms` is trustworthy, feed
@@ -314,8 +316,13 @@ impl ReceiverEvent {
     ) -> Option<Timed<Reading<u16>>> {
         match self {
             Self::Other => None,
-            Self::Speed { reading, .. } if reading.quality == Quality::Valid => {
-                match measured_at_ms.filter(|&time| time <= observed_at_ms) {
+            Self::Speed {
+                reading,
+                first_byte_ms,
+            } if reading.quality == Quality::Valid => {
+                match measured_at_ms
+                    .filter(|&time| time <= first_byte_ms && first_byte_ms <= observed_at_ms)
+                {
                     Some(captured_at_ms) => Some(Timed {
                         value: reading,
                         captured_at_ms,
@@ -501,7 +508,7 @@ mod tests {
                 captured_at_ms: 90,
             })
         );
-        for measured in [None, Some(101)] {
+        for measured in [None, Some(96), Some(100), Some(101)] {
             assert_eq!(
                 speed.speed_update(measured, 100),
                 Some(Timed {
@@ -510,6 +517,21 @@ mod tests {
                 })
             );
         }
+        assert_eq!(
+            ReceiverEvent::Speed {
+                reading: Reading::valid(41),
+                first_byte_ms: 101
+            }
+            .speed_update(Some(90), 100),
+            Some(Timed {
+                value: Reading::unavailable(0),
+                captured_at_ms: 100
+            })
+        );
+        assert_eq!(
+            speed.speed_update(Some(95), 100).unwrap().captured_at_ms,
+            95
+        );
         assert_eq!(ReceiverEvent::Other.speed_update(None, 100), None);
         for event in [
             ReceiverEvent::Speed {
@@ -566,7 +588,7 @@ mod tests {
             .unwrap();
         assert_eq!(sources.evaluate(Some(101)).sources.speed, Some(0));
         sources
-            .observe(0, update(event.speed_update(None, 102)), Some(102))
+            .observe(0, update(event.speed_update(Some(101), 102)), Some(102))
             .unwrap();
         let fallback = sources.evaluate(Some(102));
         assert_eq!(fallback.sources.speed, Some(1));
@@ -574,6 +596,10 @@ mod tests {
         assert_eq!(fallback.sample.captured_at_ms.speed, Some(100));
 
         let mut same_tick = Sources::new(SourceTimeouts::uniform([100]));
+        let event = ReceiverEvent::Speed {
+            reading: Reading::valid(41),
+            first_byte_ms: 100,
+        };
         same_tick
             .observe(0, update(event.speed_update(Some(100), 100)), Some(100))
             .unwrap();

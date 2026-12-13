@@ -15,7 +15,7 @@ Nas variantes de teste, a inicialização em assembly preenche até 64 KiB abaix
 
 A mensagem `AXIA: debounced input deadline across WFI OK` confirma que a bancada passa o prazo de estabilização à espera, relê um sinal sintético após o despertar e entrega um comando ao núcleo quando o acionamento estabiliza. O teste usa SysTick e um sinal lógico da emulação, sem comprovar tempos, ruído ou interrupções de um botão físico.
 
-A variante `nmea-serial-smoke` recebe mensagens sintéticas pela UART0 emulada. Um teste hospedeiro em Rust envia RMC válida, outra sentença, checksum incorreto, ausência de fix e uma sentença parcial; a imagem verifica seleção, atualização da interface, lacuna da viagem, timeout e recuperação após perda de entrada. Em Linux, com o alvo e QEMU instalados:
+A variante `nmea-serial-smoke` recebe mensagens sintéticas pela UART0 emulada. Um teste hospedeiro em Rust envia RMC válida, outra sentença, checksum incorreto, ausência de fix e uma sentença parcial; a imagem verifica seleção, atualização da interface, lacuna da viagem, timeout e recuperação após perda de entrada. Para a prova, o horário sintético de medição coincide com o recebimento do primeiro byte e não representa a idade de um fix real. Em Linux, com o alvo e QEMU instalados:
 
 ```sh
 cargo build --locked -p axia-boot --features nmea-serial-smoke --target thumbv7m-none-eabi --release
