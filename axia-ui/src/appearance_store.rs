@@ -30,6 +30,50 @@ pub struct Checkpoint {
     pub redundant: bool,
 }
 
+/// Avoid repeated writes only after a successful synchronization with two
+/// valid slots. Construct from `load` and keep exclusive ownership of that
+/// same store. Any failed commit remains uncertain until a later commit
+/// succeeds; reads alone cannot prove that earlier writes reached storage.
+pub struct CheckpointWriter {
+    last_synced: Option<Appearance>,
+    uncertain: bool,
+}
+impl CheckpointWriter {
+    pub fn new(checkpoint: Option<Checkpoint>) -> Self {
+        Self {
+            last_synced: checkpoint.map(|item| item.appearance),
+            uncertain: checkpoint.is_some_and(|item| !item.redundant),
+        }
+    }
+
+    pub fn is_uncertain(&self) -> bool {
+        self.uncertain
+    }
+
+    /// `None` means no write was needed. A single valid slot is rewritten to
+    /// restore redundancy even if the appearance has not changed.
+    pub fn commit<S: Slots>(
+        &mut self,
+        slots: &mut S,
+        appearance: Appearance,
+    ) -> Result<Option<Checkpoint>, Error<S::Error>> {
+        if !self.uncertain && self.last_synced == Some(appearance) {
+            return Ok(None);
+        }
+        match save(slots, appearance) {
+            Ok(checkpoint) => {
+                self.last_synced = Some(appearance);
+                self.uncertain = !checkpoint.redundant;
+                Ok(Some(checkpoint))
+            }
+            Err(error) => {
+                self.uncertain = true;
+                Err(error)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Record {
     Empty,
@@ -254,5 +298,42 @@ mod tests {
             save(&mut store, Appearance::default()),
             Err(Error::GenerationExhausted)
         );
+    }
+
+    #[test]
+    fn writer_repairs_redundancy_and_retries_after_uncertain_sync() {
+        let mut store = Memory::default();
+        let day = Appearance::default();
+        let night = Appearance {
+            theme: Theme::Night,
+            high_contrast: true,
+        };
+        let mut writer = CheckpointWriter::new(None);
+        assert_eq!(
+            writer.commit(&mut store, day).unwrap().unwrap().generation,
+            1
+        );
+        assert!(writer.is_uncertain());
+        assert_eq!(
+            writer.commit(&mut store, day).unwrap().unwrap().generation,
+            2
+        );
+        assert!(!writer.is_uncertain());
+        assert_eq!(writer.commit(&mut store, day).unwrap(), None);
+        store.fail_sync = true;
+        assert_eq!(writer.commit(&mut store, night), Err(Error::Io(())));
+        assert!(writer.is_uncertain());
+        assert_eq!(load(&mut store).unwrap().unwrap().appearance, night);
+        store.fail_sync = false;
+        assert_eq!(
+            writer
+                .commit(&mut store, night)
+                .unwrap()
+                .unwrap()
+                .generation,
+            4
+        );
+        assert!(!writer.is_uncertain());
+        assert_eq!(writer.commit(&mut store, night).unwrap(), None);
     }
 }

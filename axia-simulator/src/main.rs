@@ -1,3 +1,4 @@
+mod appearance_persistence;
 mod calibration;
 mod fixtures;
 mod input_file;
@@ -6,6 +7,7 @@ mod persistence;
 mod platform;
 mod trip_store;
 
+use appearance_persistence::AppearancePersistence;
 use axia_hal::{
     touch::{AffineTouchMapper, Axis, TouchMapper},
     Input, Platform,
@@ -447,6 +449,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if override_contrast {
         appearance.high_contrast = overrides.high_contrast;
     }
+    let mut appearance_persistence =
+        appearance_store.map(|slots| AppearancePersistence::new(slots, saved_appearance));
+    let mut appearance_failed = false;
     let mut store = store_path.as_deref().map(FileSlots::open).transpose()?;
     let checkpoint = if let Some(store) = &mut store {
         storage::load(store).map_err(|error| format!("falha ao carregar viagem: {error:?}"))?
@@ -483,9 +488,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut viewport_preview = ViewportPreview::new(viewport);
     const SAMPLE: usize = 0;
     const CHECKPOINT: usize = 1;
-    let mut timers = Timers::<2>::new();
+    const APPEARANCE: usize = 2;
+    let mut timers = Timers::<3>::new();
     timers.arm(SAMPLE, 0, Some(1_000)).unwrap();
     timers.arm(CHECKPOINT, 10_000, Some(10_000)).unwrap();
+    timers.arm(APPEARANCE, 10_000, Some(10_000)).unwrap();
     let mut pointer = PointerGesture::default();
     let mut reported_dropped_inputs = 0;
     let mut presentation_failed = false;
@@ -600,7 +607,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Bound work per frame even if a callback takes longer than its period.
         let mut sample_due = false;
-        for _ in 0..2 {
+        let mut appearance_due = false;
+        for _ in 0..3 {
             let Some(expired) = timers
                 .poll(platform.now_ms())
                 .map_err(|error| format!("falha no relógio do simulador: {error:?}"))?
@@ -623,6 +631,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 }
+                APPEARANCE => appearance_due = true,
                 _ => unreachable!(),
             }
         }
@@ -637,7 +646,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &platform,
             persistence
                 .as_ref()
-                .is_some_and(Persistence::needs_attention),
+                .is_some_and(Persistence::needs_attention)
+                || appearance_persistence
+                    .as_ref()
+                    .is_some_and(AppearancePersistence::needs_attention),
         );
         loop {
             let iteration = match simulator_iteration(
@@ -676,16 +688,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
         }
-    }
-    let appearance_result = if let Some(store) = &mut appearance_store {
-        let current = kernel.appearance();
-        if saved_appearance.is_none_or(|saved| saved.appearance != current || !saved.redundant) {
-            axia_ui::appearance_store::save(store, current)
-                .map(|_| ())
-                .map_err(|error| format!("falha ao salvar aparência ao fechar: {error:?}"))
-        } else {
-            Ok(())
+        if appearance_due {
+            if let Some(store) = &mut appearance_persistence {
+                match store.checkpoint(kernel.appearance()) {
+                    Ok(()) => {
+                        if appearance_failed {
+                            eprintln!("Axia: persistência da aparência restabelecida.");
+                        }
+                        appearance_failed = false;
+                    }
+                    Err(error) => {
+                        if !appearance_failed {
+                            eprintln!("Axia: falha ao salvar aparência; nova tentativa na próxima verificação: {error:?}");
+                        }
+                        appearance_failed = true;
+                    }
+                }
+            }
         }
+    }
+    let appearance_result = if let Some(store) = &mut appearance_persistence {
+        store
+            .checkpoint(kernel.appearance())
+            .map_err(|error| format!("falha ao salvar aparência ao fechar: {error:?}"))
     } else {
         Ok(())
     };

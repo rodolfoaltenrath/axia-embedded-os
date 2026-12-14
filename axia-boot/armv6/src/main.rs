@@ -989,6 +989,20 @@ extern "C" fn rust_main() -> ! {
     if !restored.recovered || restored.appearance != appearance {
         panic!("appearance checkpoint recovery");
     }
+    let mut writer = axia_ui::appearance_store::CheckpointWriter::new(Some(restored));
+    if !writer.is_uncertain()
+        || writer
+            .commit(&mut appearance_slots, appearance)
+            .unwrap()
+            .is_none()
+        || writer.is_uncertain()
+        || writer
+            .commit(&mut appearance_slots, appearance)
+            .unwrap()
+            .is_some()
+    {
+        panic!("appearance checkpoint repair");
+    }
     write0(b"AXIA: ARMv6 appearance checkpoint recovery OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
