@@ -894,6 +894,21 @@ extern "C" fn rust_main() -> ! {
         panic!("retry clock regression within iteration");
     }
     write0(b"AXIA: ARMv6 retry clock regression observed OK\n\0");
+    // A separate producer may detect clock loss before the kernel's next read.
+    // Recovery of the synthetic clock must not conceal that report.
+    let mut external_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+    external_kernel.report_clock_fault(axia_kernel::ClockFault::WentBackwards);
+    unstable.inner.now = 201;
+    unstable.inner.inner.input = Some(Input::Next);
+    let reported = external_kernel.run_once(&mut unstable.inner).unwrap();
+    if reported.clock_status != axia_kernel::ClockStatus::WentBackwards
+        || reported.inputs != 1
+        || !reported.presented
+        || external_kernel.pending_clock_fault().is_some()
+    {
+        panic!("external clock fault report");
+    }
+    write0(b"AXIA: ARMv6 external clock fault report OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");

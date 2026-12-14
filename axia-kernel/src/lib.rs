@@ -25,6 +25,13 @@ pub enum ClockStatus {
     WentBackwards,
 }
 
+/// A clock fault observed outside the kernel's own sampling path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockFault {
+    Unavailable,
+    WentBackwards,
+}
+
 /// Outcome of an iteration; this alone does not guarantee sleep is race-free.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Iteration {
@@ -157,9 +164,13 @@ impl Kernel {
         retry: &mut presentation::RetryDelay,
     ) -> Result<Iteration, RetryIterationError<P::PresentError>> {
         let initial_now = platform.monotonic_ms();
-        let may_present = retry
-            .ready(initial_now)
-            .map_err(RetryIterationError::Clock)?;
+        let may_present = match retry.ready(initial_now) {
+            Ok(ready) => ready,
+            Err(fault) => {
+                self.retain_retry_clock_fault(fault);
+                return Err(RetryIterationError::Clock(fault));
+            }
+        };
         if initial_now
             .zip(self.last_now_ms)
             .is_some_and(|(now, last)| now < last)
@@ -180,10 +191,41 @@ impl Kernel {
             Err(error) => {
                 let retry_fault = match retry.deadline() {
                     Err(fault) => Some(fault),
-                    Ok(_) => retry.failed(platform.monotonic_ms()).err(),
+                    Ok(_) => {
+                        let now = platform.monotonic_ms();
+                        let fault = retry.failed(now).err();
+                        // A valid post-presentation sample belongs to the same
+                        // epoch as the kernel, even if the deadline overflows.
+                        if matches!(
+                            fault,
+                            None | Some(presentation::RetryFault::DeadlineOverflow)
+                        ) {
+                            if let Some(now) = now {
+                                self.last_now_ms =
+                                    Some(self.last_now_ms.map_or(now, |last| last.max(now)));
+                            }
+                        }
+                        fault
+                    }
                 };
+                if let Some(fault) = retry_fault {
+                    self.retain_retry_clock_fault(fault);
+                }
                 Err(RetryIterationError::Present { error, retry_fault })
             }
+        }
+    }
+
+    fn retain_retry_clock_fault(&mut self, fault: presentation::RetryFault) {
+        match fault {
+            presentation::RetryFault::ClockUnavailable => {
+                self.report_clock_fault(ClockFault::Unavailable)
+            }
+            presentation::RetryFault::ClockWentBackwards => {
+                self.report_clock_fault(ClockFault::WentBackwards)
+            }
+            // A representable clock may still be unable to schedule a delay.
+            presentation::RetryFault::DeadlineOverflow => {}
         }
     }
 
@@ -410,6 +452,20 @@ impl Kernel {
     }
     pub fn screen(&self) -> Screen {
         self.dashboard.screen()
+    }
+    /// Retain a clock failure observed by another component in the same epoch.
+    /// The next iteration invalidates telemetry even if the clock or producers
+    /// have since recovered. A pending visible change must be presented before
+    /// the fault is acknowledged; a failed presentation retains it. The first
+    /// pending fault wins. The caller must wake the platform and coordinate all
+    /// other clock consumers and producers; this does not establish a new epoch.
+    pub fn report_clock_fault(&mut self, fault: ClockFault) {
+        if self.pending_clock_fault.is_none() {
+            self.pending_clock_fault = Some(match fault {
+                ClockFault::Unavailable => ClockStatus::Unavailable,
+                ClockFault::WentBackwards => ClockStatus::WentBackwards,
+            });
+        }
     }
     /// Change the UI's viewport, preserving the current screen and telemetry.
     /// The caller must arrange another iteration, including waking an idle loop.
@@ -1126,6 +1182,149 @@ mod tests {
             Err(RetryIterationError::Clock(RetryFault::ClockWentBackwards))
         );
         assert_eq!(retry.deadline(), Err(RetryFault::ClockWentBackwards));
+    }
+
+    #[test]
+    fn early_retry_clock_fault_is_retained_until_unavailable_snapshot_is_presented() {
+        use axia_telemetry::Sample;
+        use presentation::{RetryDelay, RetryFault};
+        let mut platform = wait_platform();
+        platform.inner.now = Some(100);
+        let sample = Telemetry {
+            speed: Reading::valid(42),
+            ..Telemetry::default()
+        };
+        platform.inner.sample = Some(Sample::uniform(sample, Some(100)));
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        assert!(kernel.run_once(&mut platform).unwrap().presented);
+        let valid = platform.inner.pixels;
+
+        platform.inner.now = None;
+        platform.inner.remaining = 1;
+        let mut retry = RetryDelay::new(10).unwrap();
+        assert_eq!(
+            kernel.run_once_with_retry(&mut platform, &mut retry),
+            Err(RetryIterationError::Clock(RetryFault::ClockUnavailable))
+        );
+        assert_eq!(kernel.pending_clock_fault(), Some(ClockStatus::Unavailable));
+        assert_eq!(platform.inner.remaining, 1); // The first read returned early.
+        platform.inner.remaining = 0;
+        platform.inner.now = Some(101);
+        platform.inner.sample = Some(Sample::uniform(sample, Some(101)));
+        let unavailable = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(unavailable.clock_status, ClockStatus::Unavailable);
+        assert!(unavailable.presented);
+        assert_ne!(platform.inner.pixels, valid);
+        assert_eq!(kernel.pending_clock_fault(), None);
+
+        platform.inner.now = Some(102);
+        platform.inner.sample = Some(Sample::uniform(sample, Some(102)));
+        assert_eq!(
+            kernel.run_once(&mut platform).unwrap().clock_status,
+            ClockStatus::Available
+        );
+        assert_eq!(platform.inner.pixels, valid);
+    }
+
+    #[test]
+    fn external_clock_fault_survives_presentation_failure_and_preserves_first_cause() {
+        use axia_telemetry::Sample;
+        let mut platform = wait_platform();
+        let sample = Telemetry {
+            speed: Reading::valid(42),
+            ..Telemetry::default()
+        };
+        platform.inner.sample = Some(Sample::uniform(sample, Some(0)));
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        kernel.run_once(&mut platform).unwrap();
+        let valid = platform.inner.pixels;
+        kernel.report_clock_fault(ClockFault::WentBackwards);
+        kernel.report_clock_fault(ClockFault::Unavailable);
+        platform.inner.now = Some(1);
+        platform.inner.sample = Some(Sample::uniform(sample, Some(1)));
+        platform.inner.fail = true;
+        assert_eq!(kernel.run_once(&mut platform), Err(()));
+        assert_eq!(
+            kernel.pending_clock_fault(),
+            Some(ClockStatus::WentBackwards)
+        );
+        platform.inner.fail = false;
+        platform.inner.now = Some(2);
+        platform.inner.sample = Some(Sample::uniform(sample, Some(2)));
+        let fault = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(fault.clock_status, ClockStatus::WentBackwards);
+        assert!(fault.presented);
+        assert_ne!(platform.inner.pixels, valid);
+        assert_eq!(kernel.pending_clock_fault(), None);
+        platform.inner.now = Some(3);
+        platform.inner.sample = Some(Sample::uniform(sample, Some(3)));
+        assert_eq!(
+            kernel.run_once(&mut platform).unwrap().clock_status,
+            ClockStatus::Available
+        );
+        assert_eq!(platform.inner.pixels, valid);
+    }
+
+    #[test]
+    fn post_presentation_clock_fault_is_retained_and_valid_sample_updates_high_water() {
+        use presentation::{RetryDelay, RetryFault};
+        let mut platform = sequenced_clock([Some(100), Some(101), None, None], true);
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut retry = RetryDelay::new(10).unwrap();
+        assert_eq!(
+            kernel.run_once_with_retry(&mut platform, &mut retry),
+            Err(RetryIterationError::Present {
+                error: (),
+                retry_fault: Some(RetryFault::ClockUnavailable)
+            })
+        );
+        assert_eq!(kernel.pending_clock_fault(), Some(ClockStatus::Unavailable));
+        platform.index = 0;
+        platform.readings = [Some(102), None, None, None];
+        platform.inner.fail = false;
+        let recovered = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(recovered.clock_status, ClockStatus::Unavailable);
+        assert!(recovered.presented);
+
+        let mut platform = sequenced_clock([Some(100), Some(101), Some(200), None], true);
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut retry = RetryDelay::new(10).unwrap();
+        assert_eq!(
+            kernel.run_once_with_retry(&mut platform, &mut retry),
+            Err(RetryIterationError::Present {
+                error: (),
+                retry_fault: None
+            })
+        );
+        assert_eq!(retry.deadline(), Ok(Some(210)));
+        platform.index = 0;
+        platform.readings = [Some(150), None, None, None];
+        platform.inner.fail = false;
+        assert_eq!(
+            kernel.run_once(&mut platform).unwrap().clock_status,
+            ClockStatus::WentBackwards
+        );
+
+        let mut platform = sequenced_clock([Some(100), Some(101), Some(u64::MAX - 5), None], true);
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut retry = RetryDelay::new(10).unwrap();
+        assert_eq!(
+            kernel.run_once_with_retry(&mut platform, &mut retry),
+            Err(RetryIterationError::Present {
+                error: (),
+                retry_fault: Some(RetryFault::DeadlineOverflow)
+            })
+        );
+        // Overflow is not itself a clock fault, but the last valid time remains
+        // the kernel high-water mark even when no retry deadline fits.
+        assert_eq!(kernel.pending_clock_fault(), None);
+        platform.index = 0;
+        platform.readings = [Some(u64::MAX - 6), None, None, None];
+        platform.inner.fail = false;
+        assert_eq!(
+            kernel.run_once(&mut platform).unwrap().clock_status,
+            ClockStatus::WentBackwards
+        );
     }
 
     #[test]
