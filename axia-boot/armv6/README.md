@@ -97,6 +97,8 @@ A janela exige QEMU compilado com o backend gráfico escolhido e um ambiente gr�
 
 O comando `k` alterna a paleta de contraste reforçado. Ela é comum aos modos dia e noite, e o tema escolhido é restaurado ao desativá-la. A prova gráfica em Rust compara o título nas paletas e verifica o retorno ao tema noturno; isso não valida legibilidade ou brilho em hardware real.
 
+Na variante `qemu-display-probe`, o comando serial `p` interrompe a apresentação simulada e outro `p` a libera. O painel continua processando entrada e telemetria e repete a apresentação após 500 ms. A prova gráfica verifica a imagem antes e depois da recuperação, inclusive com a supervisão ativa; a interrupção é injetada antes da cópia para o vídeo emulado e não descreve um display físico.
+
 O comando serial `v` alterna o viewport completo e uma prévia com margens. A mudança é aplicada no laço principal após a entrada acordar a bancada; tela, tema e telemetria são preservados. A prova gráfica com `--probe` captura a área reduzida, navega e confirma a restauração da imagem original. Essa geometria é apenas demonstrativa.
 
 A viagem do painel usa também o prazo da velocidade selecionada: se o processamento ultrapassar esse limite, o intervalo sem cobertura não é integrado à distância. Os prazos das fontes são parâmetros sintéticos da bancada.

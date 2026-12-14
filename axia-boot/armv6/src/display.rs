@@ -540,6 +540,10 @@ struct DisplayPlatform<'a> {
     suppress_supervision_timer: bool,
     #[cfg(feature = "qemu-display-probe")]
     suppress_speed_updates: bool,
+    #[cfg(feature = "qemu-display-probe")]
+    presentation_toggle: bool,
+    #[cfg(feature = "qemu-display-probe")]
+    presentation_interrupted: bool,
 }
 impl Platform for DisplayPlatform<'_> {
     type PresentError = Infallible;
@@ -621,6 +625,11 @@ impl Platform for DisplayPlatform<'_> {
                 b'i' | b'I' => {
                     self.invalid_primary_speed = !self.invalid_primary_speed;
                     self.source_change = true;
+                    self.control_pending = true;
+                }
+                #[cfg(feature = "qemu-display-probe")]
+                b'p' => {
+                    self.presentation_toggle = !self.presentation_toggle;
                     self.control_pending = true;
                 }
                 #[cfg(feature = "qemu-display-probe")]
@@ -798,6 +807,45 @@ impl Platform for DisplayPlatform<'_> {
             write0(b"AXIA: QEMU partial presentation\n\0");
         }
         Ok(())
+    }
+}
+
+/// Probe-only adapter. Real framebuffer and interrupt-driven wait remain in
+/// DisplayPlatform; the adapter injects failures before copying video memory.
+#[cfg(feature = "qemu-display-probe")]
+struct RetryDisplay<'a, 'b>(&'a mut DisplayPlatform<'b>);
+#[cfg(feature = "qemu-display-probe")]
+impl Platform for RetryDisplay<'_, '_> {
+    type PresentError = ();
+    fn poll_input(&mut self) -> Option<Input> {
+        self.0.poll_input()
+    }
+    fn take_telemetry(&mut self) -> Option<Sample> {
+        self.0.take_telemetry()
+    }
+    fn monotonic_ms(&mut self) -> Option<u64> {
+        self.0.monotonic_ms()
+    }
+    fn framebuffer(&mut self) -> Framebuffer<'_> {
+        self.0.framebuffer()
+    }
+    fn present(&mut self) -> Result<(), ()> {
+        self.present_damage(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32))
+    }
+    fn present_damage(&mut self, damage: Rect) -> Result<(), ()> {
+        if self.0.presentation_interrupted {
+            return Err(());
+        }
+        self.0
+            .present_damage(damage)
+            .map_err(|never| match never {})
+    }
+}
+#[cfg(feature = "qemu-display-probe")]
+impl WaitPlatform for RetryDisplay<'_, '_> {
+    type WaitError = &'static str;
+    fn wait_for_work(&mut self, deadline: Option<u64>) -> Result<(), Self::WaitError> {
+        self.0.wait_for_work(deadline)
     }
 }
 
@@ -1242,6 +1290,10 @@ extern "C" fn rust_main() -> ! {
         suppress_supervision_timer: false,
         #[cfg(feature = "qemu-display-probe")]
         suppress_speed_updates: false,
+        #[cfg(feature = "qemu-display-probe")]
+        presentation_toggle: false,
+        #[cfg(feature = "qemu-display-probe")]
+        presentation_interrupted: false,
     };
     let mut kernel =
         Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 5_000);
@@ -1268,6 +1320,10 @@ extern "C" fn rust_main() -> ! {
     let mut inset_viewport = false;
     let mut viewport_report = None;
     let mut reported_drops = 0;
+    #[cfg(feature = "qemu-display-probe")]
+    let mut presentation_retry = axia_kernel::presentation::RetryDelay::new(500).unwrap();
+    #[cfg(feature = "qemu-display-probe")]
+    let mut presentation_failed = false;
     let mut startup_history = Some(startup_history);
     let mut startup_permits = 0u8;
     #[cfg(feature = "qemu-display-storage")]
@@ -1284,6 +1340,13 @@ extern "C" fn rust_main() -> ! {
     let mut previously_hidden_speed_fault = false;
     macro_rules! enter_clock_fault {
         ($target:lifetime) => {{
+            #[cfg(feature = "qemu-display-probe")]
+            {
+                platform.presentation_interrupted = false;
+                platform.presentation_toggle = false;
+                presentation_failed = false;
+                presentation_retry = axia_kernel::presentation::RetryDelay::new(500).unwrap();
+            }
             #[cfg(feature = "qemu-display-storage")]
             async_slots.clock_unavailable();
             trip.mark_clock_discontinuity();
@@ -1342,6 +1405,16 @@ extern "C" fn rust_main() -> ! {
         let Some((_, now)) = platform.clock.sample() else {
             enter_clock_fault!('main_loop);
         };
+        #[cfg(feature = "qemu-display-probe")]
+        if core::mem::take(&mut platform.presentation_toggle) {
+            platform.presentation_interrupted = !platform.presentation_interrupted;
+            if platform.presentation_interrupted {
+                kernel.invalidate_framebuffer();
+                write0(b"AXIA: QEMU presentation interrupted\n\0");
+            } else {
+                write0(b"AXIA: QEMU presentation resumed\n\0");
+            }
+        }
         if core::mem::take(&mut platform.viewport_toggle) {
             inset_viewport = !inset_viewport;
             kernel.set_viewport(if inset_viewport {
@@ -1655,6 +1728,7 @@ extern "C" fn rust_main() -> ! {
         } else {
             deadline
         };
+        #[cfg(not(feature = "qemu-display-probe"))]
         let result = match kernel.drive_once_until(&mut platform, deadline) {
             Ok(result) if result.iteration.clock_status == axia_kernel::ClockStatus::Available => {
                 result
@@ -1662,6 +1736,46 @@ extern "C" fn rust_main() -> ! {
             Ok(_) | Err(axia_kernel::DriveError::Wait(_)) => enter_clock_fault!('main_loop),
             Err(axia_kernel::DriveError::Present(never)) => match never {},
         };
+        #[cfg(feature = "qemu-display-probe")]
+        let result = match kernel.drive_once_with_retry_until(
+            &mut RetryDisplay(&mut platform),
+            &mut presentation_retry,
+            deadline,
+        ) {
+            Ok(result) if result.iteration.clock_status == axia_kernel::ClockStatus::Available => {
+                result
+            }
+            Err(axia_kernel::RetryDriveError::Iteration(
+                axia_kernel::RetryIterationError::Present {
+                    error: (),
+                    retry_fault: None,
+                },
+            )) => {
+                presentation_failed = true;
+                write0(b"AXIA: QEMU presentation failed\n\0");
+                // A failed presentation still completed the bounded kernel cycle.
+                let observed = platform.clock.sample().map(|(_, ms)| ms);
+                report_supervision(&mut supervision, 0, observed);
+                continue 'main_loop;
+            }
+            Ok(_) | Err(_) => enter_clock_fault!('main_loop),
+        };
+        #[cfg(feature = "qemu-display-probe")]
+        if result.iteration.presented && presentation_failed {
+            presentation_failed = false;
+            write0(b"AXIA: QEMU presentation recovered\n\0");
+        }
+        #[cfg(feature = "qemu-display-probe")]
+        if result.iteration.inputs > 0
+            && !result.iteration.presented
+            && kernel.presentation_pending()
+        {
+            match kernel.screen() {
+                axia_ui::Screen::Home => write0(b"AXIA: QEMU deferred screen home\n\0"),
+                axia_ui::Screen::Engine => write0(b"AXIA: QEMU deferred screen engine\n\0"),
+                axia_ui::Screen::Trip => write0(b"AXIA: QEMU deferred screen trip\n\0"),
+            }
+        }
         if result.iteration.presented {
             match viewport_report.take() {
                 Some(true) => write0(b"AXIA: QEMU viewport inset\n\0"),

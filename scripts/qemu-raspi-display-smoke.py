@@ -152,6 +152,26 @@ def main():
                     # before WFI, with the IRQ already pending and masked.
                     print("AXIA: QEMU serial navigation and theme OK")
                     if args.probe:
+                        # Keep the emulated video unchanged while kernel work
+                        # continues. The adapter fails before copying pixels.
+                        input_conn.sendall(b"p")
+                        wait_for_marker(b"AXIA: QEMU presentation interrupted\n")
+                        failure = b"AXIA: QEMU presentation failed\n"
+                        first_failure = wait_for_marker(failure)
+                        input_conn.sendall(b"2")
+                        wait_for_marker(b"AXIA: QEMU deferred screen engine\n")
+                        input_conn.sendall(b"3")
+                        wait_for_marker(b"AXIA: QEMU deferred screen trip\n")
+                        wait_for_marker(failure, first_failure)
+                        if capture_pixels() != home:
+                            raise AssertionError("a tela mudou durante a interrupção simulada")
+                        input_conn.sendall(b"p")
+                        wait_for_marker(b"AXIA: QEMU presentation resumed\n")
+                        wait_for_marker(b"AXIA: QEMU presentation recovered\n")
+                        wait_for_pixels(trip, True)
+                        wait_for_screen(b"1", "home")
+                        wait_for_pixels(home, True)
+                        print("AXIA: QEMU presentation retry, IRQ input and framebuffer recovery OK")
                         input_conn.sendall(b"v")
                         wait_for_marker(b"AXIA: QEMU viewport inset\n")
                         inset_home = wait_for_pixels(home, False)
@@ -217,6 +237,45 @@ def main():
                         if second == static_home:
                             raise RuntimeError("telemetria retornou inesperadamente ao início")
                         print("AXIA: QEMU timer-driven telemetry updates OK")
+
+                        # Repeat the outage with live timers and supervision.
+                        # Inputs and telemetry must progress while video stays frozen.
+                        with open(log_path, "rb") as reader:
+                            output = reader.read()
+                        interrupted_count = output.count(b"AXIA: QEMU presentation interrupted\n")
+                        failed_count = output.count(b"AXIA: QEMU presentation failed\n")
+                        deferred_count = output.count(b"AXIA: QEMU deferred screen engine\n")
+                        resumed_count = output.count(b"AXIA: QEMU presentation resumed\n")
+                        recovered_count = output.count(b"AXIA: QEMU presentation recovered\n")
+                        input_conn.sendall(b"p")
+                        wait_for_marker(b"AXIA: QEMU presentation interrupted\n", interrupted_count)
+                        wait_for_marker(b"AXIA: QEMU presentation failed\n", failed_count)
+                        frozen = capture_pixels()
+                        with open(log_path, "rb") as reader:
+                            output = reader.read()
+                        ticks = output.count(b"AXIA: QEMU telemetry update")
+                        permits = output.count(b"AXIA: QEMU supervision permit")
+                        input_conn.sendall(b"2")
+                        wait_for_marker(b"AXIA: QEMU deferred screen engine\n", deferred_count)
+                        wait_for_marker(b"AXIA: QEMU telemetry update", ticks)
+                        wait_for_marker(b"AXIA: QEMU supervision permit", permits)
+                        if capture_pixels() != frozen:
+                            raise AssertionError("vídeo mudou enquanto a apresentação estava interrompida")
+                        input_conn.sendall(b"p")
+                        wait_for_marker(b"AXIA: QEMU presentation resumed\n", resumed_count)
+                        wait_for_marker(b"AXIA: QEMU presentation recovered\n", recovered_count)
+                        def title(frame):
+                            return b"".join(frame[(y * 480 + 15) * 3:(y * 480 + 160) * 3]
+                                            for y in range(84, 101))
+                        deadline = time.monotonic() + 10
+                        while title(capture_pixels()) != title(engine):
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("tela de motor não apareceu após recuperação")
+                            time.sleep(0.05)
+                        with open(log_path, "rb") as reader:
+                            if b"AXIA: QEMU supervision fault" in reader.read():
+                                raise AssertionError("supervisão falhou durante a interrupção")
+                        print("AXIA: QEMU telemetry and supervision continue during display outage OK")
                         def speed_region(pixels):
                             return b"".join(pixels[(y * 480 + 14) * 3:(y * 480 + 192) * 3]
                                             for y in range(102, 185))

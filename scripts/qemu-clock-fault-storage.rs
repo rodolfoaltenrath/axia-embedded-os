@@ -160,6 +160,12 @@ fn run(image: &std::ffi::OsStr, qemu: &std::ffi::OsStr, hold_sync: bool) -> Resu
     }
     let before = guest.output()?;
     let reset_count = before.matches("AXIA: QEMU trip reset\n").count();
+    // Hold a presentation failure at the same time as the storage operation.
+    // The clock fault must still reach degraded mode without presenting the
+    // failed frame or accepting the late storage response.
+    serial.write_all(b"p")?;
+    guest.wait("AXIA: QEMU presentation interrupted\n", 0)?;
+    guest.wait("AXIA: QEMU presentation failed\n", 0)?;
     serial.write_all(b"z")?;
     guest.wait("AXIA: QEMU clock fault interface ready\n", 0)?;
     guest.wait("AXIA: QEMU clock fault idle\n", 0)?;
@@ -199,6 +205,6 @@ fn main() -> Result<()> {
     }
     run(&image, &qemu, false)?;
     run(&image, &qemu, true)?;
-    println!("AXIA: QEMU clock loss with pending storage read and sync OK");
+    println!("AXIA: QEMU clock loss with failed display and pending storage read and sync OK");
     Ok(())
 }
