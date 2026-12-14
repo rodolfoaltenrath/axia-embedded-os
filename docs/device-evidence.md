@@ -22,6 +22,14 @@ O dispositivo USB de armazenamento associado foi apresentado como `VID_1B20&PID_
 
 O conjunto exposto parece ser principalmente aplicativos e dados de navegação, não uma cópia comprovadamente completa do Windows CE ou do firmware. Ainda é necessário confirmar a etiqueta do aparelho, a versão em execução, o caminho de boot e a existência de armazenamento não exposto. Preservar uma cópia do volume e comprovar um caminho de recuperação antes de qualquer alteração no dispositivo.
 
+## DLLs de integração do navegador
+
+Em 14 de dezembro de 2026, a análise estática foi realizada sobre a cópia local verificada, sem executar as DLLs. `Settings.ini` do Sygic contém uma seção `[Drivers]` com caminhos para `Default\Driver.dll` e `Default\Device.dll`; há um comentário junto ao segundo caminho dizendo para não usá-lo. Isso documenta a configuração, mas não prova que a DLL tenha sido carregada na unidade ou em que momento.
+
+`Device.dll` é uma biblioteca PE para Windows CE/ARM com importações por ordinal de `COREDLL.dll`. Ela exporta `KernelGetDebugInfo`, `KernelGetEngineId` e `KernelGetMemoryId` e contém referências textuais a `KernelIoControl`, `coredll.dll` e nomes genéricos de armazenamento. Também há padrões de identificadores parcialmente mascarados; sua finalidade e relação com a unidade não foram confirmadas. O nome `Kernel` nas exportações não prova que seja um componente de inicialização ou um driver de kernel. A análise das exportações e referências não encontrou evidência de que essa DLL controle o boot; não descarta funcionalidades não identificadas pela análise estática.
+
+`Driver.dll` exporta funções com nomes relacionados a GPS, bateria, iluminação e volume, e contém textos com uma lista de portas COM e taxas de comunicação. Esses elementos sugerem uma interface entre o navegador e serviços do Windows CE; a lista representa opções presentes no arquivo, não a porta ou taxa efetivamente usadas pelo aparelho. As tabelas de importação estática examinadas de `Drive.exe`, `DriveCore.dll` e `Library.dll` não citam diretamente as duas DLLs; carregamento dinâmico não foi confirmado nem descartado. SHA-256 da cópia analisada de `Device.dll`: `b75e99761f3aeb9aff69597162e42da3c47389ee74b820167283889facf39edb`.
+
 ## Referência histórica: manual de outro aparelho
 
 Esta referência foi pesquisada quando se acreditava que o alvo seria um Lenoxx GP-430. **Ela não descreve o Multilaser Tracker TV e suas especificações não devem orientar a implementação para a unidade atual.** É mantida apenas para explicar o histórico do projeto.

@@ -195,6 +195,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 ## 5. Descoberta e suporte do dispositivo
 
 - **Em andamento:** [registro de evidências](docs/device-evidence.md) documenta a identificação do Multilaser Tracker TV pelo proprietário e a inspeção somente de leitura do volume conectado em 14/12/2026. Aplicativos para Windows CE/ARM foram encontrados, sem localizar pelos nomes conhecidos uma imagem de boot. O manual de um Lenoxx GP-430 anteriormente considerado não se aplica; placa, processador exato e firmware completo permanecem desconhecidos.
+- **Entregue:** análise estática da cópia local identificou exportações de identificação em `Device.dll` e funções relacionadas a GPS e controles em `Driver.dll`, ambas associadas à configuração do navegador. Não foi encontrada evidência de que `Device.dll` controle o boot; o carregamento efetivo e o comportamento completo não foram observados.
 - **Dependente do hardware:** registrar identificação da placa, SoC, RAM, flash, tela, touch, interfaces, tensões e pontos de teste com evidências e fotos.
 - **Dependente do hardware:** documentar cadeia de boot e meios de recuperação, preservar cópia verificável do firmware e avaliar riscos antes de qualquer alteração física.
 - **Dependente do hardware:** projetar e testar drivers nativos para os controladores efetivamente identificados, começando por inicialização, display, entrada e armazenamento.
