@@ -199,6 +199,7 @@ pub struct PointerGesture {
     down: bool,
     cancelled: bool,
     viewport: Option<Rect>,
+    last_position: Option<(i32, i32)>,
 }
 impl Default for PointerGesture {
     fn default() -> Self {
@@ -207,6 +208,7 @@ impl Default for PointerGesture {
             down: true,
             cancelled: true,
             viewport: None,
+            last_position: None,
         }
     }
 }
@@ -218,6 +220,16 @@ impl PointerGesture {
         self.cancelled = true;
         self.down = true;
         self.viewport = None;
+        self.last_position = None;
+    }
+
+    /// Finish a confirmed release using the most recent valid pressed sample.
+    /// Use only when the input source explicitly reports release but has no
+    /// release coordinate. A missing sample or lost contact is not a release:
+    /// call `cancel` instead. No event is produced after cancellation, viewport
+    /// change, an out-of-bounds sample or startup with a press already active.
+    pub fn release_at_last_position(&mut self, viewport: Rect) -> Option<Event> {
+        self.sample(viewport, true, false, self.last_position)
     }
 
     /// `position` is None if the pointer is unavailable or outside the surface.
@@ -243,6 +255,7 @@ impl PointerGesture {
             self.down = false;
             self.cancelled = false;
             self.viewport = None;
+            self.last_position = None;
             return result;
         }
         if !self.down {
@@ -250,14 +263,19 @@ impl PointerGesture {
             self.viewport = Some(viewport);
             if let Some((x, y)) = position.filter(|&(x, y)| Swipe::contains(viewport, x, y)) {
                 self.swipe.begin(viewport, x, y);
+                self.last_position = Some((x, y));
             } else {
                 self.cancelled = true;
+                self.last_position = None;
             }
         } else if self.viewport != Some(viewport)
             || !position.is_some_and(|(x, y)| Swipe::contains(viewport, x, y))
         {
             self.swipe.cancel();
             self.cancelled = true;
+            self.last_position = None;
+        } else if !self.cancelled {
+            self.last_position = position;
         }
         None
     }
@@ -979,6 +997,44 @@ mod tests {
             Some(Event::Next)
         ));
         assert!(pointer.sample(viewport, true, false, end).is_none());
+    }
+
+    #[test]
+    fn explicit_release_can_use_last_pressed_coordinate_without_masking_loss() {
+        let viewport = Rect::new(0, 0, 480, 272);
+        let changed = Rect::new(0, 0, 400, 272);
+        let mut pointer = PointerGesture::default();
+        // A press already in progress at startup cannot create a swipe.
+        pointer.sample(viewport, true, true, Some((400, 100)));
+        pointer.sample(viewport, true, true, Some((100, 100)));
+        assert!(pointer.release_at_last_position(viewport).is_none());
+
+        pointer.sample(viewport, true, true, Some((400, 100)));
+        pointer.sample(viewport, true, true, Some((100, 105)));
+        assert!(matches!(
+            pointer.release_at_last_position(viewport),
+            Some(Event::Next)
+        ));
+        assert!(pointer.release_at_last_position(viewport).is_none());
+
+        pointer.sample(viewport, true, true, Some((100, 100)));
+        pointer.sample(viewport, true, true, Some((400, 100)));
+        pointer.cancel();
+        assert!(pointer.release_at_last_position(viewport).is_none());
+        pointer.sample(viewport, true, true, Some((100, 100)));
+        pointer.sample(viewport, true, true, None);
+        pointer.sample(viewport, true, true, Some((400, 100)));
+        assert!(pointer.release_at_last_position(viewport).is_none());
+
+        pointer.sample(viewport, true, true, Some((100, 100)));
+        pointer.sample(viewport, true, true, Some((300, 100)));
+        assert!(pointer.release_at_last_position(changed).is_none());
+        pointer.sample(viewport, true, true, Some((100, 100)));
+        pointer.sample(viewport, true, true, Some((300, 100)));
+        assert!(matches!(
+            pointer.release_at_last_position(viewport),
+            Some(Event::Previous)
+        ));
     }
 
     #[test]

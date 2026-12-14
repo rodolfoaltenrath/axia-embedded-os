@@ -446,6 +446,20 @@ extern "C" fn rust_main() -> ! {
         panic!("touch gesture");
     }
     write0(b"AXIA: ARMv6 pointer interruption and swipe OK\n\0");
+    pointer.sample(viewport, true, true, start);
+    pointer.sample(viewport, true, true, end);
+    if !matches!(
+        pointer.release_at_last_position(viewport),
+        Some(axia_ui::Event::Next)
+    ) {
+        panic!("touch release without coordinates");
+    }
+    pointer.sample(viewport, true, true, start);
+    pointer.sample(viewport, true, true, None);
+    if pointer.release_at_last_position(viewport).is_some() {
+        panic!("lost touch produced a swipe");
+    }
+    write0(b"AXIA: ARMv6 coordinate-free release OK\n\0");
     use axia_hal::touch::{AffineTouchMapper, CalibrationPoint};
     let affine = AffineTouchMapper::new(
         [
