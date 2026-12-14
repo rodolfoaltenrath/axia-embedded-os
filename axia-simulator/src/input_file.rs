@@ -72,10 +72,14 @@ mod tests {
             open(&directory.0).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        assert_eq!(
-            open_verified(&directory.0).unwrap_err().kind(),
+        // Windows refuses to open a directory as a file, before its type can
+        // be inspected; elsewhere the opened object is what gets rejected.
+        let refused = if cfg!(windows) {
+            io::ErrorKind::PermissionDenied
+        } else {
             io::ErrorKind::InvalidInput
-        );
+        };
+        assert_eq!(open_verified(&directory.0).unwrap_err().kind(), refused);
     }
 
     #[cfg(unix)]

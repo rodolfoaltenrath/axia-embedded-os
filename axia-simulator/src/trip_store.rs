@@ -103,7 +103,8 @@ impl FileSlots {
 
     /// Check the opened object before reading, truncating or syncing it. On
     /// Unix NOFOLLOW protects the last path component and NONBLOCK prevents a
-    /// FIFO substituted during opening from blocking the caller.
+    /// FIFO substituted during opening from blocking the caller. On Windows a
+    /// reparse point in the last component is opened itself and then rejected.
     fn open_checked(path: &Path, write: bool, create: bool) -> io::Result<File> {
         let mut options = OpenOptions::new();
         options.read(!write).write(write).create(create);
@@ -111,6 +112,12 @@ impl FileSlots {
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let file = options.open(path)?;
         let metadata = file.metadata()?;
@@ -132,10 +139,18 @@ impl FileSlots {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::fs::MetadataExt;
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{
                 GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                FILE_ATTRIBUTE_REPARSE_POINT,
             };
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkpoint slot is a reparse point",
+                ));
+            }
             let mut information = BY_HANDLE_FILE_INFORMATION::default();
             // SAFETY: the owned file handle and output buffer remain valid.
             if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
@@ -359,6 +374,46 @@ mod tests {
         assert!(FileSlots::open_checked(&slot, false, false).is_err());
         assert!(FileSlots::open_checked(&slot, true, true).is_err());
         assert_eq!(fs::read(&other).unwrap(), b"preserve");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opened_slot_rejects_substituted_symbolic_link_before_truncation() {
+        use std::os::windows::fs::symlink_file;
+
+        let directory = TestDirectory::new();
+        let slot = directory.0.join("trip-0.axtr");
+        let other = directory.0.join("trip-1.axtr");
+        fs::write(&slot, b"original").unwrap();
+        fs::write(&other, b"preserve").unwrap();
+
+        // Simulate replacement after the path check but before opening.
+        FileSlots::validate_slot(&slot).unwrap();
+        fs::remove_file(&slot).unwrap();
+        if let Err(error) = symlink_file(&other, &slot) {
+            // Creating links needs Developer Mode or elevation. CI runners are
+            // elevated, so the check is never skipped there.
+            assert!(
+                error.raw_os_error() == Some(1314) && std::env::var_os("CI").is_none(),
+                "{error}"
+            );
+            eprintln!("sem privilégio para criar link simbólico; teste não executado");
+            return;
+        }
+        for (write, create) in [(true, true), (true, false), (false, false)] {
+            assert_eq!(
+                FileSlots::open_checked(&slot, write, create)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(fs::read(&other).unwrap(), b"preserve");
+
+        // Opening a dangling link for writing must not create its target.
+        fs::remove_file(&other).unwrap();
+        assert!(FileSlots::open_checked(&slot, true, true).is_err());
+        assert!(!other.exists());
     }
 
     #[test]
