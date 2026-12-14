@@ -169,6 +169,118 @@ impl Operation {
     }
 }
 
+/// Failures of a timed operation. After any error the operation is terminal;
+/// an in-flight backend may still complete and must not be reused until the
+/// platform has reinitialized it and reloaded both slots.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TimedFailure<E> {
+    Operation(Failure<E>),
+    ClockUnavailable,
+    ClockWentBackwards,
+    DeadlineOverflow,
+    Timeout,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimedDeadline {
+    /// The next poll starts a request or advances a completed phase.
+    Ready,
+    /// The in-flight request must be polled before this exclusive deadline.
+    Waiting(u64),
+    Finished,
+}
+
+/// Applies a per-request timeout to an appearance load or save. It never
+/// cancels I/O and does not schedule a wakeup. The owner must supply a trusted
+/// monotonic clock on every poll and wake for backend completion or deadline.
+/// An unobserved completion at the deadline is treated as a timeout.
+pub struct TimedOperation {
+    operation: Operation,
+    timeout_ms: u64,
+    deadline: Option<u64>,
+    last_now: Option<u64>,
+    finished: bool,
+}
+
+impl TimedOperation {
+    /// Reject a zero timeout and an already finished or in-flight operation.
+    pub fn new(operation: Operation, timeout_ms: u64) -> Option<Self> {
+        (timeout_ms != 0 && !operation.in_flight && !matches!(operation.phase, Phase::Finished))
+            .then_some(Self {
+                operation,
+                timeout_ms,
+                deadline: None,
+                last_now: None,
+                finished: false,
+            })
+    }
+
+    pub fn deadline(&self) -> TimedDeadline {
+        if self.finished {
+            TimedDeadline::Finished
+        } else if let Some(deadline) = self.deadline {
+            TimedDeadline::Waiting(deadline)
+        } else {
+            TimedDeadline::Ready
+        }
+    }
+
+    pub fn poll<S: AsyncSlots>(
+        &mut self,
+        slots: &mut S,
+        now_ms: Option<u64>,
+    ) -> Poll<Result<Option<Checkpoint>, TimedFailure<S::Error>>> {
+        if self.finished {
+            return Poll::Ready(Err(TimedFailure::Finished));
+        }
+        let now = match now_ms {
+            None => {
+                self.finished = true;
+                return Poll::Ready(Err(TimedFailure::ClockUnavailable));
+            }
+            Some(now) if self.last_now.is_some_and(|last| now < last) => {
+                self.finished = true;
+                return Poll::Ready(Err(TimedFailure::ClockWentBackwards));
+            }
+            Some(now) => now,
+        };
+        self.last_now = Some(now);
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.finished = true;
+            return Poll::Ready(Err(TimedFailure::Timeout));
+        }
+        // Check representability before starting the next request; never issue
+        // an operation which cannot be assigned a deadline.
+        let next_deadline = if self.operation.in_flight {
+            self.deadline
+        } else {
+            match now.checked_add(self.timeout_ms) {
+                Some(deadline) => Some(deadline),
+                None => {
+                    self.finished = true;
+                    return Poll::Ready(Err(TimedFailure::DeadlineOverflow));
+                }
+            }
+        };
+        match self.operation.poll(slots) {
+            Poll::Pending => {
+                self.deadline = if self.operation.in_flight {
+                    next_deadline
+                } else {
+                    None
+                };
+                Poll::Pending
+            }
+            Poll::Ready(result) => {
+                self.finished = true;
+                self.deadline = None;
+                Poll::Ready(result.map_err(TimedFailure::Operation))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +352,103 @@ mod tests {
             }
         }
         panic!("operation did not complete");
+    }
+
+    #[test]
+    fn timed_save_load_and_per_request_deadlines() {
+        let mut slots = Backend::default();
+        let expected = Appearance {
+            theme: Theme::Night,
+            high_contrast: true,
+        };
+        let mut save = TimedOperation::new(Operation::save(expected), 10).unwrap();
+        let mut saved = None;
+        for now in 0..30 {
+            let calls = slots.calls;
+            if let Poll::Ready(result) = save.poll(&mut slots, Some(now)) {
+                saved = result.unwrap();
+                break;
+            }
+            assert!(slots.calls - calls <= 1);
+        }
+        assert_eq!(saved.unwrap().appearance, expected);
+        assert_eq!(save.deadline(), TimedDeadline::Finished);
+        assert_eq!(
+            save.poll(&mut slots, Some(50)),
+            Poll::Ready(Err(TimedFailure::Finished))
+        );
+        let mut load = TimedOperation::new(Operation::load(), 10).unwrap();
+        let mut loaded = None;
+        for now in 50..80 {
+            if let Poll::Ready(result) = load.poll(&mut slots, Some(now)) {
+                loaded = result.unwrap();
+                break;
+            }
+        }
+        assert_eq!(loaded.unwrap().appearance, expected);
+    }
+
+    #[test]
+    fn timeout_on_each_request_rejects_late_success_without_polling_backend() {
+        for target in 0..4 {
+            let mut slots = Backend::default();
+            let mut save = TimedOperation::new(Operation::save(Appearance::default()), 10).unwrap();
+            let mut now = 0;
+            // Each request requires one begin, one pending poll, one result.
+            for _ in 0..target {
+                for _ in 0..3 {
+                    assert_eq!(save.poll(&mut slots, Some(now)), Poll::Pending);
+                    now += 1;
+                }
+            }
+            assert_eq!(save.deadline(), TimedDeadline::Ready);
+            assert_eq!(save.poll(&mut slots, Some(now)), Poll::Pending);
+            assert_eq!(save.deadline(), TimedDeadline::Waiting(now + 10));
+            let calls = slots.calls;
+            assert_eq!(
+                save.poll(&mut slots, Some(now + 10)),
+                Poll::Ready(Err(TimedFailure::Timeout))
+            );
+            assert_eq!(slots.calls, calls);
+            assert!(!slots.is_synchronized());
+            assert_eq!(slots.poll(), Poll::Pending);
+            assert!(matches!(slots.poll(), Poll::Ready(Ok(_))));
+            assert_eq!(
+                save.poll(&mut slots, Some(now + 11)),
+                Poll::Ready(Err(TimedFailure::Finished))
+            );
+            assert_eq!(save.deadline(), TimedDeadline::Finished);
+        }
+    }
+
+    #[test]
+    fn timed_operation_latches_clock_faults_and_rejects_inflight_or_overflow() {
+        assert!(TimedOperation::new(Operation::load(), 0).is_none());
+        let mut slots = Backend::default();
+        let mut inflight = Operation::load();
+        assert_eq!(inflight.poll(&mut slots), Poll::Pending);
+        assert!(TimedOperation::new(inflight, 10).is_none());
+        let mut slots = Backend::default();
+        let mut overflow = TimedOperation::new(Operation::load(), 10).unwrap();
+        assert_eq!(
+            overflow.poll(&mut slots, Some(u64::MAX - 9)),
+            Poll::Ready(Err(TimedFailure::DeadlineOverflow))
+        );
+        assert_eq!(slots.calls, 0);
+        for (time, expected) in [
+            (None, TimedFailure::ClockUnavailable),
+            (Some(99), TimedFailure::ClockWentBackwards),
+        ] {
+            let mut slots = Backend::default();
+            let mut operation = TimedOperation::new(Operation::load(), 10).unwrap();
+            assert_eq!(operation.poll(&mut slots, Some(100)), Poll::Pending);
+            assert_eq!(operation.poll(&mut slots, time), Poll::Ready(Err(expected)));
+            assert!(!slots.is_synchronized());
+            assert_eq!(
+                operation.poll(&mut slots, Some(101)),
+                Poll::Ready(Err(TimedFailure::Finished))
+            );
+        }
     }
     #[test]
     fn cooperative_save_and_load_survive_pending_and_repair_corruption() {

@@ -1072,6 +1072,43 @@ extern "C" fn rust_main() -> ! {
         panic!("cooperative appearance stalled");
     }
     write0(b"AXIA: ARMv6 cooperative appearance checkpoint OK\n\0");
+    use axia_ui::appearance_store::cooperative::{
+        AsyncSlots as _, Operation, TimedDeadline, TimedFailure, TimedOperation,
+    };
+    let mut timed = TimedOperation::new(Operation::load(), 10).unwrap();
+    if timed.poll(&mut async_slots, Some(100)) != core::task::Poll::Pending
+        || timed.deadline() != TimedDeadline::Waiting(110)
+        || timed.poll(&mut async_slots, Some(110))
+            != core::task::Poll::Ready(Err(TimedFailure::Timeout))
+        || !matches!(async_slots.poll(), core::task::Poll::Ready(Ok(_)))
+        || timed.poll(&mut async_slots, Some(111))
+            != core::task::Poll::Ready(Err(TimedFailure::Finished))
+    {
+        panic!("timed appearance late response");
+    }
+    // The test has observed the late response; rebuild the synthetic backend
+    // before re-reading, as a real platform must reset its own transport.
+    let mut reinitialized_slots = AsyncAppearance {
+        slots: async_slots.slots,
+        request: None,
+    };
+    let mut timed_load = TimedOperation::new(Operation::load(), 10).unwrap();
+    let mut recovered = false;
+    for now in 120..136 {
+        if let core::task::Poll::Ready(result) =
+            timed_load.poll(&mut reinitialized_slots, Some(now))
+        {
+            if result.unwrap().unwrap().appearance != appearance {
+                panic!("timed appearance reload");
+            }
+            recovered = true;
+            break;
+        }
+    }
+    if !recovered {
+        panic!("timed appearance reload stalled");
+    }
+    write0(b"AXIA: ARMv6 timed appearance recovery OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
