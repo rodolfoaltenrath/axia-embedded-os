@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod appearance_store;
+
 use axia_render::{Color, Framebuffer, Rect};
 use axia_telemetry::{Quality, Reading, Status, Telemetry};
 use core::fmt::{self, Write};

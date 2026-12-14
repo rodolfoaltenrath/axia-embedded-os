@@ -99,7 +99,7 @@ cd axia-embedded-os
 cargo run -p axia-simulator
 ```
 
-Start with night mode and high contrast using `cargo run -p axia-simulator -- --night --high-contrast`. The options are independent and are not saved automatically.
+Start with night mode and high contrast using `cargo run -p axia-simulator -- --night --high-contrast`. Add `--appearance-store directory` to restore preferences on startup and save them on normal exit; changes can be lost if the process stops unexpectedly.
 
 | Key | What happens |
 | --- | --- |
@@ -164,7 +164,7 @@ cd axia-embedded-os
 cargo run -p axia-simulator
 ```
 
-Para iniciar no modo noturno e com contraste reforçado, use `cargo run -p axia-simulator -- --night --high-contrast`. As opções são independentes; a escolha não é salva automaticamente.
+Para iniciar no modo noturno e com contraste reforçado, use `cargo run -p axia-simulator -- --night --high-contrast`. Adicione `--appearance-store diretório` para restaurar as preferências na inicialização e salvá-las ao fechar normalmente; alterações podem ser perdidas se o processo for interrompido.
 
 | Tecla | O que acontece |
 | --- | --- |
@@ -232,7 +232,7 @@ cd axia-embedded-os
 cargo run -p axia-simulator
 ```
 
-Para iniciar con modo nocturno y alto contraste, usa `cargo run -p axia-simulator -- --night --high-contrast`. Las opciones son independientes y no se guardan automáticamente.
+Para iniciar con modo nocturno y alto contraste, usa `cargo run -p axia-simulator -- --night --high-contrast`. Añade `--appearance-store directorio` para restaurar las preferencias al iniciar y guardarlas al salir normalmente; los cambios pueden perderse si el proceso se interrumpe.
 
 | Tecla | Qué pasa |
 | --- | --- |

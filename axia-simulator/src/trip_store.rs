@@ -7,6 +7,7 @@ use axia_telemetry::trip::storage::{Slots, RECORD_SIZE};
 
 pub struct FileSlots {
     directory: PathBuf,
+    appearance: bool,
     // Keep the OS lock alive until the backend is dropped. The lock file is
     // deliberately retained on disk so it cannot be replaced between users.
     lock: File,
@@ -21,22 +22,35 @@ pub struct FileSlots {
 
 impl FileSlots {
     pub fn open(directory: &Path) -> io::Result<Self> {
+        Self::open_kind(directory, false)
+    }
+
+    pub fn open_appearance(directory: &Path) -> io::Result<Self> {
+        Self::open_kind(directory, true)
+    }
+
+    fn open_kind(directory: &Path, appearance: bool) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(directory.join("trip.lock"))?;
+            .open(directory.join(if appearance {
+                "appearance.lock"
+            } else {
+                "trip.lock"
+            }))?;
         lock.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "diretório de viagem já está em uso por outra instância",
+                "armazenamento já está em uso por outra instância",
             ),
             std::fs::TryLockError::Error(error) => error,
         })?;
         Ok(Self {
             directory: directory.to_owned(),
+            appearance,
             lock,
             pending: None,
             dirty: [false; 2],
@@ -45,9 +59,11 @@ impl FileSlots {
     }
 
     fn path(&self, slot: usize) -> io::Result<PathBuf> {
-        match slot {
-            0 => Ok(self.directory.join("trip-0.axtr")),
-            1 => Ok(self.directory.join("trip-1.axtr")),
+        match (self.appearance, slot) {
+            (false, 0) => Ok(self.directory.join("trip-0.axtr")),
+            (false, 1) => Ok(self.directory.join("trip-1.axtr")),
+            (true, 0) => Ok(self.directory.join("appearance-0.axap")),
+            (true, 1) => Ok(self.directory.join("appearance-1.axap")),
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid slot")),
         }
     }
@@ -219,6 +235,27 @@ impl FileSlots {
     }
 }
 
+impl axia_ui::appearance_store::Slots for FileSlots {
+    type Error = io::Error;
+    fn read(
+        &mut self,
+        slot: usize,
+        data: &mut [u8; axia_ui::appearance_store::RECORD_SIZE],
+    ) -> io::Result<()> {
+        <Self as Slots>::read(self, slot, data)
+    }
+    fn write(
+        &mut self,
+        slot: usize,
+        data: &[u8; axia_ui::appearance_store::RECORD_SIZE],
+    ) -> io::Result<()> {
+        <Self as Slots>::write(self, slot, data)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        <Self as Slots>::sync(self)
+    }
+}
+
 impl Drop for FileSlots {
     fn drop(&mut self) {
         // A child created concurrently on Unix can briefly inherit the open
@@ -319,6 +356,34 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn appearance_store_round_trips_and_is_independent_from_trip_slots() {
+        use axia_ui::{appearance_store, Appearance, Theme};
+        let directory = TestDirectory::new();
+        let preference = Appearance {
+            theme: Theme::Night,
+            high_contrast: true,
+        };
+        {
+            let mut trip = FileSlots::open(&directory.0).unwrap();
+            let mut appearance = FileSlots::open_appearance(&directory.0).unwrap();
+            assert!(storage::load(&mut trip).unwrap().is_none());
+            assert!(appearance_store::load(&mut appearance).unwrap().is_none());
+            appearance_store::save(&mut appearance, preference).unwrap();
+            appearance_store::save(&mut appearance, preference).unwrap();
+            assert!(storage::load(&mut trip).unwrap().is_none());
+            assert!(FileSlots::open_appearance(&directory.0).is_err());
+        }
+        let mut appearance = FileSlots::open_appearance(&directory.0).unwrap();
+        let loaded = appearance_store::load(&mut appearance).unwrap().unwrap();
+        assert_eq!(loaded.appearance, preference);
+        assert!(loaded.redundant);
+        fs::write(directory.0.join("appearance-1.axap"), b"truncated").unwrap();
+        let recovered = appearance_store::load(&mut appearance).unwrap().unwrap();
+        assert!(recovered.recovered);
+        assert_eq!(recovered.appearance, preference);
+    }
 
     struct TestDirectory(PathBuf);
     impl TestDirectory {

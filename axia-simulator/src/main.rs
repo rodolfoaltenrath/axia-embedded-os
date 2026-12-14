@@ -372,7 +372,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let appearance = take_appearance_options(&mut args)?;
+    let appearance_path =
+        if let Some(index) = args.iter().position(|arg| arg == "--appearance-store") {
+            if index + 1 >= args.len() {
+                return Err("--appearance-store exige um diretório".into());
+            }
+            args.remove(index);
+            Some(PathBuf::from(args.remove(index)))
+        } else {
+            None
+        };
+    let override_night = args.iter().any(|arg| arg == "--night");
+    let override_contrast = args.iter().any(|arg| arg == "--high-contrast");
+    let overrides = take_appearance_options(&mut args)?;
     let viewport = if args.len() == 4 {
         Rect::new(
             args[0].parse()?,
@@ -383,7 +395,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if args.is_empty() {
         Rect::new(0, 0, 480, 272)
     } else {
-        return Err("uso: axia-simulator [--night] [--high-contrast] [--trip-store diretório] [--touch-calibration arquivo] [--nmea-replay arquivo] [x y largura altura]".into());
+        return Err("uso: axia-simulator [--night] [--high-contrast] [--appearance-store diretório] [--trip-store diretório] [--touch-calibration arquivo] [--nmea-replay arquivo] [x y largura altura]".into());
     };
     if viewport.x < 0
         || viewport.y < 0
@@ -413,6 +425,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
     if simulation.replay.is_some() {
         eprintln!("Axia: velocidade primária usa reprodução NMEA; os tempos são simulados.");
+    }
+    let mut appearance_store = appearance_path
+        .as_deref()
+        .map(FileSlots::open_appearance)
+        .transpose()?;
+    let saved_appearance = appearance_store
+        .as_mut()
+        .map(axia_ui::appearance_store::load)
+        .transpose()
+        .map_err(|error| format!("falha ao carregar aparência: {error:?}"))?
+        .flatten();
+    if saved_appearance.is_some_and(|checkpoint| checkpoint.recovered) {
+        eprintln!("Axia: aparência recuperada de um registro anterior; o outro está corrompido.");
+    }
+    let mut appearance =
+        saved_appearance.map_or(Appearance::default(), |checkpoint| checkpoint.appearance);
+    if override_night {
+        appearance.theme = overrides.theme;
+    }
+    if override_contrast {
+        appearance.high_contrast = overrides.high_contrast;
     }
     let mut store = store_path.as_deref().map(FileSlots::open).transpose()?;
     let checkpoint = if let Some(store) = &mut store {
@@ -644,10 +677,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    if let Some(store) = &mut persistence {
+    let appearance_result = if let Some(store) = &mut appearance_store {
+        let current = kernel.appearance();
+        if saved_appearance.is_none_or(|saved| saved.appearance != current || !saved.redundant) {
+            axia_ui::appearance_store::save(store, current)
+                .map(|_| ())
+                .map_err(|error| format!("falha ao salvar aparência ao fechar: {error:?}"))
+        } else {
+            Ok(())
+        }
+    } else {
+        Ok(())
+    };
+    let trip_result = if let Some(store) = &mut persistence {
         store
             .checkpoint(simulation.trip.snapshot())
-            .map_err(|error| format!("falha ao salvar viagem ao fechar: {error:?}"))?;
+            .map_err(|error| format!("falha ao salvar viagem ao fechar: {error:?}"))
+    } else {
+        Ok(())
+    };
+    match (appearance_result, trip_result) {
+        (Err(appearance), Err(trip)) => return Err(format!("{appearance}; {trip}").into()),
+        (Err(error), _) | (_, Err(error)) => return Err(error.into()),
+        _ => {}
     }
     Ok(())
 }

@@ -956,6 +956,40 @@ extern "C" fn rust_main() -> ! {
         panic!("appearance configuration");
     }
     write0(b"AXIA: ARMv6 appearance configuration OK\n\0");
+    struct AppearanceSlots([[u8; axia_ui::appearance_store::RECORD_SIZE]; 2]);
+    impl axia_ui::appearance_store::Slots for AppearanceSlots {
+        type Error = ();
+        fn read(
+            &mut self,
+            slot: usize,
+            bytes: &mut [u8; axia_ui::appearance_store::RECORD_SIZE],
+        ) -> Result<(), ()> {
+            *bytes = self.0[slot];
+            Ok(())
+        }
+        fn write(
+            &mut self,
+            slot: usize,
+            bytes: &[u8; axia_ui::appearance_store::RECORD_SIZE],
+        ) -> Result<(), ()> {
+            self.0[slot] = *bytes;
+            Ok(())
+        }
+        fn sync(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+    let mut appearance_slots = AppearanceSlots([[0xff; axia_ui::appearance_store::RECORD_SIZE]; 2]);
+    axia_ui::appearance_store::save(&mut appearance_slots, appearance).unwrap();
+    axia_ui::appearance_store::save(&mut appearance_slots, appearance).unwrap();
+    appearance_slots.0[1][8] ^= 1;
+    let restored = axia_ui::appearance_store::load(&mut appearance_slots)
+        .unwrap()
+        .unwrap();
+    if !restored.recovered || restored.appearance != appearance {
+        panic!("appearance checkpoint recovery");
+    }
+    write0(b"AXIA: ARMv6 appearance checkpoint recovery OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
