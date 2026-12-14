@@ -85,6 +85,14 @@ impl RetryDelay {
     pub fn deadline(&self) -> Result<Option<u64>, RetryFault> {
         self.fault.map_or(Ok(self.deadline), Err)
     }
+
+    /// Share a clock fault detected by the kernel's independent high-water
+    /// mark. An earlier fault always remains authoritative.
+    pub(crate) fn latch_clock_fault(&mut self, fault: RetryFault) {
+        if self.fault.is_none() {
+            self.fault = Some(fault);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -130,6 +130,34 @@ impl WaitPlatform for FailingPresenter<'_, '_> {
         Ok(())
     }
 }
+
+// Synthetic clock whose second observation regresses inside one kernel cycle.
+struct RegressingClock<P> {
+    inner: P,
+    reads: u8,
+}
+impl<P: Platform> Platform for RegressingClock<P> {
+    type PresentError = P::PresentError;
+    fn poll_input(&mut self) -> Option<Input> {
+        self.inner.poll_input()
+    }
+    fn take_telemetry(&mut self) -> Option<Sample> {
+        self.inner.take_telemetry()
+    }
+    fn monotonic_ms(&mut self) -> Option<u64> {
+        self.reads += 1;
+        Some(if self.reads == 1 { 100 } else { 99 })
+    }
+    fn framebuffer(&mut self) -> Framebuffer<'_> {
+        self.inner.framebuffer()
+    }
+    fn present(&mut self) -> Result<(), Self::PresentError> {
+        self.inner.present()
+    }
+    fn present_damage(&mut self, damage: Rect) -> Result<(), Self::PresentError> {
+        self.inner.present_damage(damage)
+    }
+}
 impl Platform for FailingPresenter<'_, '_> {
     type PresentError = ();
     fn poll_input(&mut self) -> Option<Input> {
@@ -848,6 +876,24 @@ extern "C" fn rust_main() -> ! {
         panic!("presentation recovery state");
     }
     write0(b"AXIA: ARMv6 deferred presentation retry OK\n\0");
+    failing.inner.input = Some(Input::Next);
+    let mut unstable = RegressingClock {
+        inner: failing,
+        reads: 0,
+    };
+    let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+    let mut retry = axia_kernel::presentation::RetryDelay::new(100).unwrap();
+    if !matches!(
+        kernel.run_once_with_retry(&mut unstable, &mut retry),
+        Err(axia_kernel::RetryIterationError::Clock(
+            axia_kernel::presentation::RetryFault::ClockWentBackwards
+        ))
+    ) || retry.deadline() != Err(axia_kernel::presentation::RetryFault::ClockWentBackwards)
+        || kernel.screen() != axia_ui::Screen::Engine
+    {
+        panic!("retry clock regression within iteration");
+    }
+    write0(b"AXIA: ARMv6 retry clock regression observed OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
