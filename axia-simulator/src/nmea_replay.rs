@@ -11,6 +11,90 @@ pub struct Replay {
     cursor: usize,
 }
 
+/// Aggregate only; source sentences, positions and fix times are not retained
+/// in the report. Each entry is one file line, not necessarily a GPS sample.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Inspection {
+    pub lines: u32,
+    pub valid_speed: u32,
+    pub unavailable_speed: u32,
+    pub other: u32,
+    pub invalid: u32,
+    pub checksum_errors: u32,
+    pub framing_errors: u32,
+    pub unsupported: u32,
+    pub invalid_content: u32,
+    pub min_speed_kmh: Option<u16>,
+    pub max_speed_kmh: Option<u16>,
+}
+
+impl Inspection {
+    pub fn from_replay(mut replay: Replay) -> Self {
+        let mut report = Self::default();
+        loop {
+            match replay.next_event() {
+                Event::End => break,
+                Event::Speed(reading) => {
+                    report.lines += 1;
+                    if reading.quality == axia_telemetry::Quality::Valid {
+                        report.valid_speed += 1;
+                        report.min_speed_kmh = Some(
+                            report
+                                .min_speed_kmh
+                                .map_or(reading.value, |n| n.min(reading.value)),
+                        );
+                        report.max_speed_kmh = Some(
+                            report
+                                .max_speed_kmh
+                                .map_or(reading.value, |n| n.max(reading.value)),
+                        );
+                    } else {
+                        report.unavailable_speed += 1;
+                    }
+                }
+                Event::Other => {
+                    report.lines += 1;
+                    report.other += 1;
+                }
+                Event::Invalid(error) => {
+                    report.lines += 1;
+                    report.invalid += 1;
+                    match error {
+                        nmea::Error::Checksum => report.checksum_errors += 1,
+                        nmea::Error::Framing | nmea::Error::TooLong | nmea::Error::Interrupted => {
+                            report.framing_errors += 1
+                        }
+                        nmea::Error::Unsupported => report.unsupported += 1,
+                        nmea::Error::InvalidStatus
+                        | nmea::Error::InvalidFix
+                        | nmea::Error::InvalidSpeed => report.invalid_content += 1,
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    pub fn print(&self) {
+        println!("Linhas: {}", self.lines);
+        println!("Velocidade valida: {}", self.valid_speed);
+        println!("Velocidade indisponivel: {}", self.unavailable_speed);
+        println!("Outras sentencas verificadas: {}", self.other);
+        println!(
+            "Linhas rejeitadas: {} (checksum: {}, formato: {}, nao suportadas: {}, conteudo: {})",
+            self.invalid,
+            self.checksum_errors,
+            self.framing_errors,
+            self.unsupported,
+            self.invalid_content
+        );
+        match (self.min_speed_kmh, self.max_speed_kmh) {
+            (Some(min), Some(max)) => println!("Velocidade observada: {min} a {max} km/h"),
+            _ => println!("Velocidade observada: indisponivel"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Speed(Reading<u16>),
@@ -78,6 +162,30 @@ impl Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(payload: &str) -> String {
+        let checksum = payload.bytes().fold(0, |sum, byte| sum ^ byte);
+        format!("${payload}*{checksum:02X}\r\n")
+    }
+
+    #[test]
+    fn inspection_separates_unsupported_and_malformed_fixes_without_inventing_speed() {
+        let mut input = String::new();
+        for payload in [
+            "GARMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W",
+            "GPRMC,123519,A,9907.038,N,01131.000,E,022.4,084.4,230394,003.1,W",
+            "GPRMC,123519,A,4807.038,N,01131.000,E,fast,084.4,230394,003.1,W",
+        ] {
+            input.push_str(&frame(payload));
+        }
+        let report = Inspection::from_replay(Replay::from_bytes(input.into_bytes()));
+        assert_eq!(report.lines, 3);
+        assert_eq!(report.invalid, 3);
+        assert_eq!(report.unsupported, 1);
+        assert_eq!(report.invalid_content, 2);
+        assert_eq!(report.min_speed_kmh, None);
+        assert_eq!(report.max_speed_kmh, None);
+    }
 
     #[test]
     fn valid_invalid_void_and_end_are_independent_samples() {

@@ -88,3 +88,56 @@ fn replay_interval_is_validated_before_opening_files_or_a_window() {
         assert!(!String::from_utf8_lossy(&result.stderr).contains("intervalo NMEA"));
     }
 }
+
+#[test]
+fn inspect_reports_mixed_stream_without_opening_window_or_exposing_positions() {
+    let directory = TestDirectory::new();
+    let input = directory.0.join("recording.nmea");
+    let content = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n$GPRMC,broken*00\r\npartial";
+    fs::write(&input, content).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+        .arg("--inspect-nmea")
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = String::from_utf8(result.stdout).unwrap();
+    for text in [
+        "Linhas: 5",
+        "Velocidade valida: 1",
+        "Velocidade indisponivel: 1",
+        "Outras sentencas verificadas: 1",
+        "Linhas rejeitadas: 2",
+        "checksum: 1, formato: 1",
+        "Velocidade observada: 41 a 41 km/h",
+    ] {
+        assert!(output.contains(text), "missing {text:?} in {output:?}");
+    }
+    assert!(!output.contains("4807.038"));
+    assert!(!output.contains("01131.000"));
+    assert_eq!(fs::read(&input).unwrap(), content);
+}
+
+#[test]
+fn inspect_empty_and_invalid_inputs_are_explicit() {
+    let directory = TestDirectory::new();
+    let input = directory.0.join("empty.nmea");
+    fs::write(&input, []).unwrap();
+    let run = |path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+            .arg("--inspect-nmea")
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let empty = run(&input);
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("Velocidade observada: indisponivel"));
+    assert!(!run(&directory.0).status.success());
+    fs::write(&input, vec![b'x'; 65_537]).unwrap();
+    assert!(!run(&input).status.success());
+}

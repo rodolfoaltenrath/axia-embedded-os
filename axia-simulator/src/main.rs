@@ -354,6 +354,16 @@ fn take_replay_interval(args: &mut Vec<String>, has_replay: bool) -> Result<u64,
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--inspect-nmea") {
+        if args.len() != 2 {
+            return Err("uso: axia-simulator --inspect-nmea arquivo".into());
+        }
+        nmea_replay::Inspection::from_replay(nmea_replay::Replay::load(std::path::Path::new(
+            &args[1],
+        ))?)
+        .print();
+        return Ok(());
+    }
     if args.first().is_some_and(|arg| {
         arg == "--export-fixtures"
             || arg == "--export-visual-matrix"
