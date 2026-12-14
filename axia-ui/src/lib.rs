@@ -1515,6 +1515,108 @@ mod tests {
         }
     }
     #[test]
+    fn mixed_navigation_and_viewport_changes_match_fresh_frames() {
+        const WIDTH: usize = 240;
+        const HEIGHT: usize = 136;
+        let viewports = [
+            Rect::new(0, 0, 240, 136),
+            Rect::new(23, 11, 193, 109),
+            Rect::new(-21, -13, 180, 110),
+            Rect::new(250, 10, 80, 80),
+            Rect::new(5, 30, 211, 71),
+        ];
+        let screens = [Screen::Home, Screen::Engine, Screen::Trip];
+        for format in [PixelFormat::Rgb565, PixelFormat::Xrgb8888] {
+            let bpp = match format {
+                PixelFormat::Rgb565 => 2,
+                PixelFormat::Xrgb8888 => 4,
+            };
+            let stride = WIDTH * bpp + 5;
+            let mut actual = std::vec![0xa5; stride * HEIGHT];
+            let mut dashboard = Dashboard::new(viewports[0]);
+            let mut data = Telemetry::default();
+            let mut screen = Screen::Home;
+            let mut night = false;
+            let mut contrast = false;
+            for step in 0..48 {
+                let before = actual.clone();
+                // Accumulate several changes before rendering, as the kernel
+                // does when events and telemetry arrive together.
+                dashboard.set_viewport(viewports[(step + 2) % viewports.len()]);
+                let viewport = viewports[(step * 3 + 1) % viewports.len()];
+                dashboard.set_viewport(viewport);
+                if step % 2 == 0 {
+                    screen = screens[(step / 2) % screens.len()];
+                    dashboard.event(Event::Select(screen));
+                }
+                if step % 3 == 0 {
+                    night = !night;
+                    dashboard.event(Event::ToggleTheme);
+                }
+                if step % 5 == 0 {
+                    contrast = !contrast;
+                    dashboard.event(Event::ToggleContrast);
+                }
+                data.speed = Reading::valid((step * 13) as u16);
+                data.rpm = Reading::valid((step * 157) as u16);
+                data.distance_tenths = Reading::valid((step * 101) as u32);
+                data.status = if step % 4 == 0 {
+                    Status::Warning
+                } else {
+                    Status::Normal
+                };
+                dashboard.update(data);
+                let damage = dashboard.render_damage(
+                    &mut Framebuffer::new(&mut actual, WIDTH as u32, HEIGHT as u32, stride, format)
+                        .unwrap(),
+                );
+
+                let mut expected = std::vec![0xa5; stride * HEIGHT];
+                let mut clean = Dashboard::new(viewport);
+                clean.event(Event::Select(screen));
+                if night {
+                    clean.event(Event::ToggleTheme);
+                }
+                if contrast {
+                    clean.event(Event::ToggleContrast);
+                }
+                clean.update(data);
+                clean.render(
+                    &mut Framebuffer::new(
+                        &mut expected,
+                        WIDTH as u32,
+                        HEIGHT as u32,
+                        stride,
+                        format,
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(
+                    actual, expected,
+                    "step={step} viewport={viewport:?} bpp={bpp}"
+                );
+                for y in 0..HEIGHT {
+                    for x in 0..WIDTH {
+                        let offset = y * stride + x * bpp;
+                        if before[offset..offset + bpp] != actual[offset..offset + bpp] {
+                            let rect = damage.expect("changed pixels require damage");
+                            assert!(
+                                x as i64 >= i64::from(rect.x)
+                                    && (x as i64) < i64::from(rect.x) + i64::from(rect.w)
+                                    && y as i64 >= i64::from(rect.y)
+                                    && (y as i64) < i64::from(rect.y) + i64::from(rect.h),
+                                "step={step}, changed pixel ({x}, {y}) outside {rect:?}"
+                            );
+                        }
+                    }
+                    assert!(actual[y * stride + WIDTH * bpp..(y + 1) * stride]
+                        .iter()
+                        .all(|&byte| byte == 0xa5));
+                }
+            }
+        }
+    }
+    #[test]
     fn numeric_values_shrink_to_fit_before_using_placeholder() {
         assert_eq!(fitted_size("90", 32, 42), Some(32));
         assert!(fitted_size("100", 32, 42).is_some());
