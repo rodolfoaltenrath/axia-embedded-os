@@ -4,6 +4,7 @@
 use axia_hal::clock::CounterClock;
 use axia_hal::{Input, Platform};
 use axia_kernel::boot_history::{History, RECORD_SIZE};
+use axia_kernel::presentation::RetryDelay;
 use axia_kernel::timers::Timers;
 use axia_kernel::{ClockStatus, Kernel};
 use axia_render::{Framebuffer, PixelFormat, Rect};
@@ -61,16 +62,20 @@ impl Platform for Board {
         self.present_damage(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32))
     }
     fn present_damage(&mut self, damage: Rect) -> Result<(), ()> {
-        if self.fail_present {
-            return Err(());
-        }
         let area = damage.intersect(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
         for y in area.y as usize..area.y as usize + area.h as usize {
             let start = y * STRIDE + area.x as usize * 2;
             let end = start + area.w as usize * 2;
             self.screen[start..end].copy_from_slice(&self.pixels[start..end]);
+            if self.fail_present {
+                return Err(());
+            }
         }
-        Ok(())
+        if self.fail_present {
+            Err(())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -104,6 +109,8 @@ fn days_of_logical_operation_keep_time_display_and_trip_consistent() {
     let mut previous_elapsed = 0;
     let mut failures = 0;
     let mut presented = 0;
+    let mut deferred = 0;
+    let mut retry = RetryDelay::new(1_000).unwrap();
 
     for step in 0..8_000 {
         // Mostly short steps, with occasional silences of up to half an hour.
@@ -180,8 +187,18 @@ fn days_of_logical_operation_keep_time_display_and_trip_consistent() {
             _ => None,
         };
         board.fail_present = random.below(25) == 0;
+        if !retry.ready(Some(now)).unwrap() {
+            let iteration = kernel.run_once_deferred(&mut board);
+            assert_eq!(iteration.clock_status, ClockStatus::Available);
+            assert!(!iteration.presented && kernel.presentation_pending());
+            deferred += 1;
+            continue;
+        }
         match kernel.run_once(&mut board) {
             Ok(iteration) => {
+                if iteration.presented {
+                    retry.succeeded();
+                }
                 assert_eq!(iteration.clock_status, ClockStatus::Available);
                 presented += u32::from(iteration.presented);
                 assert!(
@@ -195,15 +212,18 @@ fn days_of_logical_operation_keep_time_display_and_trip_consistent() {
                     "step {step}"
                 );
             }
-            Err(()) => failures += 1,
+            Err(()) => {
+                failures += 1;
+                retry.failed(Some(now)).unwrap();
+            }
         }
     }
     // Guard against a schedule that silently stops exercising the paths.
     assert!(board.now > 24 * 60 * 60 * 1_000, "{}", board.now);
     assert!(wraps > 20, "{wraps}");
     assert!(
-        failures > 100 && presented > 3_000,
-        "{failures} {presented}"
+        failures > 100 && presented > 3_000 && deferred > 100,
+        "{failures} {presented} {deferred}"
     );
 }
 

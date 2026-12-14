@@ -5,6 +5,7 @@
 #![no_std]
 
 pub mod boot_history;
+pub mod presentation;
 pub mod timers;
 pub mod watchdog;
 
@@ -109,6 +110,25 @@ impl Kernel {
         &mut self,
         platform: &mut P,
     ) -> Result<Iteration, P::PresentError> {
+        self.run_iteration(platform, true)
+    }
+
+    /// Process input and telemetry and retain the resulting damage without
+    /// presenting it. Use this while a platform-controlled retry is delayed.
+    /// The platform must retain framebuffer contents until presentation succeeds.
+    pub fn run_once_deferred<P: Platform>(&mut self, platform: &mut P) -> Iteration {
+        // This path never calls a fallible presentation method.
+        match self.run_iteration(platform, false) {
+            Ok(iteration) => iteration,
+            Err(_) => unreachable!(),
+        }
+    }
+
+    fn run_iteration<P: Platform>(
+        &mut self,
+        platform: &mut P,
+        present: bool,
+    ) -> Result<Iteration, P::PresentError> {
         const LIMIT: usize = 32;
         self.diagnostics.iterations = self.diagnostics.iterations.saturating_add(1);
         let mut events = [None; LIMIT];
@@ -180,8 +200,8 @@ impl Kernel {
         if rendered {
             self.diagnostics.renders = self.diagnostics.renders.saturating_add(1);
         }
-        let presented = self.present_pending.is_some();
-        if let Some(damage) = self.present_pending {
+        let presented = present && self.present_pending.is_some();
+        if let Some(damage) = self.present_pending.filter(|_| present) {
             if let Err(error) = platform.present_damage(damage) {
                 self.diagnostics.presentation_errors =
                     self.diagnostics.presentation_errors.saturating_add(1);
@@ -190,7 +210,11 @@ impl Kernel {
             self.diagnostics.presentations = self.diagnostics.presentations.saturating_add(1);
             self.present_pending = None;
         }
-        self.pending_clock_fault = None;
+        // A deferred framebuffer must still show the fault before subsequent
+        // samples can conceal it, as with a failed presentation.
+        if self.present_pending.is_none() {
+            self.pending_clock_fault = None;
+        }
         Ok(Iteration {
             inputs: count,
             received_telemetry,
@@ -223,6 +247,35 @@ impl Kernel {
         external_deadline_ms: Option<u64>,
     ) -> Result<DriveResult, DriveError<P::PresentError, P::WaitError>> {
         let iteration = self.run_once(platform).map_err(DriveError::Present)?;
+        self.wait_after_iteration(platform, iteration, external_deadline_ms)
+    }
+
+    /// Process work without presenting, then wait using the earliest telemetry
+    /// or caller deadline. Pass the presentation retry deadline as an external
+    /// deadline; the caller must combine it with all other platform deadlines.
+    /// When presentation is pending and no external deadline is supplied,
+    /// this method does not wait; the caller must arrange a retry or wakeup.
+    pub fn drive_once_deferred_until<P: WaitPlatform>(
+        &mut self,
+        platform: &mut P,
+        external_deadline_ms: Option<u64>,
+    ) -> Result<DriveResult, DriveError<P::PresentError, P::WaitError>> {
+        let iteration = self.run_once_deferred(platform);
+        if self.presentation_pending() && external_deadline_ms.is_none() {
+            return Ok(DriveResult {
+                iteration,
+                waited: false,
+            });
+        }
+        self.wait_after_iteration(platform, iteration, external_deadline_ms)
+    }
+
+    fn wait_after_iteration<P: WaitPlatform>(
+        &mut self,
+        platform: &mut P,
+        iteration: Iteration,
+        external_deadline_ms: Option<u64>,
+    ) -> Result<DriveResult, DriveError<P::PresentError, P::WaitError>> {
         let waited =
             !iteration.more_input_possible && iteration.clock_status == ClockStatus::Available;
         if waited {
@@ -237,6 +290,10 @@ impl Kernel {
             }
         }
         Ok(DriveResult { iteration, waited })
+    }
+    /// Whether a retained framebuffer region still needs presentation.
+    pub fn presentation_pending(&self) -> bool {
+        self.present_pending.is_some()
     }
     pub fn screen(&self) -> Screen {
         self.dashboard.screen()
@@ -820,6 +877,148 @@ mod tests {
             fail_wait: false,
             inject_input: false,
         }
+    }
+
+    #[test]
+    fn deferred_presentation_processes_work_and_waits_for_retry_or_expiry() {
+        use axia_telemetry::Sample;
+        use presentation::RetryDelay;
+        let mut platform = wait_platform();
+        platform.inner.remaining = 33;
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                speed: Reading::valid(40),
+                ..Telemetry::default()
+            },
+            Some(0),
+        ));
+        platform.inner.fail = true;
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 50);
+        let mut retry = RetryDelay::new(100).unwrap();
+        assert_eq!(
+            kernel.drive_once(&mut platform),
+            Err(DriveError::Present(()))
+        );
+        assert!(kernel.presentation_pending());
+        retry.failed(Some(0)).unwrap();
+        assert_eq!(platform.inner.presentations, 1);
+        platform.inner.now = Some(10);
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                speed: Reading::valid(42),
+                ..Telemetry::default()
+            },
+            Some(10),
+        ));
+        assert!(!retry.ready(Some(10)).unwrap());
+        let deferred = kernel
+            .drive_once_deferred_until(&mut platform, retry.deadline().unwrap())
+            .unwrap();
+        assert_eq!(deferred.iteration.inputs, 1);
+        assert!(deferred.iteration.received_telemetry && deferred.iteration.rendered);
+        assert!(!deferred.iteration.presented && deferred.waited);
+        assert_eq!(platform.inner.presentations, 1);
+        assert_eq!(platform.deadline, Some(60));
+        assert!(kernel.presentation_pending());
+
+        platform.inner.now = Some(60);
+        let expired = kernel
+            .drive_once_deferred_until(&mut platform, retry.deadline().unwrap())
+            .unwrap();
+        assert!(expired.iteration.rendered && !expired.iteration.presented);
+        assert_eq!(platform.deadline, Some(100));
+        platform.inner.now = Some(100);
+        assert!(retry.ready(Some(100)).unwrap());
+        assert_eq!(kernel.run_once(&mut platform), Err(()));
+        retry.failed(Some(100)).unwrap();
+        assert_eq!(retry.deadline(), Ok(Some(200)));
+        platform.inner.now = Some(200);
+        platform.inner.fail = false;
+        assert!(retry.ready(Some(200)).unwrap());
+        let recovered = kernel.run_once(&mut platform).unwrap();
+        assert!(recovered.presented);
+        retry.succeeded();
+        assert!(!kernel.presentation_pending());
+        assert_eq!(retry.deadline(), Ok(None));
+        assert_eq!(kernel.diagnostics().presentation_errors, 2);
+        assert_eq!(kernel.diagnostics().inputs, 33);
+    }
+
+    #[test]
+    fn deferred_presentation_retains_clock_fault_until_frame_is_presented() {
+        use axia_telemetry::Sample;
+        let mut platform = wait_platform();
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                speed: Reading::valid(40),
+                ..Telemetry::default()
+            },
+            Some(0),
+        ));
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        kernel.run_once(&mut platform).unwrap();
+        platform.inner.now = None;
+        let lost = kernel.run_once_deferred(&mut platform);
+        assert_eq!(lost.clock_status, ClockStatus::Unavailable);
+        assert!(kernel.presentation_pending());
+        platform.inner.now = Some(1);
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                speed: Reading::valid(41),
+                ..Telemetry::default()
+            },
+            Some(1),
+        ));
+        let deferred = kernel
+            .drive_once_deferred_until(&mut platform, Some(100))
+            .unwrap();
+        assert_eq!(deferred.iteration.clock_status, ClockStatus::Unavailable);
+        assert!(!deferred.waited);
+        assert_eq!(kernel.pending_clock_fault(), Some(ClockStatus::Unavailable));
+        let visible = kernel.run_once(&mut platform).unwrap();
+        assert_eq!(visible.clock_status, ClockStatus::Unavailable);
+        assert!(visible.presented);
+        assert_eq!(kernel.pending_clock_fault(), None);
+        assert_eq!(
+            kernel.run_once(&mut platform).unwrap().clock_status,
+            ClockStatus::Available
+        );
+    }
+
+    #[test]
+    fn deferred_pending_frame_does_not_wait_without_external_deadline() {
+        let mut platform = wait_platform();
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let first = kernel
+            .drive_once_deferred_until(&mut platform, None)
+            .unwrap();
+        assert!(first.iteration.rendered && kernel.presentation_pending());
+        assert!(!first.waited);
+        assert_eq!(platform.calls, 0);
+        let scheduled = kernel
+            .drive_once_deferred_until(&mut platform, Some(25))
+            .unwrap();
+        assert!(scheduled.waited);
+        assert_eq!(platform.deadline, Some(25));
+    }
+
+    #[test]
+    fn deferred_wait_drains_input_backlog_before_waiting() {
+        let mut platform = wait_platform();
+        platform.inner.remaining = 33;
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let first = kernel
+            .drive_once_deferred_until(&mut platform, Some(25))
+            .unwrap();
+        assert_eq!(first.iteration.inputs, 32);
+        assert!(!first.waited);
+        assert_eq!(platform.calls, 0);
+        let second = kernel
+            .drive_once_deferred_until(&mut platform, Some(25))
+            .unwrap();
+        assert_eq!(second.iteration.inputs, 1);
+        assert!(second.waited && kernel.presentation_pending());
+        assert_eq!(platform.deadline, Some(25));
     }
 
     #[test]

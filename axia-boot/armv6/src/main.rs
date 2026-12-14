@@ -114,6 +114,38 @@ impl Platform for MemoryPlatform<'_> {
     }
 }
 
+// Synthetic presentation failures for this QEMU-only memory framebuffer.
+struct FailingPresenter<'a, 'b> {
+    inner: &'a mut MemoryPlatform<'b>,
+    now: u64,
+    failures: u8,
+    attempts: u8,
+}
+impl Platform for FailingPresenter<'_, '_> {
+    type PresentError = ();
+    fn poll_input(&mut self) -> Option<Input> {
+        self.inner.poll_input()
+    }
+    fn take_telemetry(&mut self) -> Option<Sample> {
+        self.inner.take_telemetry()
+    }
+    fn monotonic_ms(&mut self) -> Option<u64> {
+        Some(self.now)
+    }
+    fn framebuffer(&mut self) -> Framebuffer<'_> {
+        self.inner.framebuffer()
+    }
+    fn present(&mut self) -> Result<(), ()> {
+        self.attempts += 1;
+        if self.failures != 0 {
+            self.failures -= 1;
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[no_mangle]
 extern "C" fn rust_main() -> ! {
     // SAFETY: startup cleared BSS and this single-core test enters once.
@@ -735,6 +767,47 @@ extern "C" fn rust_main() -> ! {
         panic!("watchdog did not latch");
     }
     write0(b"AXIA: ARMv6 watchdog policy OK\n\0");
+    let mut retry = axia_kernel::presentation::RetryDelay::new(100).unwrap();
+    let mut retry_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+    let mut failing = FailingPresenter {
+        inner: &mut platform,
+        now: 0,
+        failures: 2,
+        attempts: 0,
+    };
+    if retry_kernel.run_once(&mut failing).is_ok() || !retry_kernel.presentation_pending() {
+        panic!("initial presentation failure");
+    }
+    retry.failed(Some(0)).unwrap();
+    failing.inner.input = Some(Input::Next);
+    failing.now = 50;
+    if retry.ready(Some(50)).unwrap() {
+        panic!("premature presentation retry");
+    }
+    let deferred = retry_kernel.run_once_deferred(&mut failing);
+    if deferred.inputs != 1
+        || deferred.presented
+        || failing.attempts != 1
+        || retry_kernel.screen() != axia_ui::Screen::Engine
+        || !retry_kernel.presentation_pending()
+    {
+        panic!("deferred presentation work");
+    }
+    failing.now = 100;
+    if !retry.ready(Some(100)).unwrap() || retry_kernel.run_once(&mut failing).is_ok() {
+        panic!("presentation retry failure");
+    }
+    retry.failed(Some(100)).unwrap();
+    failing.now = 200;
+    if !retry.ready(Some(200)).unwrap() || !retry_kernel.run_once(&mut failing).unwrap().presented {
+        panic!("presentation recovery");
+    }
+    retry.succeeded();
+    if retry_kernel.presentation_pending() || retry.deadline() != Ok(None) || failing.attempts != 3
+    {
+        panic!("presentation recovery state");
+    }
+    write0(b"AXIA: ARMv6 deferred presentation retry OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
