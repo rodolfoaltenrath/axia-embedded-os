@@ -30,6 +30,21 @@ Em 14 de dezembro de 2026, a análise estática foi realizada sobre a cópia loc
 
 `Driver.dll` exporta funções com nomes relacionados a GPS, bateria, iluminação e volume, e contém textos com uma lista de portas COM e taxas de comunicação. Esses elementos sugerem uma interface entre o navegador e serviços do Windows CE; a lista representa opções presentes no arquivo, não a porta ou taxa efetivamente usadas pelo aparelho. As tabelas de importação estática examinadas de `Drive.exe`, `DriveCore.dll` e `Library.dll` não citam diretamente as duas DLLs; carregamento dinâmico não foi confirmado nem descartado. SHA-256 da cópia analisada de `Device.dll`: `b75e99761f3aeb9aff69597162e42da3c47389ee74b820167283889facf39edb`.
 
+### Levantamento das bibliotecas acessíveis
+
+Em 14 de dezembro de 2026 foram examinados os cabeçalhos PE, as tabelas de importação e exportação das 41 DLLs da cópia local, usando `llvm-readobj`; nomes selecionados também foram procurados como texto ASCII e UTF-16 nos arquivos do Sygic. Todas declaram o subsistema Windows CE GUI, com tipo ARM (`0x01c0`) ou Thumb (`0x01c2`). Isso descreve os binários distribuídos, não a versão do Windows CE em execução nem a revisão da CPU. A análise foi estática, sem carregar ou executar os programas.
+
+| Arquivos | Indícios observados | Limite da conclusão |
+| --- | --- | --- |
+| `DRIVERS\Default\Device.dll`, `SDCARD.DLL`, `SDCARD60.DLL` | As três exportam `KernelGetDebugInfo`, `KernelGetEngineId` e `KernelGetMemoryId`, com importações de `COREDLL.dll` por ordinal. São arquivos diferentes, com hashes distintos. | A interface comum sugere alternativas de integração de identidade; os nomes e a interface não demonstram que controlem a inicialização nem que estejam em uso. O sufixo `60` não confirma a versão instalada do sistema. |
+| `DRIVERS\Default\Driver.dll` | Exporta 15 funções, incluindo operações de GPS, bateria, brilho, volume e espera; importa `COREDLL.dll` por ordinal. | Os nomes descrevem a interface oferecida ao aplicativo, sem estabelecer registradores, protocolos ou dispositivos físicos reais. |
+| `Library.dll` | Contém os textos `Device.dll`, `Driver.dll` e nomes de funções exportadas, inclusive `KernelGetMemoryId`, `KernelGpsOpen` e `KernelSetBacklight`. | A associação reforça a hipótese de integração pelo aplicativo, mas a presença de texto não prova carregamento dinâmico, chamada ou execução na unidade. |
+| `TMC.DLL`, bibliotecas `TMC*` e `igo\GPSTMC.DLL` | Exportações relacionadas a mensagens TMC, receptor, sintonia e, em algumas variantes, dados GPS/NMEA. `TMCGNS.DLL` e `GPSTMC.DLL` têm 30 exportações e hashes diferentes. | A distribuição de variantes não comprova receptor TMC, protocolo GPS ou porta ativa neste aparelho. |
+| Bibliotecas `Loq*`, `LTTS*`, `TTS.DLL`, `VAUTOV5.DLL`, `babiledll.dll` e `NSCUBE.DLL` | Nomes e exportações relacionadas a texto, voz e síntese de fala. | São indícios de componentes de áudio dos navegadores, não identificação de hardware. |
+| `DriveCore.dll`, `Library.dll`, `LIBCWCE.DLL` | Bibliotecas gerais dos aplicativos, com numerosas exportações; `DriveCore.dll` importa estaticamente `Library.dll`. | Não constituem, por si, uma imagem do sistema ou evidência do caminho de boot. |
+
+O levantamento identifica interfaces e famílias funcionais, mas não é uma engenharia reversa completa de todas as rotinas. Os binários proprietários e dados pessoais da cópia permanecem fora do repositório.
+
 ## Referência histórica: manual de outro aparelho
 
 Esta referência foi pesquisada quando se acreditava que o alvo seria um Lenoxx GP-430. **Ela não descreve o Multilaser Tracker TV e suas especificações não devem orientar a implementação para a unidade atual.** É mantida apenas para explicar o histórico do projeto.
