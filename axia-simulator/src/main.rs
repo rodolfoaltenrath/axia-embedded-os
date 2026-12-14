@@ -8,9 +8,13 @@ mod trip_store;
 
 use axia_hal::{
     touch::{AffineTouchMapper, Axis, TouchMapper},
-    Input,
+    Input, Platform,
 };
-use axia_kernel::{timers::Timers, Kernel};
+use axia_kernel::{
+    presentation::{RetryDelay, RetryFault},
+    timers::Timers,
+    Iteration, Kernel,
+};
 use axia_render::Rect;
 use axia_telemetry::{
     aggregate::Timed,
@@ -398,6 +402,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_target_fps(30);
     let mut platform = DesktopPlatform::new(window);
     let mut kernel = Kernel::new(viewport);
+    let mut presentation_retry = RetryDelay::new(500).unwrap();
     let mut viewport_preview = ViewportPreview::new(viewport);
     const SAMPLE: usize = 0;
     const CHECKPOINT: usize = 1;
@@ -539,7 +544,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .is_some_and(Persistence::needs_attention),
         );
         loop {
-            let iteration = kernel.run_once(&mut platform)?;
+            let iteration =
+                match simulator_iteration(&mut kernel, &mut platform, &mut presentation_retry) {
+                    Ok(iteration) => iteration,
+                    Err(SimulatorIterationError::Present(error)) => {
+                        eprintln!(
+                            "Axia: falha ao apresentar quadro; nova tentativa em 500 ms: {error}"
+                        );
+                        platform.presenter.update();
+                        break;
+                    }
+                    Err(SimulatorIterationError::Clock(error)) => {
+                        return Err(format!(
+                            "falha no relógio de apresentação do simulador: {error:?}"
+                        )
+                        .into());
+                    }
+                };
             if !iteration.presented {
                 // The host still needs its event pump even when the renderer is idle.
                 platform.presenter.update();
@@ -555,6 +576,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| format!("falha ao salvar viagem ao fechar: {error:?}"))?;
     }
     Ok(())
+}
+
+enum SimulatorIterationError<E> {
+    Present(E),
+    Clock(RetryFault),
+}
+
+/// Keep processing work while presentation is delayed. A failed attempt uses
+/// the clock after the call, so even a slow failure receives the full delay.
+fn simulator_iteration<P: Platform>(
+    kernel: &mut Kernel,
+    platform: &mut P,
+    retry: &mut RetryDelay,
+) -> Result<Iteration, SimulatorIterationError<P::PresentError>> {
+    if !retry
+        .ready(platform.monotonic_ms())
+        .map_err(SimulatorIterationError::Clock)?
+    {
+        return Ok(kernel.run_once_deferred(platform));
+    }
+    match kernel.run_once(platform) {
+        Ok(iteration) => {
+            if iteration.presented {
+                retry.succeeded();
+            }
+            Ok(iteration)
+        }
+        Err(error) => {
+            retry
+                .failed(platform.monotonic_ms())
+                .map_err(SimulatorIterationError::Clock)?;
+            Err(SimulatorIterationError::Present(error))
+        }
+    }
 }
 
 fn update_local_warning<P>(
@@ -589,6 +644,104 @@ fn attempt_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_presentation_is_delayed_while_input_and_telemetry_continue() {
+        use axia_render::{Framebuffer, PixelFormat};
+        use std::collections::VecDeque;
+
+        struct Display {
+            framebuffer: Vec<u8>,
+            screen: Vec<u8>,
+            inputs: VecDeque<Input>,
+            sample: Option<Sample>,
+            now: Option<u64>,
+            attempts: usize,
+            failures: usize,
+        }
+        impl Platform for Display {
+            type PresentError = ();
+            fn poll_input(&mut self) -> Option<Input> {
+                self.inputs.pop_front()
+            }
+            fn take_telemetry(&mut self) -> Option<Sample> {
+                self.sample.take()
+            }
+            fn monotonic_ms(&mut self) -> Option<u64> {
+                self.now
+            }
+            fn framebuffer(&mut self) -> Framebuffer<'_> {
+                Framebuffer::new(
+                    &mut self.framebuffer,
+                    480,
+                    272,
+                    480 * 4,
+                    PixelFormat::Xrgb8888,
+                )
+                .unwrap()
+            }
+            fn present(&mut self) -> Result<(), ()> {
+                self.attempts += 1;
+                if self.failures > 0 {
+                    self.failures -= 1;
+                    // Simulate a presentation that takes 30 ms before failing.
+                    self.now = self.now.map(|now| now + 30);
+                    return Err(());
+                }
+                self.screen.copy_from_slice(&self.framebuffer);
+                Ok(())
+            }
+        }
+        let mut display = Display {
+            framebuffer: vec![0; 480 * 272 * 4],
+            screen: vec![0; 480 * 272 * 4],
+            inputs: VecDeque::new(),
+            sample: None,
+            now: Some(0),
+            attempts: 0,
+            failures: 2,
+        };
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut retry = RetryDelay::new(500).unwrap();
+        assert!(matches!(
+            simulator_iteration(&mut kernel, &mut display, &mut retry),
+            Err(SimulatorIterationError::Present(()))
+        ));
+        assert_eq!(retry.deadline(), Ok(Some(530)));
+        display.inputs.push_back(Input::Engine);
+        display.sample = Some(Sample::uniform(Telemetry::default(), Some(30)));
+        let deferred = simulator_iteration(&mut kernel, &mut display, &mut retry)
+            .unwrap_or_else(|_| panic!("deferred iteration failed"));
+        assert_eq!(deferred.inputs, 1);
+        assert!(deferred.received_telemetry && !deferred.presented);
+        assert_eq!(kernel.screen(), axia_ui::Screen::Engine);
+        assert_eq!(display.attempts, 1);
+        display.now = Some(529);
+        simulator_iteration(&mut kernel, &mut display, &mut retry)
+            .unwrap_or_else(|_| panic!("early retry"));
+        assert_eq!(display.attempts, 1);
+        display.now = Some(530);
+        assert!(matches!(
+            simulator_iteration(&mut kernel, &mut display, &mut retry),
+            Err(SimulatorIterationError::Present(()))
+        ));
+        assert_eq!(retry.deadline(), Ok(Some(1_060)));
+        display.inputs.push_back(Input::Trip);
+        simulator_iteration(&mut kernel, &mut display, &mut retry)
+            .unwrap_or_else(|_| panic!("deferred iteration failed"));
+        display.now = Some(1_060);
+        let recovered = simulator_iteration(&mut kernel, &mut display, &mut retry)
+            .unwrap_or_else(|_| panic!("recovery failed"));
+        assert!(recovered.presented);
+        assert_eq!(kernel.screen(), axia_ui::Screen::Trip);
+        assert_eq!(display.screen, display.framebuffer);
+        assert_eq!(retry.deadline(), Ok(None));
+        display.now = None;
+        assert!(matches!(
+            simulator_iteration(&mut kernel, &mut display, &mut retry),
+            Err(SimulatorIterationError::Clock(RetryFault::ClockUnavailable))
+        ));
+        assert_eq!(display.attempts, 3);
+    }
     #[test]
     fn simulated_clock_discontinuity_keeps_trip_incomplete_until_reset() {
         let mut simulation = Simulation::new();

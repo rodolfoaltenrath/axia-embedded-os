@@ -226,6 +226,58 @@ mod tests {
         assert_eq!(platform.presenter.calls, 2);
     }
     #[test]
+    fn desktop_retry_presents_damage_accumulated_during_outage() {
+        use axia_kernel::presentation::RetryDelay;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Capture {
+            fail: bool,
+            calls: usize,
+            screen: Vec<u32>,
+        }
+        impl Presenter for Capture {
+            type Error = ();
+            fn present(&mut self, pixels: &[u32]) -> Result<(), ()> {
+                self.calls += 1;
+                if self.fail {
+                    return Err(());
+                }
+                self.screen = pixels.to_vec();
+                Ok(())
+            }
+        }
+        let mut platform = DesktopPlatform::new(Capture::default());
+        let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+        let mut retry = RetryDelay::new(60_000).unwrap();
+        assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());
+        let before = platform.presenter.screen.clone();
+        platform.presenter.fail = true;
+        platform.enqueue(Input::Engine);
+        assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_err());
+        platform.enqueue(Input::Trip);
+        assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());
+        assert_eq!(platform.presenter.calls, 2);
+        assert_eq!(platform.presenter.screen, before);
+        assert_eq!(kernel.screen(), Screen::Trip);
+
+        platform.started = Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .unwrap();
+        platform.presenter.fail = false;
+        assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());
+        assert_eq!(platform.presenter.calls, 3);
+        assert_ne!(platform.presenter.screen, before);
+        let expected: Vec<_> = platform
+            .framebuffer
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| u32::from_le_bytes(*pixel))
+            .collect();
+        assert_eq!(platform.presenter.screen, expected);
+    }
+    #[test]
     fn full_input_queue_reports_error_and_preserves_existing_commands() {
         let mut platform = DesktopPlatform::new(TestPresenter::default());
         for _ in 0..64 {
