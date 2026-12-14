@@ -96,7 +96,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src, llvm-tools, clippy
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm binutils
+      - run: python3 -m unittest discover -s scripts -p test_qemu_stack_probe.py
       - run: rustc --edition 2021 -D warnings scripts/check-reproducible.rs -o /tmp/axia-check-reproducible
       - run: /tmp/axia-check-reproducible armv6
       - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi -- -D warnings

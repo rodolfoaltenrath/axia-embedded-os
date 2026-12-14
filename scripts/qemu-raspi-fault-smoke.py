@@ -7,6 +7,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from qemu_stack_probe import measure_stacks
 
 
 def run_probe(image, qemu, command, fault):
@@ -73,7 +74,13 @@ def run_probe(image, qemu, command, fault):
                                 if not part:
                                     raise RuntimeError("monitor disconnected")
                                 data += part
+                            return data
                         prompt()
+                        def monitor_command(command):
+                            mon.sendall(command.encode())
+                            return prompt()
+                        usage = measure_stacks(image, directory, monitor_command, ("system", "irq", "fault"))
+                        print("QEMU observed written stack: " + usage)
                         mon.sendall(b"system_reset\n")
                         prompt()
                         expected_line = b"AXIA: retained address=0x%08x\n" % expected_address

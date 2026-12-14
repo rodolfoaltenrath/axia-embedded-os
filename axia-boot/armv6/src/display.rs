@@ -50,6 +50,25 @@ _start:
 1:  cmp r0, r1
     strlo r2, [r0], #4
     blo 1b
+    .if {paint_stacks}
+    @ This is still before the first call: the system stack has no live frames.
+    ldr r2, =0xa5a5a5a5
+    ldr r0, =__stack_bottom
+    ldr r1, =__stack_top
+3:  cmp r0, r1
+    strlo r2, [r0], #4
+    blo 3b
+    ldr r0, =display_irq_stack
+    ldr r1, =display_irq_stack_top
+4:  cmp r0, r1
+    strlo r2, [r0], #4
+    blo 4b
+    ldr r0, =display_fault_stack
+    ldr r1, =display_fault_stack_top
+5:  cmp r0, r1
+    strlo r2, [r0], #4
+    blo 5b
+    .endif
     ldr r0, =display_irq_vectors
     mrc p15, 0, r1, c1, c0, 0
     bic r1, r1, #0x2000
@@ -119,9 +138,11 @@ display_irq_stack_top:
 
     .section .bss.display_fault_stack, "aw", %nobits
     .balign 8
+display_fault_stack:
     .space 4096
 display_fault_stack_top:
-"#
+"#,
+    paint_stacks = const cfg!(feature = "qemu-display-probe") as usize,
 );
 
 #[cfg(feature = "qemu-display-probe")]

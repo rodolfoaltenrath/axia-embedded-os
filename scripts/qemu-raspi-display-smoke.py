@@ -6,6 +6,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from qemu_stack_probe import measure_stacks
 
 
 def main():
@@ -387,6 +388,15 @@ def main():
                         input_conn.sendall(b"i")
                         wait_for_marker(b"AXIA: QEMU speed source primary", primary)
                         print("AXIA: QEMU invalid speed, fallback, display and trip gap OK")
+                        def monitor_command(command):
+                            conn.sendall(command.encode())
+                            return read_prompt()
+                        monitor_command("stop\n")
+                        try:
+                            usage = measure_stacks(args.image, directory, monitor_command, ("system", "irq"))
+                        finally:
+                            monitor_command("cont\n")
+                        print("AXIA: QEMU live dashboard written stack: " + usage)
             finally:
                 process.terminate()
                 try:
