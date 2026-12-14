@@ -894,6 +894,21 @@ extern "C" fn rust_main() -> ! {
         panic!("retry clock regression within iteration");
     }
     write0(b"AXIA: ARMv6 retry clock regression observed OK\n\0");
+    // A replacement policy or direct iteration must not forget the valid
+    // precheck at 100 after the following synthetic read regressed to 99.
+    unstable.inner.now = 99;
+    if kernel.run_once(&mut unstable.inner).unwrap().clock_status
+        != axia_kernel::ClockStatus::WentBackwards
+    {
+        panic!("retry precheck high water lost");
+    }
+    unstable.inner.now = 100;
+    if kernel.run_once(&mut unstable.inner).unwrap().clock_status
+        != axia_kernel::ClockStatus::Available
+    {
+        panic!("retry precheck clock recovery");
+    }
+    write0(b"AXIA: ARMv6 retry precheck high water OK\n\0");
     // A separate producer may detect clock loss before the kernel's next read.
     // Recovery of the synthetic clock must not conceal that report.
     let mut external_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));

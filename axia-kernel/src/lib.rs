@@ -171,11 +171,15 @@ impl Kernel {
                 return Err(RetryIterationError::Clock(fault));
             }
         };
-        if initial_now
-            .zip(self.last_now_ms)
-            .is_some_and(|(now, last)| now < last)
-        {
-            retry.latch_clock_fault(presentation::RetryFault::ClockWentBackwards);
+        if let Some(now) = initial_now {
+            if self.last_now_ms.is_some_and(|last| now < last) {
+                retry.latch_clock_fault(presentation::RetryFault::ClockWentBackwards);
+            } else {
+                // This read was accepted by both the retry policy and the
+                // kernel. Preserve it even if the next read fails or regresses
+                // and the caller later replaces the retry policy.
+                self.last_now_ms = Some(now);
+            }
         }
         match self.run_iteration(platform, may_present, Some(&mut *retry)) {
             Ok(iteration) => {
@@ -1182,6 +1186,34 @@ mod tests {
             Err(RetryIterationError::Clock(RetryFault::ClockWentBackwards))
         );
         assert_eq!(retry.deadline(), Err(RetryFault::ClockWentBackwards));
+    }
+
+    #[test]
+    fn retry_precheck_updates_kernel_high_water_even_if_next_read_fails() {
+        use presentation::{RetryDelay, RetryFault};
+        for (second, fault) in [
+            (Some(150), RetryFault::ClockWentBackwards),
+            (None, RetryFault::ClockUnavailable),
+        ] {
+            let mut platform = sequenced_clock([Some(200), second, None, None], false);
+            let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+            let mut retry = RetryDelay::new(10).unwrap();
+            assert_eq!(
+                kernel.run_once_with_retry(&mut platform, &mut retry),
+                Err(RetryIterationError::Clock(fault))
+            );
+            assert_eq!(kernel.last_now_ms, Some(200));
+
+            // Replacing the policy does not create a new kernel clock epoch.
+            let mut replacement = RetryDelay::new(10).unwrap();
+            platform.index = 0;
+            platform.readings = [Some(175), Some(201), None, None];
+            assert_eq!(
+                kernel.run_once_with_retry(&mut platform, &mut replacement),
+                Err(RetryIterationError::Clock(RetryFault::ClockWentBackwards))
+            );
+            assert_eq!(kernel.last_now_ms, Some(200));
+        }
     }
 
     #[test]
