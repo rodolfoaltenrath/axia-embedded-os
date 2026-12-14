@@ -76,6 +76,8 @@ No Windows, `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\memor
 
 A arquitetura e limitações estão em [architecture.md](architecture.md); as referências originais estão em `assets/references`. As bibliotecas `axia-render`, `axia-telemetry`, `axia-ui` e `axia-kernel` são `no_std`; a janela é somente uma ferramenta de desenvolvimento. O núcleo também inicializa nas bancadas QEMU [Cortex-M3](../axia-boot/README.md) e [ARMv7-A](../axia-boot/virt/README.md), com renderização em memória. Ele ainda não inicializa no hardware real; gerenciamento de memória, interrupções e drivers permanecem para etapas futuras.
 
+No Windows com WSL e QEMU configurados, `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/qemu-raspi-appearance-smoke.ps1` compila e testa a variante que compartilha o transporte de persistência entre viagem e aparência. O teste usa arquivos temporários no host, sem acessar o aparelho.
+
 Para comparar o preenchimento de retângulos com a referência por pixel no computador de desenvolvimento, execute `cargo run --release -p axia-render --example bench_fill`. O resultado depende do compilador e do computador e não representa uma medição no dispositivo embarcado.
 
 Para comparar círculos preenchidos por linhas com uma referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_circle`. O programa confere a igualdade dos quadros nos dois formatos e informa tempos do host; não mede desempenho no aparelho.

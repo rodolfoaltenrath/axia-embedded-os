@@ -57,12 +57,26 @@ impl AsyncSlots for AsyncHostSlots {
         }
         let mut tx = [0; RECORD_SIZE + 2];
         let (tx_len, expected) = match request {
-            Request::Read(slot) if slot < 2 => {
+            Request::Read(slot)
+                if slot
+                    < if cfg!(feature = "qemu-display-appearance") {
+                        4
+                    } else {
+                        2
+                    } =>
+            {
                 tx[0] = b'R';
                 tx[1] = slot as u8;
                 (2, RECORD_SIZE + 1)
             }
-            Request::Write(slot, data) if slot < 2 => {
+            Request::Write(slot, data)
+                if slot
+                    < if cfg!(feature = "qemu-display-appearance") {
+                        4
+                    } else {
+                        2
+                    } =>
+            {
                 tx[0] = b'W';
                 tx[1] = slot as u8;
                 tx[2..].copy_from_slice(&data);
@@ -131,5 +145,46 @@ impl AsyncSlots for AsyncHostSlots {
         };
         self.transaction = None;
         Poll::Ready(Ok(response))
+    }
+}
+
+/// Appearance uses distinct slots on the same single-request QEMU transport.
+/// The caller must hold exclusive ownership throughout an entire journal
+/// operation, including the gaps between individual backend requests.
+#[cfg(feature = "qemu-display-appearance")]
+pub struct AppearanceSlots<'a> {
+    pub shared: &'a mut axia_telemetry::trip::storage::cooperative::TimedSlots<AsyncHostSlots>,
+    pub now: u64,
+}
+
+#[cfg(feature = "qemu-display-appearance")]
+impl axia_ui::appearance_store::cooperative::AsyncSlots for AppearanceSlots<'_> {
+    type Error = axia_telemetry::trip::storage::cooperative::TimedError<Error>;
+    fn is_synchronized(&self) -> bool {
+        self.shared.is_synchronized()
+    }
+    fn begin(
+        &mut self,
+        request: axia_ui::appearance_store::cooperative::Request,
+    ) -> Result<(), Self::Error> {
+        use axia_ui::appearance_store::cooperative::Request as AppearanceRequest;
+        let request = match request {
+            AppearanceRequest::Read(slot) if slot < 2 => Request::Read(slot + 2),
+            AppearanceRequest::Write(slot, bytes) if slot < 2 => Request::Write(slot + 2, bytes),
+            AppearanceRequest::Sync => Request::Sync,
+            _ => return Err(axia_telemetry::trip::storage::cooperative::TimedError::Protocol),
+        };
+        self.shared.begin(request, self.now)
+    }
+    fn poll(
+        &mut self,
+    ) -> Poll<Result<axia_ui::appearance_store::cooperative::Response, Self::Error>> {
+        use axia_ui::appearance_store::cooperative::Response as AppearanceResponse;
+        self.shared.poll(self.now).map(|result| {
+            result.map(|response| match response {
+                Response::Read(bytes) => AppearanceResponse::Read(bytes),
+                Response::Done => AppearanceResponse::Done,
+            })
+        })
     }
 }

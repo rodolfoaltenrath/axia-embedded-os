@@ -33,7 +33,7 @@ def sync_directory(directory):
 
 
 class StoreService:
-    def __init__(self, conn, directory, fail_first_sync=False, hold_first_sync=False, hold_first_read=False, fail_sync_at=None, hold_sync_at=None):
+    def __init__(self, conn, directory, fail_first_sync=False, hold_first_sync=False, hold_first_read=False, fail_sync_at=None, hold_sync_at=None, hold_read_slot=None):
         self.conn = conn
         self.directory = directory
         self.fail_first_sync = fail_first_sync
@@ -43,6 +43,7 @@ class StoreService:
         self.sync_started = threading.Event()
         self.release_sync = threading.Event()
         self.hold_first_read = hold_first_read
+        self.hold_read_slot = hold_read_slot
         self.read_started = threading.Event()
         self.release_read = threading.Event()
         self.pending = None
@@ -54,7 +55,7 @@ class StoreService:
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def path(self, slot):
-        if slot > 1:
+        if slot > 3:
             raise ValueError("slot inválido")
         return os.path.join(self.directory, f"slot-{slot}.bin")
 
@@ -72,6 +73,8 @@ class StoreService:
                     raise ValueError(f"operação desconhecida: {op!r}")
                 self.stats[op] += 1
                 if op == b"R":
+                    if self.pending is not None:
+                        raise ValueError("leitura entre gravação e sincronização")
                     slot = read_exact(self.conn, 1)[0]
                     try:
                         with open(self.path(slot), "rb") as source:
@@ -80,8 +83,9 @@ class StoreService:
                             data = bytes(SIZE)
                     except FileNotFoundError:
                         data = b"\xff" * SIZE
-                    if self.hold_first_read:
+                    if self.hold_first_read or slot == self.hold_read_slot:
                         self.hold_first_read = False
+                        self.hold_read_slot = None
                         self.read_started.set()
                         if not self.release_read.wait(timeout=6):
                             raise TimeoutError("teste não liberou a leitura")
@@ -164,7 +168,7 @@ def connect(path, process):
 
 
 class Guest:
-    def __init__(self, qemu, image, directory, phase, fail_first_sync=False, hold_first_sync=False, hold_first_read=False, fail_sync_at=None, hold_sync_at=None):
+    def __init__(self, qemu, image, directory, phase, fail_first_sync=False, hold_first_sync=False, hold_first_read=False, fail_sync_at=None, hold_sync_at=None, hold_read_slot=None):
         serial = os.path.join(directory, f"input-{phase}.sock")
         storage = os.path.join(directory, f"storage-{phase}.sock")
         monitor = os.path.join(directory, f"monitor-{phase}.sock")
@@ -183,7 +187,7 @@ class Guest:
         self.monitor = None
         try:
             store_conn = connect(storage, self.process)
-            self.service = StoreService(store_conn, directory, fail_first_sync, hold_first_sync, hold_first_read, fail_sync_at, hold_sync_at)
+            self.service = StoreService(store_conn, directory, fail_first_sync, hold_first_sync, hold_first_read, fail_sync_at, hold_sync_at, hold_read_slot)
             self.service.thread.start()
             self.wait(b"AXIA: QEMU raspi0 display ready")
             self.input = connect(serial, self.process)

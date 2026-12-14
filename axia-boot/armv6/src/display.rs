@@ -607,6 +607,8 @@ struct DisplayPlatform<'a> {
     source_change: bool,
     viewport_toggle: bool,
     control_pending: bool,
+    #[cfg(feature = "qemu-display-appearance")]
+    appearance_changed: bool,
     #[cfg(all(feature = "qemu-display-probe", not(feature = "qemu-display-storage")))]
     clock_retry: bool,
     #[cfg(feature = "qemu-display-probe")]
@@ -670,8 +672,20 @@ impl Platform for DisplayPlatform<'_> {
                 b'3' => return Some(Input::Trip),
                 b'[' => return Some(Input::Previous),
                 b']' => return Some(Input::Next),
-                b'n' | b'N' => return Some(Input::ToggleTheme),
-                b'k' | b'K' => return Some(Input::ToggleContrast),
+                b'n' | b'N' => {
+                    #[cfg(feature = "qemu-display-appearance")]
+                    {
+                        self.appearance_changed = true;
+                    }
+                    return Some(Input::ToggleTheme);
+                }
+                b'k' | b'K' => {
+                    #[cfg(feature = "qemu-display-appearance")]
+                    {
+                        self.appearance_changed = true;
+                    }
+                    return Some(Input::ToggleContrast);
+                }
                 b'v' | b'V' => {
                     // Preserve toggle parity if several bytes are drained in
                     // one kernel iteration before the outer loop handles them.
@@ -1358,6 +1372,8 @@ extern "C" fn rust_main() -> ! {
         source_change: false,
         viewport_toggle: false,
         control_pending: false,
+        #[cfg(feature = "qemu-display-appearance")]
+        appearance_changed: false,
         #[cfg(all(feature = "qemu-display-probe", not(feature = "qemu-display-storage")))]
         clock_retry: false,
         #[cfg(feature = "qemu-display-probe")]
@@ -1377,6 +1393,12 @@ extern "C" fn rust_main() -> ! {
     };
     let mut kernel =
         Kernel::with_telemetry_timeout(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32), 5_000);
+    #[cfg(feature = "qemu-display-appearance")]
+    let mut appearance =
+        axia_ui::appearance_store::cooperative::Coordinator::new(kernel.appearance(), 3_000)
+            .expect("appearance timeout");
+    #[cfg(feature = "qemu-display-appearance")]
+    let mut appearance_fault = false;
     #[cfg(feature = "qemu-display-probe")]
     verify_partial_copy(&mut platform);
     let result = kernel.run_once(&mut platform).unwrap();
@@ -1485,6 +1507,10 @@ extern "C" fn rust_main() -> ! {
         let Some((_, now)) = platform.clock.sample() else {
             enter_clock_fault!('main_loop);
         };
+        #[cfg(feature = "qemu-display-appearance")]
+        if core::mem::take(&mut platform.appearance_changed) {
+            appearance.request(kernel.appearance());
+        }
         #[cfg(feature = "qemu-display-probe")]
         if core::mem::take(&mut platform.presentation_toggle) {
             platform.presentation_interrupted = !platform.presentation_interrupted;
@@ -1676,7 +1702,14 @@ extern "C" fn rust_main() -> ! {
             let checkpoint_writer = checkpoint_writer
                 .as_mut()
                 .expect("loaded checkpoint policy");
-            if !checkpoint_writer.is_busy() && retry_at.is_none_or(|deadline| now >= deadline) {
+            #[cfg(feature = "qemu-display-appearance")]
+            let appearance_owns_transport = appearance.holds_transport();
+            #[cfg(not(feature = "qemu-display-appearance"))]
+            let appearance_owns_transport = false;
+            if !appearance_owns_transport
+                && !checkpoint_writer.is_busy()
+                && retry_at.is_none_or(|deadline| now >= deadline)
+            {
                 if let Some((state, force)) = save_queue.next(trip.snapshot()) {
                     retry_at = None;
                     if !checkpoint_writer
@@ -1732,6 +1765,46 @@ extern "C" fn rust_main() -> ! {
                 }
             }
         }
+        #[cfg(feature = "qemu-display-appearance")]
+        if persistence_enabled && loader.is_none() {
+            use axia_ui::appearance_store::cooperative::{CoordinatorDeadline, CoordinatorEvent};
+            let trip_busy = checkpoint_writer
+                .as_ref()
+                .is_some_and(|writer| writer.is_busy());
+            let may_start = !trip_busy && !save_queue.has_pending();
+            if appearance.holds_transport()
+                || (may_start && appearance.deadline() != CoordinatorDeadline::Idle)
+            {
+                let mut slots = display_storage::AppearanceSlots {
+                    shared: &mut async_slots,
+                    now,
+                };
+                match appearance.poll(&mut slots, Some(now)) {
+                    Poll::Pending => {}
+                    Poll::Ready(Ok(CoordinatorEvent::Loaded(value))) => {
+                        kernel.set_appearance(value);
+                        write0(b"AXIA: QEMU appearance loaded\n\0");
+                        if value.theme == axia_ui::Theme::Night {
+                            write0(b"AXIA: QEMU appearance night\n\0");
+                        }
+                        if value.high_contrast {
+                            write0(b"AXIA: QEMU appearance high contrast\n\0");
+                        }
+                    }
+                    Poll::Ready(Ok(CoordinatorEvent::Saved(_))) => {
+                        write0(b"AXIA: QEMU appearance saved\n\0");
+                    }
+                    Poll::Ready(Ok(CoordinatorEvent::Idle)) => {}
+                    Poll::Ready(Err(_)) => {
+                        appearance_fault = true;
+                        storage_fault = true;
+                        persistence_enabled = false;
+                        timers.cancel(1).unwrap();
+                        write0(b"AXIA: QEMU appearance storage unavailable\n\0");
+                    }
+                }
+            }
+        }
         let selected = sources.evaluate(Some(now));
         if selected.clock_error {
             panic!("source clock");
@@ -1740,8 +1813,20 @@ extern "C" fn rust_main() -> ! {
         // independently published status still says normal.
         let missing_speed = !selected.missing_required(RequiredFields::SPEED).is_empty();
         #[cfg(feature = "qemu-display-storage")]
-        let local_warning =
-            supervision.is_none() || storage_fault || missing_speed || reported_drops != 0;
+        let local_warning = supervision.is_none()
+            || storage_fault
+            || missing_speed
+            || reported_drops != 0
+            || cfg!(feature = "qemu-display-appearance") && {
+                #[cfg(feature = "qemu-display-appearance")]
+                {
+                    appearance_fault || appearance.needs_attention()
+                }
+                #[cfg(not(feature = "qemu-display-appearance"))]
+                {
+                    false
+                }
+            };
         #[cfg(not(feature = "qemu-display-storage"))]
         let local_warning = supervision.is_none() || missing_speed || reported_drops != 0;
         kernel.set_local_warning(local_warning);
@@ -1805,6 +1890,23 @@ extern "C" fn rust_main() -> ! {
                 Some(next) => Some(deadline.map_or(next, |old| old.min(next))),
                 None => deadline,
             }
+        } else {
+            deadline
+        };
+        #[cfg(feature = "qemu-display-appearance")]
+        let deadline = if persistence_enabled
+            && loader.is_none()
+            && appearance.deadline()
+                != axia_ui::appearance_store::cooperative::CoordinatorDeadline::Idle
+        {
+            let poll_at = now.checked_add(20).unwrap_or(now);
+            let next = match appearance.deadline() {
+                axia_ui::appearance_store::cooperative::CoordinatorDeadline::Waiting(at) => {
+                    poll_at.min(at)
+                }
+                _ => poll_at,
+            };
+            Some(deadline.map_or(next, |old| old.min(next)))
         } else {
             deadline
         };

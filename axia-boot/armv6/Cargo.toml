@@ -9,6 +9,7 @@ qemu-armv6 = []
 qemu-display = ["qemu-armv6"]
 qemu-display-probe = ["qemu-display"]
 qemu-display-storage = ["qemu-display"]
+qemu-display-appearance = ["qemu-display-storage"]
 qemu-irq = ["qemu-armv6"]
 qemu-storage = ["qemu-armv6"]
 
