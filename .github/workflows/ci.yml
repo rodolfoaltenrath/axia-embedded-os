@@ -27,6 +27,7 @@ jobs:
       - run: rustfmt --edition 2021 --check scripts/qemu-legacy-boot-smoke.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-mps2-nmea-smoke.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-clock-fault-storage.rs
+      - run: rustfmt --edition 2021 --check scripts/memory-budget.rs
       - run: cargo check --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -58,11 +59,15 @@ jobs:
       - run: /tmp/axia-repro-tests
       - run: rustc --edition 2021 -D warnings scripts/check-reproducible.rs -o /tmp/axia-check-reproducible
       - run: /tmp/axia-check-reproducible mps2
+      - run: rustc --edition 2021 -D warnings --test scripts/memory-budget.rs -o /tmp/axia-memory-budget-tests
+      - run: /tmp/axia-memory-budget-tests
+      - run: rustc --edition 2021 -D warnings scripts/memory-budget.rs -o /tmp/axia-memory-budget
       - run: /tmp/axia-check-reproducible virt
       - run: cargo clippy --locked -p axia-boot --features smoke --target thumbv7m-none-eabi -- -D warnings
       - run: cargo clippy --locked -p axia-boot-virt --features smoke --target armv7a-none-eabi -- -D warnings
       - run: cargo build --locked -p axia-boot --features smoke --target thumbv7m-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/thumbv7m-none-eabi/release/axia-qemu-mps2
+      - run: /tmp/axia-memory-budget target/thumbv7m-none-eabi/release/axia-qemu-mps2 163840 270336
       - run: timeout 60s qemu-system-arm -M mps2-an385 -nographic -semihosting-config enable=on,target=native -kernel target/thumbv7m-none-eabi/release/axia-qemu-mps2
       - run: cargo clippy --locked -p axia-boot --features nmea-serial-smoke --target thumbv7m-none-eabi -- -D warnings
       - run: cargo build --locked -p axia-boot --features nmea-serial-smoke --target thumbv7m-none-eabi --release
@@ -81,6 +86,7 @@ jobs:
       - run: timeout 60s python3 scripts/qemu-mps2-recovery-smoke.py target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog
       - run: cargo build --locked -p axia-boot-virt --features smoke --target armv7a-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/armv7a-none-eabi/release/axia-qemu-virt
+      - run: /tmp/axia-memory-budget target/armv7a-none-eabi/release/axia-qemu-virt 131072 270336
       - run: timeout 60s qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
 
   armv6-experimental:
@@ -96,6 +102,8 @@ jobs:
       - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi -- -D warnings
       - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-armv6 --target armv6-none-eabi --release
       - run: $(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-size --format=sysv target/armv6-none-eabi/release/axia-qemu-armv6
+      - run: rustc --edition 2021 -D warnings scripts/memory-budget.rs -o /tmp/axia-memory-budget
+      - run: /tmp/axia-memory-budget target/armv6-none-eabi/release/axia-qemu-armv6 212992 270336
       - run: timeout 60s qemu-system-arm -M raspi0 -nographic -semihosting-config enable=on,target=native -kernel target/armv6-none-eabi/release/axia-qemu-armv6
       - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-irq --bin axia-qemu-raspi-irq --target armv6-none-eabi --release
       - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-irq --bin axia-qemu-raspi-irq --target armv6-none-eabi -- -D warnings
@@ -105,6 +113,7 @@ jobs:
       - run: timeout 120s python3 scripts/qemu-armv6-storage-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-storage
       - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe --bin axia-qemu-raspi-display --target armv6-none-eabi --release
       - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-probe --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
+      - run: /tmp/axia-memory-budget target/armv6-none-eabi/release/axia-qemu-raspi-display 172032 278528
       - run: rustc --edition 2021 -D warnings scripts/qemu-required-speed-smoke.rs -o /tmp/axia-required-speed-smoke
       - run: timeout 60s /tmp/axia-required-speed-smoke target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: rustc --edition 2021 -D warnings scripts/qemu-legacy-boot-smoke.rs -o /tmp/axia-legacy-boot-smoke
