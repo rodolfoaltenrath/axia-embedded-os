@@ -835,6 +835,17 @@ fn main() -> ! {
     }
 }
 
+/// The host answers as soon as it reads a marker, possibly within the logical
+/// millisecond of the preceding invalidation. A recovery capture carrying that
+/// instant is a conflicting duplicate, so let the test clock move past it before
+/// releasing the host. SysTick wakes each wait.
+#[cfg(feature = "nmea-serial-smoke")]
+fn wait_past(platform: &mut MemoryPlatform<'_>, instant_ms: u64) {
+    while platform.monotonic_ms().expect("serial probe clock") <= instant_ms {
+        cortex_m::asm::wfi();
+    }
+}
+
 /// Synthetic interrupt-driven NMEA input over the emulated MPS2 UART0.
 /// This is a QEMU test, not a GP-430 implementation.
 #[cfg(feature = "nmea-serial-smoke")]
@@ -910,6 +921,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                 panic!("NMEA loss did not invalidate speed and trip");
             }
             stage = 2;
+            wait_past(platform, now);
             hprintln!("AXIA: NMEA queue loss OK");
             continue;
         }
@@ -1068,6 +1080,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         panic!("NMEA timeout did not invalidate speed and trip");
                     }
                     stage = 5;
+                    wait_past(platform, now);
                     hprintln!("AXIA: NMEA serial RX IRQ OK");
                     hprintln!("AXIA: NMEA pending IRQ WFI OK");
                     hprintln!("AXIA: NMEA serial partial timeout OK");
@@ -1092,6 +1105,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         panic!("bad NMEA did not invalidate speed");
                     }
                     stage = 7;
+                    wait_past(platform, now);
                     hprintln!("AXIA: NMEA serial checksum loss OK");
                 }
                 (8, ReceiverEvent::Speed { reading, .. })
