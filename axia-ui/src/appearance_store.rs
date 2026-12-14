@@ -2,6 +2,8 @@
 //! slots and durability; this module performs no I/O or allocation itself.
 use crate::{Appearance, Theme};
 
+pub mod cooperative;
+
 pub const RECORD_SIZE: usize = 36;
 
 /// Slots must be independently writable. An unused slot reads as all 0xff;
@@ -148,6 +150,16 @@ fn select<S: Slots>(slots: &mut S) -> Result<Option<(usize, Checkpoint)>, Error<
         if matches!(record, Record::Unsupported) {
             return Err(Error::UnsupportedVersion);
         }
+    }
+    select_records(records)
+}
+
+fn select_records<E>(records: [Record; 2]) -> Result<Option<(usize, Checkpoint)>, Error<E>> {
+    if records
+        .iter()
+        .any(|record| matches!(record, Record::Unsupported))
+    {
+        return Err(Error::UnsupportedVersion);
     }
     let (slot, appearance, generation, recovered, redundant) = match records {
         [Record::Empty, Record::Empty] => return Ok(None),

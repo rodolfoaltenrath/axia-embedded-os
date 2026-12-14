@@ -1004,6 +1004,60 @@ extern "C" fn rust_main() -> ! {
         panic!("appearance checkpoint repair");
     }
     write0(b"AXIA: ARMv6 appearance checkpoint recovery OK\n\0");
+    struct AsyncAppearance {
+        slots: AppearanceSlots,
+        request: Option<axia_ui::appearance_store::cooperative::Request>,
+    }
+    impl axia_ui::appearance_store::cooperative::AsyncSlots for AsyncAppearance {
+        type Error = ();
+        fn is_synchronized(&self) -> bool {
+            self.request.is_none()
+        }
+        fn begin(
+            &mut self,
+            request: axia_ui::appearance_store::cooperative::Request,
+        ) -> Result<(), ()> {
+            if self.request.is_some() {
+                return Err(());
+            }
+            self.request = Some(request);
+            Ok(())
+        }
+        fn poll(
+            &mut self,
+        ) -> core::task::Poll<Result<axia_ui::appearance_store::cooperative::Response, ()>>
+        {
+            use axia_ui::appearance_store::cooperative::{Request, Response};
+            let response = match self.request.take().ok_or(())? {
+                Request::Read(slot) => Response::Read(self.slots.0[slot]),
+                Request::Write(slot, bytes) => {
+                    self.slots.0[slot] = bytes;
+                    Response::Done
+                }
+                Request::Sync => Response::Done,
+            };
+            core::task::Poll::Ready(Ok(response))
+        }
+    }
+    let mut async_slots = AsyncAppearance {
+        slots: appearance_slots,
+        request: None,
+    };
+    let mut operation = axia_ui::appearance_store::cooperative::Operation::save(appearance);
+    let mut completed = false;
+    for _ in 0..16 {
+        if let core::task::Poll::Ready(result) = operation.poll(&mut async_slots) {
+            if result.unwrap().unwrap().appearance != appearance {
+                panic!("cooperative appearance result");
+            }
+            completed = true;
+            break;
+        }
+    }
+    if !completed {
+        panic!("cooperative appearance stalled");
+    }
+    write0(b"AXIA: ARMv6 cooperative appearance checkpoint OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
