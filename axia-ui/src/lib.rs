@@ -452,17 +452,15 @@ impl Write for Buf {
         Ok(())
     }
 }
-struct Painter<'a, 'b> {
-    fb: &'a mut Framebuffer<'b>,
-    layout: Layout,
+struct Palette {
     white: Color,
     gray: Color,
     red: Color,
     green: Color,
     dim: Color,
 }
-impl<'a, 'b> Painter<'a, 'b> {
-    fn new(fb: &'a mut Framebuffer<'b>, v: Rect, theme: Theme, high_contrast: bool) -> Self {
+impl Palette {
+    fn new(theme: Theme, high_contrast: bool) -> Self {
         let (white, gray, red, green, dim) = if high_contrast {
             (
                 Color(255, 255, 255),
@@ -480,14 +478,42 @@ impl<'a, 'b> Painter<'a, 'b> {
                 Color(57, 59, 61),
             )
         } else {
+            // Dimmed to limit glare, while secondary labels stay readable.
             (
                 Color(150, 150, 150),
-                Color(90, 90, 90),
+                Color(115, 115, 115),
                 Color(130, 25, 30),
                 Color(60, 110, 80),
                 Color(46, 48, 50),
             )
         };
+        Self {
+            white,
+            gray,
+            red,
+            green,
+            dim,
+        }
+    }
+}
+struct Painter<'a, 'b> {
+    fb: &'a mut Framebuffer<'b>,
+    layout: Layout,
+    white: Color,
+    gray: Color,
+    red: Color,
+    green: Color,
+    dim: Color,
+}
+impl<'a, 'b> Painter<'a, 'b> {
+    fn new(fb: &'a mut Framebuffer<'b>, v: Rect, theme: Theme, high_contrast: bool) -> Self {
+        let Palette {
+            white,
+            gray,
+            red,
+            green,
+            dim,
+        } = Palette::new(theme, high_contrast);
         Self {
             fb,
             layout: Layout::new(v),
@@ -511,6 +537,10 @@ impl<'a, 'b> Painter<'a, 'b> {
         self.fb.fill_rounded(bounds, scaled_radius, c);
     }
     fn text(&mut self, x: i32, y: i32, text: &str, size: u32, c: Color) {
+        self.tracked(x, y, text, size, c, 0)
+    }
+    /// Text with `spacing` extra layout pixels after each character.
+    fn tracked(&mut self, x: i32, y: i32, text: &str, size: u32, c: Color, spacing: i32) {
         let mut pen = x * 64;
         let baseline = y + (size as i32 * 85 / 100);
         for ch in text.chars() {
@@ -547,14 +577,16 @@ impl<'a, 'b> Painter<'a, 'b> {
                         }
                     }
                 }
-                pen += g.advance;
+                pen += g.advance + spacing * 64;
             }
         }
     }
     fn right(&mut self, x: i32, y: i32, text: &str, size: u32, c: Color) {
         self.text(x - text_width(text, size), y, text, size, c)
     }
-    fn bounded_text(&mut self, x: i32, y: i32, text: &str, size: u32, width: u32) {
+    /// Draw a value within `width`, returning the advance actually used so a
+    /// unit can be placed after it.
+    fn bounded_text(&mut self, x: i32, y: i32, text: &str, size: u32, width: u32) -> i32 {
         let (text, fitted) = match fitted_size(text, size, width) {
             Some(fitted) => (text, fitted),
             None => ("--", fitted_size("--", size, width).unwrap_or(size)),
@@ -564,6 +596,7 @@ impl<'a, 'b> Painter<'a, 'b> {
         self.fb.set_clip(previous.intersect(area));
         self.text(x, y, text, fitted, self.white);
         self.fb.set_clip(previous);
+        text_width(text, fitted)
     }
     fn value<T: Copy + fmt::Display>(
         &mut self,
@@ -572,14 +605,14 @@ impl<'a, 'b> Painter<'a, 'b> {
         r: Reading<T>,
         size: u32,
         width: u32,
-    ) {
+    ) -> i32 {
         let mut b = Buf::new();
         if r.quality == Quality::Valid {
             let _ = write!(b, "{}", r.value);
         } else {
             let _ = write!(b, "--");
         }
-        self.bounded_text(x, y, b.as_str(), size, width);
+        self.bounded_text(x, y, b.as_str(), size, width)
     }
     fn decimal<T: Copy + Into<u32>>(
         &mut self,
@@ -588,7 +621,7 @@ impl<'a, 'b> Painter<'a, 'b> {
         r: Reading<T>,
         size: u32,
         width: u32,
-    ) {
+    ) -> i32 {
         let mut b = Buf::new();
         if r.quality == Quality::Valid {
             let n = r.value.into();
@@ -596,16 +629,29 @@ impl<'a, 'b> Painter<'a, 'b> {
         } else {
             let _ = write!(b, "--");
         }
+        self.bounded_text(x, y, b.as_str(), size, width)
+    }
+    /// Engine speed with a thousands separator, as in the visual references.
+    fn revolutions(&mut self, x: i32, y: i32, r: Reading<u16>, size: u32, width: u32) {
+        let mut b = Buf::new();
+        if r.quality != Quality::Valid {
+            let _ = write!(b, "--");
+        } else if r.value >= 1000 {
+            let _ = write!(b, "{}.{:03}", r.value / 1000, r.value % 1000);
+        } else {
+            let _ = write!(b, "{}", r.value);
+        }
         self.bounded_text(x, y, b.as_str(), size, width);
     }
     fn bar(&mut self, x: i32, y: i32, w: u32, n: u32, max: u32, valid: bool) {
-        self.rect(x, y, w, 4, self.dim);
+        self.rounded_rect(x, y, w, 4, 2, self.dim);
         if valid {
-            self.rect(x, y, w.saturating_mul(n.min(max)) / max, 4, self.red)
+            let filled = w.saturating_mul(n.min(max)) / max;
+            self.rounded_rect(x, y, filled, 4, 2, self.red)
         }
     }
     fn draw(&mut self, s: Screen, d: &Telemetry) {
-        self.text(14, 10, "QUIKSILVER", 10, self.gray);
+        self.tracked(14, 10, "QUIKSILVER", 10, self.gray, 3);
         let months = [
             "JAN", "FEV", "MAR", "ABR", "MAI", "JUN", "JUL", "AGO", "SET", "OUT", "NOV", "DEZ",
         ];
@@ -638,13 +684,15 @@ impl<'a, 'b> Painter<'a, 'b> {
         self.rect(14, 30, 452, 2, self.red);
         match s {
             Screen::Home => {
-                self.text(18, 46, "VELOCIDADE", 10, self.gray);
-                self.value(14, 61, d.speed, 72, 178);
-                self.text(130, 115, "km/h", 12, self.gray);
+                self.tracked(18, 46, "VELOCIDADE", 10, self.gray, 1);
+                // The unit keeps its place up to two digits and moves aside
+                // for wider values instead of being drawn over them.
+                let speed = self.value(14, 61, d.speed, 72, 142);
+                self.text((14 + speed + 8).max(130), 115, "km/h", 12, self.gray);
                 self.rect(195, 45, 1, 100, self.dim);
                 self.text(213, 46, "MOTOR", 10, self.gray);
-                self.value(213, 61, d.engine_temp, 32, 42);
-                self.text(255, 61, "°", 20, self.white);
+                let temp = self.value(213, 61, d.engine_temp, 32, 75);
+                self.text(213 + temp + 1, 61, "°", 20, self.white);
                 self.bar(
                     213,
                     104,
@@ -657,15 +705,15 @@ impl<'a, 'b> Painter<'a, 'b> {
                 self.decimal(348, 61, d.voltage_tenths, 30, 85);
                 self.text(446, 79, "V", 12, self.gray);
                 self.text(213, 128, "EXTERNA", 10, self.gray);
-                self.value(268, 128, d.outside_temp, 10, 22);
-                self.text(290, 128, "°C", 10, self.gray);
+                let outside = self.value(268, 128, d.outside_temp, 10, 30);
+                self.text(268 + outside + 1, 128, "°C", 10, self.gray);
                 self.text(348, 128, "TRIP", 10, self.gray);
-                self.decimal(380, 128, d.distance_tenths, 10, 45);
-                self.text(430, 128, "KM", 10, self.gray);
+                let trip = self.decimal(377, 128, d.distance_tenths, 10, 45);
+                self.text(377 + trip + 4, 128, "KM", 10, self.gray);
             }
             Screen::Engine => {
                 self.text(18, 52, "ROTAÇÃO", 10, self.gray);
-                self.value(18, 75, d.rpm, 32, 125);
+                self.revolutions(18, 75, d.rpm, 32, 125);
                 self.text(18, 119, "rpm", 10, self.gray);
                 self.bar(
                     18,
@@ -722,11 +770,12 @@ impl<'a, 'b> Painter<'a, 'b> {
             }
         }
         self.rect(14, 158, 452, 1, self.dim);
-        self.rect(
+        self.rounded_rect(
             16,
             171,
             6,
             6,
+            3,
             if d.status == Status::Normal {
                 self.green
             } else {
@@ -744,7 +793,10 @@ impl<'a, 'b> Painter<'a, 'b> {
             10,
             self.gray,
         );
-        self.right(466, 170, "PEUGEOT 206", 10, self.gray);
+        let brand = "PEUGEOT 206";
+        let spacing = 2;
+        let width = text_width(brand, 10) + spacing * (brand.chars().count() as i32 - 1);
+        self.tracked(466 - width, 170, brand, 10, self.gray, spacing);
     }
 }
 #[cfg(test)]
@@ -1030,9 +1082,9 @@ mod tests {
             status: Status::Warning,
         };
         for (screen, expected) in [
-            (Screen::Home, 0x70216ce158e93bec),
-            (Screen::Engine, 0x4e48a4b8235964c7),
-            (Screen::Trip, 0xccce172536ccefd3),
+            (Screen::Home, 0x70bf4857f695bc17),
+            (Screen::Engine, 0x341be3b749a9ab7f),
+            (Screen::Trip, 0x7000c9c540b6afbc),
         ] {
             let mut bytes = [0u8; 480 * 190 * 2];
             let mut dashboard = Dashboard::new(Rect::new(0, 0, 480, 190));
@@ -1068,6 +1120,92 @@ mod tests {
             );
         }
     }
+    /// WCAG 2 relative luminance, in floating point for the host test only.
+    fn luminance(color: Color) -> f64 {
+        let linear = |channel: u8| {
+            let c = f64::from(channel) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                std::primitive::f64::powf((c + 0.055) / 1.055, 2.4)
+            }
+        };
+        0.2126 * linear(color.0) + 0.7152 * linear(color.1) + 0.0722 * linear(color.2)
+    }
+
+    #[test]
+    fn text_colors_keep_minimum_contrast_against_the_background() {
+        let ratio = |color| (luminance(color) + 0.05) / (luminance(BACKGROUND) + 0.05);
+        // Day and high contrast meet the WCAG AA ratio for small text. Night
+        // trades some of it for less glare; 3.5 is a project floor, to be
+        // revisited on the real display.
+        for (theme, high_contrast, minimum) in [
+            (Theme::Day, false, 4.5),
+            (Theme::Night, false, 3.5),
+            (Theme::Day, true, 7.0),
+            (Theme::Night, true, 7.0),
+        ] {
+            let palette = Palette::new(theme, high_contrast);
+            for color in [palette.white, palette.gray] {
+                assert!(
+                    ratio(color) >= minimum,
+                    "{theme:?} {high_contrast}: {:.2}",
+                    ratio(color)
+                );
+            }
+        }
+    }
+
+    /// Columns, within the given area, holding any pixel that differs from the
+    /// background: the first and last of them.
+    fn ink_columns(
+        pixels: &[u8],
+        columns: core::ops::Range<usize>,
+        rows: core::ops::Range<usize>,
+    ) -> Option<(usize, usize)> {
+        let background = [BACKGROUND.2, BACKGROUND.1, BACKGROUND.0];
+        let mut inked = columns.filter(|&x| {
+            rows.clone()
+                .any(|y| pixels[(y * 480 + x) * 4..][..3] != background)
+        });
+        let first = inked.next()?;
+        Some((first, inked.next_back().unwrap_or(first)))
+    }
+
+    #[test]
+    fn speed_unit_is_never_drawn_over_the_value() {
+        const SIZE: usize = 480 * 190 * 4;
+        let viewport = Rect::new(0, 0, 480, 190);
+        let canvas = |pixels: &mut [u8], draw: &dyn Fn(&mut Painter<'_, '_>)| {
+            let mut fb = Framebuffer::new(pixels, 480, 190, 1920, PixelFormat::Xrgb8888).unwrap();
+            fb.fill(viewport, BACKGROUND);
+            draw(&mut Painter::new(&mut fb, viewport, Theme::Day, false));
+        };
+        let mut pixels = std::vec![0; SIZE];
+        canvas(&mut pixels, &|p| p.text(200, 115, "km/h", 12, p.gray));
+        let (left, right) = ink_columns(&pixels, 195..300, 112..135).unwrap();
+        let unit_width = right - left;
+
+        for speed in [0, 88, 188, 999, u16::MAX] {
+            let reading = Reading::valid(speed);
+            canvas(&mut pixels, &|p| {
+                p.value(14, 61, reading, 72, 142);
+            });
+            let (_, value_end) = ink_columns(&pixels, 0..195, 61..140).unwrap();
+            let mut dashboard = Dashboard::new(viewport);
+            dashboard.update(Telemetry {
+                speed: reading,
+                ..Telemetry::default()
+            });
+            dashboard.render(
+                &mut Framebuffer::new(&mut pixels, 480, 190, 1920, PixelFormat::Xrgb8888).unwrap(),
+            );
+            let (start, end) = ink_columns(&pixels, value_end + 1..195, 112..135).unwrap();
+            assert!(start > value_end + 2, "speed {speed}: unit touches value");
+            assert_eq!(end - start, unit_width, "speed {speed}: unit overlapped");
+        }
+    }
+
     #[test]
     fn navigation_and_idle() {
         let mut d = Dashboard::new(Rect::new(0, 0, 480, 190));
