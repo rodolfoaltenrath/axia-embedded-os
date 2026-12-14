@@ -1,4 +1,8 @@
 use std::time::Instant;
+use std::{
+    fmt,
+    ops::{Deref, DerefMut},
+};
 
 use axia_hal::{Input, Platform, Queue};
 use axia_render::{Framebuffer, PixelFormat, Rect};
@@ -18,6 +22,60 @@ impl Presenter for Window {
     type Error = minifb::Error;
     fn present(&mut self, pixels: &[u32]) -> Result<(), Self::Error> {
         self.update_with_buffer(pixels, WIDTH, HEIGHT)
+    }
+}
+
+/// An optional host-side failure for exercising the normal retry path.
+pub struct FaultInjectingPresenter<P> {
+    inner: P,
+    interrupted: bool,
+}
+impl<P> FaultInjectingPresenter<P> {
+    pub fn new(inner: P) -> Self {
+        Self {
+            inner,
+            interrupted: false,
+        }
+    }
+    pub fn toggle_interruption(&mut self) -> bool {
+        self.interrupted = !self.interrupted;
+        self.interrupted
+    }
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
+    }
+}
+impl<P> Deref for FaultInjectingPresenter<P> {
+    type Target = P;
+    fn deref(&self) -> &P {
+        &self.inner
+    }
+}
+impl<P> DerefMut for FaultInjectingPresenter<P> {
+    fn deref_mut(&mut self) -> &mut P {
+        &mut self.inner
+    }
+}
+#[derive(Debug)]
+pub enum PresentationError<E> {
+    Simulated,
+    Host(E),
+}
+impl<E: fmt::Display> fmt::Display for PresentationError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Simulated => f.write_str("interrupção simulada"),
+            Self::Host(error) => write!(f, "{error}"),
+        }
+    }
+}
+impl<P: Presenter> Presenter for FaultInjectingPresenter<P> {
+    type Error = PresentationError<P::Error>;
+    fn present(&mut self, pixels: &[u32]) -> Result<(), Self::Error> {
+        if self.interrupted {
+            return Err(PresentationError::Simulated);
+        }
+        self.inner.present(pixels).map_err(PresentationError::Host)
     }
 }
 
@@ -247,26 +305,32 @@ mod tests {
                 Ok(())
             }
         }
-        let mut platform = DesktopPlatform::new(Capture::default());
+        let mut platform = DesktopPlatform::new(FaultInjectingPresenter::new(Capture::default()));
         let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
         let mut retry = RetryDelay::new(60_000).unwrap();
         assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());
         let before = platform.presenter.screen.clone();
-        platform.presenter.fail = true;
+        assert!(platform.presenter.toggle_interruption());
+        kernel.invalidate_framebuffer();
         platform.enqueue(Input::Engine);
-        assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_err());
+        assert!(matches!(
+            super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry),
+            Err(super::super::SimulatorIterationError::Present(
+                PresentationError::Simulated
+            ))
+        ));
         platform.enqueue(Input::Trip);
         assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());
-        assert_eq!(platform.presenter.calls, 2);
+        assert_eq!(platform.presenter.calls, 1);
         assert_eq!(platform.presenter.screen, before);
         assert_eq!(kernel.screen(), Screen::Trip);
 
         platform.started = Instant::now()
             .checked_sub(Duration::from_secs(120))
             .unwrap();
-        platform.presenter.fail = false;
+        assert!(!platform.presenter.toggle_interruption());
         assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());
-        assert_eq!(platform.presenter.calls, 3);
+        assert_eq!(platform.presenter.calls, 2);
         assert_ne!(platform.presenter.screen, before);
         let expected: Vec<_> = platform
             .framebuffer
@@ -276,6 +340,54 @@ mod tests {
             .map(|pixel| u32::from_le_bytes(*pixel))
             .collect();
         assert_eq!(platform.presenter.screen, expected);
+
+        // A real host error follows the same retry path without a forced
+        // framebuffer invalidation; changes made meanwhile must also survive.
+        platform.presenter.fail = true;
+        platform.enqueue(Input::Engine);
+        assert!(matches!(
+            super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry),
+            Err(super::super::SimulatorIterationError::Present(
+                PresentationError::Host(())
+            ))
+        ));
+        platform.enqueue(Input::Home);
+        assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());
+        assert_eq!(kernel.screen(), Screen::Home);
+        platform.started = Instant::now()
+            .checked_sub(Duration::from_secs(240))
+            .unwrap();
+        platform.presenter.fail = false;
+        assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());
+        let expected: Vec<_> = platform
+            .framebuffer
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| u32::from_le_bytes(*pixel))
+            .collect();
+        assert_eq!(platform.presenter.screen, expected);
+    }
+    #[test]
+    fn injected_failure_does_not_hide_real_presenter_errors() {
+        let mut presenter = FaultInjectingPresenter::new(TestPresenter {
+            fail: true,
+            ..TestPresenter::default()
+        });
+        assert!(matches!(
+            presenter.present(&[]),
+            Err(PresentationError::Host(()))
+        ));
+        assert!(presenter.toggle_interruption());
+        assert!(matches!(
+            presenter.present(&[]),
+            Err(PresentationError::Simulated)
+        ));
+        assert_eq!(presenter.calls, 1);
+        assert!(!presenter.toggle_interruption());
+        presenter.fail = false;
+        assert!(presenter.present(&[]).is_ok());
+        assert_eq!(presenter.calls, 2);
     }
     #[test]
     fn full_input_queue_reports_error_and_preserves_existing_commands() {

@@ -106,6 +106,7 @@ cargo run -p axia-simulator
 | `N` | Day or night |
 | `H` | High contrast |
 | `V` | Pretend the speed sensor failed (press again to recover) |
+| `P` | Simulate a frozen display; press again to resume presentation |
 | `R` | Start a new trip |
 | `Esc` | Close |
 
@@ -168,6 +169,7 @@ cargo run -p axia-simulator
 | `N` | Dia ou noite |
 | `H` | Alto contraste |
 | `V` | Finge que o sensor de velocidade falhou (aperte de novo para voltar) |
+| `P` | Simula a tela congelada; aperte de novo para recuperar a apresentação |
 | `R` | Começa uma nova viagem |
 | `Esc` | Fecha |
 
@@ -233,6 +235,7 @@ cargo run -p axia-simulator
 | `N` | Día o noche |
 | `H` | Alto contraste |
 | `V` | Simula que falla el sensor de velocidad (pulsa otra vez para recuperar) |
+| `P` | Simula la pantalla congelada; pulsa otra vez para recuperar la presentación |
 | `R` | Empieza un viaje nuevo |
 | `Esc` | Cierra |
 

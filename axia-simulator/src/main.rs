@@ -27,7 +27,7 @@ use axia_ui::PointerGesture;
 use chrono::{Datelike, Local, Timelike};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 use persistence::Persistence;
-use platform::{gesture_input, DesktopPlatform};
+use platform::{gesture_input, DesktopPlatform, FaultInjectingPresenter};
 use std::path::PathBuf;
 use trip_store::FileSlots;
 
@@ -400,7 +400,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     window.set_target_fps(30);
-    let mut platform = DesktopPlatform::new(window);
+    let mut platform = DesktopPlatform::new(FaultInjectingPresenter::new(window));
     let mut kernel = Kernel::new(viewport);
     let mut presentation_retry = RetryDelay::new(500).unwrap();
     let mut viewport_preview = ViewportPreview::new(viewport);
@@ -411,6 +411,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     timers.arm(CHECKPOINT, 10_000, Some(10_000)).unwrap();
     let mut pointer = PointerGesture::default();
     let mut reported_dropped_inputs = 0;
+    let mut presentation_failed = false;
     while platform.presenter.is_open() && !platform.presenter.is_key_down(Key::Escape) {
         for key in platform.presenter.get_keys_pressed(KeyRepeat::No) {
             match key {
@@ -423,6 +424,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Key::N => platform.enqueue(Input::ToggleTheme),
                 Key::H => platform.enqueue(Input::ToggleContrast),
                 Key::F => kernel.set_viewport(viewport_preview.toggle()),
+                Key::P => {
+                    let interrupted = platform.presenter.toggle_interruption();
+                    if interrupted {
+                        // Trigger a presentation even if the dashboard is idle.
+                        kernel.invalidate_framebuffer();
+                    }
+                    eprintln!("Axia: interrupção simulada de apresentação: {interrupted}");
+                }
                 Key::D => {
                     let d = kernel.diagnostics();
                     eprintln!("Axia: iterações={}, entradas={}, limite de entradas={}, amostras={}, renderizações={}, apresentações={}, falhas de apresentação={}, esperas={}, falhas de espera={}",
@@ -436,6 +445,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     eprintln!("Axia: fonte de velocidade simulada: {source}");
                     eprintln!("Axia: entradas descartadas: {}", platform.dropped_inputs());
+                    eprintln!(
+                        "Axia: interrupção simulada de apresentação: {}",
+                        platform.presenter.interrupted()
+                    );
                     if let Some(store) = &persistence {
                         eprintln!(
                             "Axia: persistência requer atenção: {}",
@@ -544,23 +557,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .is_some_and(Persistence::needs_attention),
         );
         loop {
-            let iteration =
-                match simulator_iteration(&mut kernel, &mut platform, &mut presentation_retry) {
-                    Ok(iteration) => iteration,
-                    Err(SimulatorIterationError::Present(error)) => {
-                        eprintln!(
-                            "Axia: falha ao apresentar quadro; nova tentativa em 500 ms: {error}"
-                        );
-                        platform.presenter.update();
-                        break;
+            let iteration = match simulator_iteration(
+                &mut kernel,
+                &mut platform,
+                &mut presentation_retry,
+            ) {
+                Ok(iteration) => iteration,
+                Err(SimulatorIterationError::Present(error)) => {
+                    if !presentation_failed {
+                        eprintln!("Axia: falha ao apresentar quadro; novas tentativas a cada 500 ms: {error}");
+                        presentation_failed = true;
                     }
-                    Err(SimulatorIterationError::Clock(error)) => {
-                        return Err(format!(
-                            "falha no relógio de apresentação do simulador: {error:?}"
-                        )
-                        .into());
-                    }
-                };
+                    platform.presenter.update();
+                    break;
+                }
+                Err(SimulatorIterationError::Clock(error)) => {
+                    return Err(format!(
+                        "falha no relógio de apresentação do simulador: {error:?}"
+                    )
+                    .into());
+                }
+            };
+            if iteration.presented && presentation_failed {
+                eprintln!("Axia: apresentação recuperada.");
+                presentation_failed = false;
+            }
             if !iteration.presented {
                 // The host still needs its event pump even when the renderer is idle.
                 platform.presenter.update();
