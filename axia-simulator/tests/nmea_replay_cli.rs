@@ -51,3 +51,40 @@ fn replay_requires_a_regular_file() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("arquivo regular"));
 }
+
+#[test]
+fn replay_interval_is_validated_before_opening_files_or_a_window() {
+    let directory = TestDirectory::new();
+    let missing = directory.0.join("missing.nmea");
+    let store = directory.0.join("store");
+    for interval in ["0", "49", "60001", "nan"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+            .arg("--trip-store")
+            .arg(&store)
+            .arg("--nmea-replay")
+            .arg(&missing)
+            .arg("--nmea-interval-ms")
+            .arg(interval)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("intervalo NMEA"));
+        assert!(!store.exists());
+    }
+    let result = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+        .args(["--nmea-interval-ms", "250"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("exige --nmea-replay"));
+    for interval in ["50", "60000"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+            .arg("--nmea-replay")
+            .arg(&missing)
+            .args(["--nmea-interval-ms", interval])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("intervalo NMEA"));
+    }
+}

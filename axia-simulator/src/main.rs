@@ -328,6 +328,30 @@ fn take_appearance_options(args: &mut Vec<String>) -> Result<Appearance, &'stati
     Ok(appearance)
 }
 
+fn take_replay_interval(args: &mut Vec<String>, has_replay: bool) -> Result<u64, &'static str> {
+    let Some(index) = args.iter().position(|arg| arg == "--nmea-interval-ms") else {
+        return Ok(1_000);
+    };
+    if !has_replay {
+        return Err("--nmea-interval-ms exige --nmea-replay");
+    }
+    if index + 1 >= args.len() {
+        return Err("--nmea-interval-ms exige um valor entre 50 e 60000");
+    }
+    args.remove(index);
+    let value: u64 = args
+        .remove(index)
+        .parse()
+        .map_err(|_| "intervalo NMEA inválido")?;
+    if !(50..=60_000).contains(&value) {
+        return Err("intervalo NMEA deve estar entre 50 e 60000 ms");
+    }
+    if args.iter().any(|arg| arg == "--nmea-interval-ms") {
+        return Err("--nmea-interval-ms informado mais de uma vez");
+    }
+    Ok(value)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| {
@@ -377,6 +401,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let replay_interval = take_replay_interval(&mut args, replay_path.is_some())?;
     let appearance_path =
         if let Some(index) = args.iter().position(|arg| arg == "--appearance-store") {
             if index + 1 >= args.len() {
@@ -400,7 +425,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if args.is_empty() {
         Rect::new(0, 0, 480, 272)
     } else {
-        return Err("uso: axia-simulator [--night] [--high-contrast] [--appearance-store diretório] [--trip-store diretório] [--touch-calibration arquivo] [--nmea-replay arquivo] [x y largura altura]".into());
+        return Err("uso: axia-simulator [--night] [--high-contrast] [--appearance-store diretório] [--trip-store diretório] [--touch-calibration arquivo] [--nmea-replay arquivo] [--nmea-interval-ms milissegundos] [x y largura altura]".into());
     };
     if viewport.x < 0
         || viewport.y < 0
@@ -492,8 +517,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const SAMPLE: usize = 0;
     const CHECKPOINT: usize = 1;
     const APPEARANCE: usize = 2;
-    let mut timers = Timers::<3>::new();
+    const REPLAY: usize = 3;
+    let mut timers = Timers::<4>::new();
     timers.arm(SAMPLE, 0, Some(1_000)).unwrap();
+    if simulation.replay.is_some() {
+        timers.arm(REPLAY, 0, Some(replay_interval)).unwrap();
+    }
     timers.arm(CHECKPOINT, 10_000, Some(10_000)).unwrap();
     timers.arm(APPEARANCE, 10_000, Some(10_000)).unwrap();
     let mut pointer = PointerGesture::default();
@@ -610,8 +639,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Bound work per frame even if a callback takes longer than its period.
         let mut sample_due = false;
+        let mut replay_due = false;
         let mut appearance_due = false;
-        for _ in 0..3 {
+        for _ in 0..4 {
             let Some(expired) = timers
                 .poll(platform.now_ms())
                 .map_err(|error| format!("falha no relógio do simulador: {error:?}"))?
@@ -635,13 +665,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 APPEARANCE => appearance_due = true,
+                REPLAY => replay_due = true,
                 _ => unreachable!(),
             }
         }
-        if sample_due || refresh_requested {
+        if sample_due || replay_due || refresh_requested {
             let captured_at = platform.now_ms();
             let sample =
-                simulation.sample_with_capture_and_replay(captured_at, Local::now(), sample_due);
+                simulation.sample_with_capture_and_replay(captured_at, Local::now(), replay_due);
             platform.set_telemetry(sample);
         }
         update_local_warning(
@@ -1266,6 +1297,52 @@ mod tests {
         assert_eq!(end.data.speed.quality, Quality::Unavailable);
         assert_eq!(end.data.distance_tenths.quality, Quality::Stale);
         assert_eq!(simulation.trip.snapshot().distance_mm, before_loss);
+    }
+
+    #[test]
+    fn independent_replay_interval_handles_mixed_sentences_and_missed_periods() {
+        const REPLAY_SLOT: usize = 1;
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let other = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+        let no_fix = b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n";
+        let mut bytes = Vec::new();
+        for line in [&valid[..], &other[..], &no_fix[..], &valid[..]] {
+            bytes.extend_from_slice(line);
+        }
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        let mut timers = Timers::<2>::new();
+        timers.arm(0, 0, Some(1_000)).unwrap();
+        timers.arm(REPLAY_SLOT, 0, Some(250)).unwrap();
+        let now = Local::now();
+        let mut capture = |time, force| {
+            let mut sample_due = false;
+            let mut replay_due = false;
+            while let Some(expired) = timers.poll(time).unwrap() {
+                sample_due |= expired.slot == 0;
+                replay_due |= expired.slot == REPLAY_SLOT;
+            }
+            (sample_due || replay_due || force)
+                .then(|| simulation.sample_with_capture_and_replay(time, now, replay_due))
+        };
+        let first = capture(0, false).unwrap();
+        assert_eq!(first.data.speed, Reading::valid(41));
+        assert_eq!(first.captured_at_ms.speed, Some(0));
+        assert!(capture(125, false).is_none());
+        let other = capture(250, false).unwrap();
+        assert_eq!(other.data.speed, Reading::valid(41));
+        assert_eq!(other.captured_at_ms.speed, Some(0));
+        // Refreshing controls must not consume the next line.
+        assert_eq!(capture(300, true).unwrap().data.speed, Reading::valid(41));
+        // A late poll coalesces missed periods, consuming only the no-fix line.
+        assert_eq!(
+            capture(900, false).unwrap().data.speed.quality,
+            Quality::Unavailable
+        );
+        let recovered = capture(1_000, false).unwrap();
+        assert_eq!(recovered.data.speed, Reading::valid(41));
+        assert_eq!(recovered.captured_at_ms.speed, Some(1_000));
+        assert_eq!(recovered.data.distance_tenths.quality, Quality::Stale);
     }
 
     #[test]
