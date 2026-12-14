@@ -1,83 +1,256 @@
+<div align="center">
+
+<img src="assets/brand/app-icon.svg" alt="Axia Embedded OS" width="112" height="112">
+
 # Axia Embedded OS
 
-Base experimental em Rust para um futuro sistema operacional embarcado bare metal. Esta fase executa no simulador desktop e em bancadas QEMU; não inicializa o dispositivo real nem acessa o veículo. As especificações do Lenoxx GP-430 são provisórias e não se presume compatibilidade OBD-II.
+**A digital car dashboard, written in Rust, being built to run on a small GPS unit.**
 
-As informações públicas encontradas sobre o modelo, suas limitações e as evidências necessárias para identificar a unidade estão em [docs/gp430-evidence.md](docs/gp430-evidence.md).
+Speed, engine, battery and trip on one clean screen. It runs today on your computer, in a simulator,
+with example data.
 
-## Executar
+[![CI](https://github.com/rodolfoaltenrath/axia-embedded-os/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rodolfoaltenrath/axia-embedded-os/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-B7410E?logo=rust&logoColor=white)](docs/guia-do-desenvolvedor.md)
+[![Simulator](https://img.shields.io/badge/Simulator-Linux%20%7C%20Windows-51A2DA)](#english)
+[![ARM](https://img.shields.io/badge/ARM-tested%20in%20QEMU-0091BD?logo=arm&logoColor=white)](docs/architecture.md)
+[![License: GPL v3](https://img.shields.io/badge/License-GPL--3.0-3DA639)](LICENSE)
+[![Status: experimental](https://img.shields.io/badge/Status-experimental-orange)](ROADMAP.md)
 
-Instale Rust 1.89 ou mais novo, com Cargo, e execute `cargo run -p axia-simulator`. O simulador abre uma janela 480 × 272 com viewport de 480 × 272 ocupando toda a tela. Para configurar a região visível, passe `cargo run -p axia-simulator -- X Y LARGURA ALTURA`; ela deve caber no display. O layout mantém proporção e é centralizado na região.
+[English](#english) · [Português](#portugues) · [Español](#espanol)
 
-Controles: arraste com o botão esquerdo do mouse dentro da área da interface e solte para trocar de tela (para a esquerda avança; para a direita volta). As setas esquerda/direita também navegam; 1, 2 e 3 selecionam telas; Home retorna à tela principal; N alterna dia/noite; R reinicia a viagem simulada; Esc fecha. Se a fila de comandos saturar, o simulador avisa e cancela qualquer arrasto em andamento; os comandos já aceitos são preservados. Os números apresentados são simulados e não representam sensores reais. A viagem começa em zero e usa a velocidade simulada; uma interrupção de amostragem superior a três segundos deixa distância e média desatualizadas até o reinício. O relógio vem do computador hospedeiro.
+<br>
 
-A tecla F alterna uma prévia com margens de 10% em cada lado da área configurada e retorna à área original. Isso permite experimentar tamanhos de área visível sem reiniciar o simulador; um arrasto em andamento é cancelado ao mudar a área. A prévia não calibra nem identifica a moldura do aparelho real.
+<img src="docs/screenshots/painel-inicio.png" alt="Home screen: speed 65 km/h, engine temperature, battery voltage, outside temperature and trip distance" width="100%">
 
-Para experimentar uma calibração afim do mouse no simulador, crie um arquivo de texto como este:
+<sub>The home screen: speed, engine temperature, battery, outside temperature and trip distance.</sub>
 
-```text
-axia-touch-v1
-point 0 0 0 0
-point 479 0 479 0
-point 0 271 0 271
-check 240 136 240 136
-tolerance 1
-```
+<br><br>
 
-Execute `cargo run --locked -p axia-simulator -- --touch-calibration arquivo.txt`. As três linhas `point` contêm coordenadas de entrada e pixels de saída; uma ou mais linhas `check` verificam pontos adicionais, com tolerância por eixo em pixels. Comentários começam com `#`. O simulador exige um arquivo regular e recusa arquivos inválidos, acima de 8192 bytes ou com verificação reprovada antes de abrir a janela. As coordenadas de entrada são as do mouse na janela, não leituras de um touchscreen físico; a configuração é experimental e não grava nem calibra o GP-430.
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/painel-motor.png" alt="Engine screen: revolutions, temperature and voltage with bars" width="100%"></td>
+<td width="50%"><img src="docs/screenshots/painel-viagem.png" alt="Trip screen: distance, time and average speed" width="100%"></td>
+</tr>
+<tr>
+<td align="center"><sub><b>Engine</b>: revolutions, temperature, voltage</sub></td>
+<td align="center"><sub><b>Trip</b>: distance, time, average speed</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/modo-noite.png" alt="The home screen in night colours, dimmed" width="100%"></td>
+<td><img src="docs/screenshots/modo-contraste.png" alt="The home screen in high contrast" width="100%"></td>
+</tr>
+<tr>
+<td align="center"><sub><b>Night</b>: dimmer, to avoid glare</sub></td>
+<td align="center"><sub><b>High contrast</b>: stronger colours</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/aviso-alerta.png" alt="Warning state: speed and engine temperature show dashes and the footer reads system on alert" width="100%"></td>
+<td><img src="docs/screenshots/sem-dados.png" alt="No data: every reading shows dashes and the footer reads system unavailable" width="100%"></td>
+</tr>
+<tr>
+<td align="center"><sub><b>Warning</b>: a doubtful reading shows as <code>--</code></sub></td>
+<td align="center"><sub><b>No data</b>: nothing is made up</sub></td>
+</tr>
+</table>
 
-A tecla H alterna uma paleta de contraste reforçado. Ela usa as mesmas cores nos modos dia e noite; ao desativá-la, o tema escolhido com N reaparece. A paleta é experimental e ainda precisa ser avaliada no display físico, inclusive quanto ao brilho em ambiente escuro.
+<sub>All images come from the project's own renderer, with example data. They are not photos of a device.
+The interface is in Portuguese.</sub>
 
-Para testar falhas, V interrompe ou recupera a fonte principal simulada de velocidade, I alterna uma leitura principal fora da faixa de demonstração, B ativa ou desativa uma fonte reserva simulada (inicialmente desativada), M alterna os dados simulados de motor e C alterna o relógio. Com a reserva ativa, a velocidade pode continuar disponível quando a principal falha; o estado sinaliza alerta. A interface esconde leituras indisponíveis; os valores e as regras de alerta são simulados. Após uma lacuna de velocidade, distância e média permanecem desatualizadas até R iniciar uma nova viagem. Os limites da demonstração não definem limites para o veículo real.
+</div>
 
-Para reproduzir velocidade de mensagens sintéticas ou gravadas, use `cargo run --locked -p axia-simulator -- --nmea-replay arquivo.nmea`. O arquivo regular pode ter até 65.536 bytes e deve conter sentenças NMEA com checksum e final CRLF, uma por linha. Cada amostra consome uma linha, inclusive amostras antecipadas por controles. Sentenças de outros tipos com framing, identificador e checksum aceitos são ignoradas sem validar seus campos e não renovam a validade da última velocidade RMC GP/GN; linha inválida, RMC sem fix ou fim do arquivo torna a fonte principal indisponível e sinaliza alerta. B pode habilitar a reserva simulada. O tempo usado é o da reprodução no simulador, não o horário ou a idade real da mensagem; os demais dados continuam simulados. Isso não conecta nem identifica o GPS do aparelho.
+---
 
-A tecla T simula perda da continuidade do relógio usado pela viagem. Os totais anteriores são conservados, mas distância, tempo e média ficam desatualizados até R iniciar outra viagem; a próxima leitura estabelece uma nova referência. O relógio do hospedeiro não é alterado e os demais temporizadores não são interrompidos.
+<a id="english"></a>
 
-A tecla D imprime no terminal os contadores de diagnóstico do núcleo, o total de entradas descartadas e a fonte simulada de velocidade selecionada. Se a fila de entrada lotar, o simulador avisa no terminal e mantém o painel em alerta até ser reiniciado; a navegação continua, mas os comandos descartados não são recuperados. Esses contadores são temporários e não medem tempo de execução nem consumo de energia.
+## English
 
-Para gerar imagens fixas das três telas sem abrir uma janela, execute `cargo run -p axia-simulator -- --export-fixtures CAMINHO`. O diretório receberá `inicio.bmp`, `motor.bmp` e `viagem.bmp`, com dados simulados e relógio fixo. Use um diretório vazio: arquivos existentes não são substituídos e uma falha pode deixar uma exportação parcial.
+### What is it?
 
-Para revisar mais estados, execute `cargo run --locked -p axia-simulator -- --export-visual-matrix CAMINHO`. São geradas 27 imagens BMP: três telas, paletas dia, noite e contraste reforçado, e estados normal, alerta e indisponível. No alerta, a velocidade está indisponível, a temperatura do motor é inválida e o tempo de viagem está desatualizado. Os arquivos seguem o padrão `tema-estado-tela.bmp` e não substituem imagens existentes; uma falha pode deixar uma exportação parcial. A revisão no computador não valida a legibilidade no display físico.
+Think of the instrument panel of a car, shown on a small screen. Axia is the program that draws that
+panel and decides what can be trusted on it.
 
-Há também uma [demonstração gráfica bare metal no QEMU ARMv6](axia-boot/armv6/README.md#demonstração-gráfica-no-qemu), com dados simulados variáveis e navegação por comandos seriais; ela é independente do simulador desktop.
+The goal is to run it directly on a **Lenoxx GP-430**, a GPS navigator with a 4.3-inch screen,
+without Android or Windows underneath. That is what "embedded operating system" means here. **This
+has not happened yet**: the project does not have the device in hand, and no number on screen comes
+from a real car.
 
-Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador verifica a cada dez segundos se há alterações para salvar, grava o reset nos dois slots e verifica novamente ao fechar normalmente. Ao restaurar, distância, tempo e média ficam desatualizados porque o intervalo desligado é desconhecido; R inicia uma nova viagem. O arquivo `trip.lock` é mantido no diretório e impede a abertura simultânea por outra instância cooperante; não o remova enquanto estiver em uso. Sem essa opção, a viagem continua somente em memória.
+### What it already does
 
-Os slots devem ser arquivos regulares separados. O simulador rejeita links simbólicos e arquivos com múltiplos links físicos em Unix e Windows. Não altere o diretório por outros programas enquanto o simulador estiver usando os checkpoints.
+- **Three screens**: home, engine and trip. Swipe sideways to move between them.
+- **Honest readings**: when a sensor stops answering, the value becomes `--` instead of freezing on
+  the last number.
+- **Backup source**: if the main speed source fails, a second one can take over, and the panel says
+  something is wrong.
+- **Trip computer**: distance, time and average. If part of the way could not be measured, the screen
+  shows `--` instead of a guess.
+- **Day, night and high contrast** colours.
+- **Light**: the test programs for ARM chips take less than 200 KB, plus about 260 KB of memory,
+  nearly all of it the picture on screen.
 
-Se uma gravação falhar durante a execução, o simulador avisa no terminal, sinaliza o sistema em alerta e tenta novamente na próxima verificação periódica. O alerta também indica falta de redundância entre os registros. Um reset fica pendente até ser gravado nos dois slots, antes de salvar dados posteriores. Até a confirmação, a gravação é incerta e dados anteriores podem reaparecer após uma interrupção. Erros ao abrir ou fechar o armazenamento são informados e encerram a execução; corrupção não é apagada automaticamente.
+### Try it on your computer
 
-O simulador atual lê checkpoints da versão anterior e grava no formato versão 2. Versões anteriores do simulador não leem o novo formato; preserve uma cópia do diretório se precisar voltar à versão antiga.
-
-Para verificar: `cargo fmt --all -- --check`, `cargo check --locked --workspace`, `cargo clippy --locked --workspace --all-targets -- -D warnings` e `cargo test --locked --workspace`. O CI configura essas verificações para Linux e Windows; em Linux, a compilação do simulador pode exigir bibliotecas de desenvolvimento do Wayland e `libxkbcommon`. `--locked` impede mudanças automáticas no `Cargo.lock`, mas não fixa o compilador nem garante builds binariamente reproduzíveis.
-
-Para comparar duas compilações isoladas da mesma imagem de teste, execute na raiz do repositório:
+You need [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer. On Linux, also install the
+window libraries (`libxkbcommon-devel wayland-devel` on Fedora, `libxkbcommon-dev libwayland-dev` on
+Ubuntu, plus `pkg-config`).
 
 ```sh
-rustc --edition 2021 -D warnings scripts/check-reproducible.rs -o /tmp/axia-check-reproducible
-/tmp/axia-check-reproducible mps2
-/tmp/axia-check-reproducible virt
-/tmp/axia-check-reproducible armv6
+git clone https://github.com/rodolfoaltenrath/axia-embedded-os.git
+cd axia-embedded-os
+cargo run -p axia-simulator
 ```
 
-A ferramenta usa Git para copiar arquivos rastreados e não ignorados da árvore de trabalho para dois caminhos temporários distintos, incluindo alterações ainda não commitadas. Arquivos ausentes, nomes que não sejam UTF-8, links simbólicos e arquivos não regulares são recusados; arquivos ignorados e `.git` não são incluídos. Mantenha a árvore estável durante a cópia. A ferramenta usa `--locked` e `SOURCE_DATE_EPOCH=0`, compara cada ELF byte a byte e remove os diretórios ao terminar normalmente. As bancadas exigem os alvos e toolchains descritos nos respectivos READMEs; ARMv6 usa nightly com `rust-src`. Os dois builds compartilham máquina, compilador e ambiente: resultados iguais não demonstram reprodutibilidade entre máquinas ou versões. O CI está configurado para executar as três comparações.
+| Key | What happens |
+| --- | --- |
+| `←` `→` or mouse drag | Change screen |
+| `1` `2` `3` | Go to home, engine or trip |
+| `N` | Day or night |
+| `H` | High contrast |
+| `V` | Pretend the speed sensor failed (press again to recover) |
+| `R` | Start a new trip |
+| `Esc` | Close |
 
-Em qualquer sistema, `rustc --edition 2021 scripts/memory-budget.rs -o /tmp/axia-memory-budget` gera uma ferramenta que recebe uma imagem ELF, o limite de bytes carregados e o limite de RAM estática, e falha quando algum é ultrapassado. O CI usa essa verificação nas imagens QEMU; os limites protegem contra crescimento acidental e não são limites do dispositivo.
+### Where it stands
 
-No Windows, `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\memory-report.ps1 -Build` compila as três bancadas e apresenta o tamanho de suas seções ELF. É necessário o componente Rust `llvm-tools`, além dos toolchains e alvos descritos nas bancadas. Sem `-Build`, o script analisa as imagens já compiladas.
+**Experimental.** It works in the simulator and in emulated ARM machines, and every change is tested
+automatically on Linux and Windows. It does not yet start on the real device or read anything from a
+car. See the [roadmap](ROADMAP.md) (in Portuguese).
 
-A arquitetura e limitações estão em [docs/architecture.md](docs/architecture.md); as referências originais estão em `assets/references`. As bibliotecas `axia-render`, `axia-telemetry`, `axia-ui` e `axia-kernel` são `no_std`; a janela é somente uma ferramenta de desenvolvimento. O núcleo também inicializa nas bancadas QEMU [Cortex-M3](axia-boot/README.md) e [ARMv7-A](axia-boot/virt/README.md), com renderização em memória. Ele ainda não inicializa no hardware real; gerenciamento de memória, interrupções e drivers permanecem para etapas futuras.
+> **Do not use it while driving.** It is a study project: the numbers are simulated and nothing has
+> been validated in a vehicle.
 
-Para comparar o preenchimento de retângulos com a referência por pixel no computador de desenvolvimento, execute `cargo run --release -p axia-render --example bench_fill`. O resultado depende do compilador e do computador e não representa uma medição no dispositivo embarcado.
+[English](#english) · [Português](#portugues) · [Español](#espanol)
 
-Para comparar círculos preenchidos por linhas com uma referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_circle`. O programa confere a igualdade dos quadros nos dois formatos e informa tempos do host; não mede desempenho no aparelho.
+---
 
-Para comparar preenchimento e bordas de retângulos arredondados, execute `cargo run --locked --release -p axia-render --example bench_rounded`. A comparação também verifica os quadros nos dois formatos e mede apenas o host.
+<a id="portugues"></a>
 
-Para comparar a composição alfa de uma área grande com a referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_blend`. O resultado não estima o desempenho de pequenos glifos ou do aparelho físico.
+## Português
 
-Para comparar a composição de uma máscara alfa mista com a referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_mask`. A medição é feita no computador de desenvolvimento e confere os quadros nos dois formatos.
+### O que é?
 
-Para comparar no computador o redesenho parcial e o completo nas três telas, execute `cargo run --locked --release -p axia-ui --example bench_dashboard`. A medição informa os tempos e a área média de redesenho, e compara os quadros finais. Os números dependem do host e não medem desempenho ou consumo no dispositivo físico.
+Pense no painel de um carro mostrado em uma telinha. O Axia é o programa que desenha esse painel e
+decide o que nele é confiável.
 
-Há também uma [bancada experimental ARMv6](axia-boot/armv6/README.md), compilada com nightly e executada no QEMU ARM11. Ela não identifica nem valida o processador do GP-430.
+O objetivo é rodar direto em um **Lenoxx GP-430**, um navegador GPS com tela de 4,3 polegadas, sem
+Android nem Windows por baixo. É isso que "sistema operacional embarcado" quer dizer aqui. **Isso
+ainda não aconteceu**: o projeto não tem o aparelho em mãos, e nenhum número da tela vem de um carro
+de verdade.
+
+### O que ele já faz
+
+- **Três telas**: início, motor e viagem. Arraste para o lado para trocar.
+- **Leituras honestas**: quando um sensor para de responder, o valor vira `--` em vez de ficar parado
+  no último número.
+- **Fonte reserva**: se a velocidade principal falhar, uma segunda pode assumir, e o painel avisa que
+  há algo errado.
+- **Computador de bordo**: distância, tempo e média. Se parte do caminho não pôde ser medida, a tela
+  mostra `--` em vez de um palpite.
+- **Cores de dia, noite e alto contraste.**
+- **Leve**: os programas de teste para chips ARM ocupam menos de 200 KB, mais cerca de 260 KB de
+  memória, quase tudo a própria imagem da tela.
+
+### Experimente no seu computador
+
+Você precisa do [Rust](https://www.rust-lang.org/pt-BR/tools/install) 1.89 ou mais novo. No Linux,
+instale também as bibliotecas de janela (`libxkbcommon-devel wayland-devel` no Fedora,
+`libxkbcommon-dev libwayland-dev` no Ubuntu, além do `pkg-config`).
+
+```sh
+git clone https://github.com/rodolfoaltenrath/axia-embedded-os.git
+cd axia-embedded-os
+cargo run -p axia-simulator
+```
+
+| Tecla | O que acontece |
+| --- | --- |
+| `←` `→` ou arrastar o mouse | Troca de tela |
+| `1` `2` `3` | Vai para início, motor ou viagem |
+| `N` | Dia ou noite |
+| `H` | Alto contraste |
+| `V` | Finge que o sensor de velocidade falhou (aperte de novo para voltar) |
+| `R` | Começa uma nova viagem |
+| `Esc` | Fecha |
+
+### Em que pé está
+
+**Experimental.** Funciona no simulador e em máquinas ARM emuladas, e cada mudança é testada
+automaticamente em Linux e Windows. Ainda não inicia no aparelho real nem lê nada de um carro. Veja o
+[roadmap](ROADMAP.md).
+
+> **Não use enquanto dirige.** É um projeto de estudo: os números são simulados e nada foi validado em
+> um veículo.
+
+Para quem programa: [guia do desenvolvedor](docs/guia-do-desenvolvedor.md),
+[arquitetura](docs/architecture.md) e [o que se sabe sobre o GP-430](docs/gp430-evidence.md).
+
+[English](#english) · [Português](#portugues) · [Español](#espanol)
+
+---
+
+<a id="espanol"></a>
+
+## Español
+
+### ¿Qué es?
+
+Imagina el tablero de un coche mostrado en una pantalla pequeña. Axia es el programa que dibuja ese
+tablero y decide en qué se puede confiar.
+
+El objetivo es que funcione directamente en un **Lenoxx GP-430**, un navegador GPS con pantalla de
+4,3 pulgadas, sin Android ni Windows por debajo. Eso significa aquí "sistema operativo embebido".
+**Todavía no ha ocurrido**: el proyecto no tiene el aparato, y ningún número de la pantalla viene de
+un coche real.
+
+### Lo que ya hace
+
+- **Tres pantallas**: inicio, motor y viaje. Desliza hacia un lado para cambiar.
+- **Lecturas honestas**: cuando un sensor deja de responder, el valor pasa a `--` en lugar de quedarse
+  en el último número.
+- **Fuente de reserva**: si falla la velocidad principal, otra puede sustituirla, y el tablero avisa
+  de que algo va mal.
+- **Ordenador de viaje**: distancia, tiempo y promedio. Si parte del camino no pudo medirse, la pantalla
+  muestra `--` en lugar de una suposición.
+- **Colores de día, noche y alto contraste.**
+- **Ligero**: los programas de prueba para chips ARM ocupan menos de 200 KB, más unos 260 KB de
+  memoria, casi todo la propia imagen de la pantalla.
+
+### Pruébalo en tu ordenador
+
+Necesitas [Rust](https://www.rust-lang.org/es/tools/install) 1.89 o posterior. En Linux, instala
+también las bibliotecas de ventanas (`libxkbcommon-devel wayland-devel` en Fedora,
+`libxkbcommon-dev libwayland-dev` en Ubuntu, además de `pkg-config`).
+
+```sh
+git clone https://github.com/rodolfoaltenrath/axia-embedded-os.git
+cd axia-embedded-os
+cargo run -p axia-simulator
+```
+
+| Tecla | Qué pasa |
+| --- | --- |
+| `←` `→` o arrastrar el ratón | Cambia de pantalla |
+| `1` `2` `3` | Va a inicio, motor o viaje |
+| `N` | Día o noche |
+| `H` | Alto contraste |
+| `V` | Simula que falla el sensor de velocidad (pulsa otra vez para recuperar) |
+| `R` | Empieza un viaje nuevo |
+| `Esc` | Cierra |
+
+### En qué estado está
+
+**Experimental.** Funciona en el simulador y en máquinas ARM emuladas, y cada cambio se prueba
+automáticamente en Linux y Windows. Todavía no arranca en el aparato real ni lee nada de un coche.
+Consulta la [hoja de ruta](ROADMAP.md) (en portugués).
+
+> **No lo uses mientras conduces.** Es un proyecto de estudio: los números son simulados y nada se ha
+> validado en un vehículo.
+
+[English](#english) · [Português](#portugues) · [Español](#espanol)
+
+---
+
+<div align="center">
+<sub>Licensed under the <a href="LICENSE">GNU GPL v3</a>. The interface font is IBM Plex Sans, under the
+<a href="assets/fonts/OFL.txt">SIL Open Font License</a>. A personal project with no ties to Peugeot,
+Quiksilver or Lenoxx; names and brands belong to their owners.</sub>
+</div>

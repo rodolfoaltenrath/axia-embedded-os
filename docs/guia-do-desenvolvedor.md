@@ -1,0 +1,95 @@
+# Guia do desenvolvedor
+
+[← Voltar à apresentação do projeto](../README.md) · [Roadmap](../ROADMAP.md)
+
+Base experimental em Rust para um futuro sistema operacional embarcado bare metal. Esta fase executa no simulador desktop e em bancadas QEMU; não inicializa o dispositivo real nem acessa o veículo. As especificações do Lenoxx GP-430 são provisórias e não se presume compatibilidade OBD-II.
+
+As informações públicas encontradas sobre o modelo, suas limitações e as evidências necessárias para identificar a unidade estão em [gp430-evidence.md](gp430-evidence.md).
+
+## Executar
+
+Instale Rust 1.89 ou mais novo, com Cargo, e execute `cargo run -p axia-simulator`. O simulador abre uma janela 480 × 272 com viewport de 480 × 272 ocupando toda a tela. Para configurar a região visível, passe `cargo run -p axia-simulator -- X Y LARGURA ALTURA`; ela deve caber no display. O layout mantém proporção e é centralizado na região.
+
+Controles: arraste com o botão esquerdo do mouse dentro da área da interface e solte para trocar de tela (para a esquerda avança; para a direita volta). As setas esquerda/direita também navegam; 1, 2 e 3 selecionam telas; Home retorna à tela principal; N alterna dia/noite; R reinicia a viagem simulada; Esc fecha. Se a fila de comandos saturar, o simulador avisa e cancela qualquer arrasto em andamento; os comandos já aceitos são preservados. Os números apresentados são simulados e não representam sensores reais. A viagem começa em zero e usa a velocidade simulada; uma interrupção de amostragem superior a três segundos deixa distância e média desatualizadas até o reinício. O relógio vem do computador hospedeiro.
+
+A tecla F alterna uma prévia com margens de 10% em cada lado da área configurada e retorna à área original. Isso permite experimentar tamanhos de área visível sem reiniciar o simulador; um arrasto em andamento é cancelado ao mudar a área. A prévia não calibra nem identifica a moldura do aparelho real.
+
+Para experimentar uma calibração afim do mouse no simulador, crie um arquivo de texto como este:
+
+```text
+axia-touch-v1
+point 0 0 0 0
+point 479 0 479 0
+point 0 271 0 271
+check 240 136 240 136
+tolerance 1
+```
+
+Execute `cargo run --locked -p axia-simulator -- --touch-calibration arquivo.txt`. As três linhas `point` contêm coordenadas de entrada e pixels de saída; uma ou mais linhas `check` verificam pontos adicionais, com tolerância por eixo em pixels. Comentários começam com `#`. O simulador exige um arquivo regular e recusa arquivos inválidos, acima de 8192 bytes ou com verificação reprovada antes de abrir a janela. As coordenadas de entrada são as do mouse na janela, não leituras de um touchscreen físico; a configuração é experimental e não grava nem calibra o GP-430.
+
+A tecla H alterna uma paleta de contraste reforçado. Ela usa as mesmas cores nos modos dia e noite; ao desativá-la, o tema escolhido com N reaparece. A paleta é experimental e ainda precisa ser avaliada no display físico, inclusive quanto ao brilho em ambiente escuro.
+
+Para testar falhas, V interrompe ou recupera a fonte principal simulada de velocidade, I alterna uma leitura principal fora da faixa de demonstração, B ativa ou desativa uma fonte reserva simulada (inicialmente desativada), M alterna os dados simulados de motor e C alterna o relógio. Com a reserva ativa, a velocidade pode continuar disponível quando a principal falha; o estado sinaliza alerta. A interface esconde leituras indisponíveis; os valores e as regras de alerta são simulados. Após uma lacuna de velocidade, distância e média permanecem desatualizadas até R iniciar uma nova viagem. Os limites da demonstração não definem limites para o veículo real.
+
+Para reproduzir velocidade de mensagens sintéticas ou gravadas, use `cargo run --locked -p axia-simulator -- --nmea-replay arquivo.nmea`. O arquivo regular pode ter até 65.536 bytes e deve conter sentenças NMEA com checksum e final CRLF, uma por linha. Cada amostra consome uma linha, inclusive amostras antecipadas por controles. Sentenças de outros tipos com framing, identificador e checksum aceitos são ignoradas sem validar seus campos e não renovam a validade da última velocidade RMC GP/GN; linha inválida, RMC sem fix ou fim do arquivo torna a fonte principal indisponível e sinaliza alerta. B pode habilitar a reserva simulada. O tempo usado é o da reprodução no simulador, não o horário ou a idade real da mensagem; os demais dados continuam simulados. Isso não conecta nem identifica o GPS do aparelho.
+
+A tecla T simula perda da continuidade do relógio usado pela viagem. Os totais anteriores são conservados, mas distância, tempo e média ficam desatualizados até R iniciar outra viagem; a próxima leitura estabelece uma nova referência. O relógio do hospedeiro não é alterado e os demais temporizadores não são interrompidos.
+
+A tecla D imprime no terminal os contadores de diagnóstico do núcleo, o total de entradas descartadas e a fonte simulada de velocidade selecionada. Se a fila de entrada lotar, o simulador avisa no terminal e mantém o painel em alerta até ser reiniciado; a navegação continua, mas os comandos descartados não são recuperados. Esses contadores são temporários e não medem tempo de execução nem consumo de energia.
+
+Para gerar imagens fixas das três telas sem abrir uma janela, execute `cargo run -p axia-simulator -- --export-fixtures CAMINHO`. O diretório receberá `inicio.bmp`, `motor.bmp` e `viagem.bmp`, com dados simulados e relógio fixo. Use um diretório vazio: arquivos existentes não são substituídos e uma falha pode deixar uma exportação parcial.
+
+Para revisar mais estados, execute `cargo run --locked -p axia-simulator -- --export-visual-matrix CAMINHO`. São geradas 27 imagens BMP: três telas, paletas dia, noite e contraste reforçado, e estados normal, alerta e indisponível. No alerta, a velocidade está indisponível, a temperatura do motor é inválida e o tempo de viagem está desatualizado. Os arquivos seguem o padrão `tema-estado-tela.bmp` e não substituem imagens existentes; uma falha pode deixar uma exportação parcial. A revisão no computador não valida a legibilidade no display físico.
+
+Há também uma [demonstração gráfica bare metal no QEMU ARMv6](../axia-boot/armv6/README.md#demonstração-gráfica-no-qemu), com dados simulados variáveis e navegação por comandos seriais; ela é independente do simulador desktop.
+
+Para experimentar checkpoints entre execuções, use `cargo run -p axia-simulator -- --trip-store CAMINHO` com um diretório dedicado. O simulador verifica a cada dez segundos se há alterações para salvar, grava o reset nos dois slots e verifica novamente ao fechar normalmente. Ao restaurar, distância, tempo e média ficam desatualizados porque o intervalo desligado é desconhecido; R inicia uma nova viagem. O arquivo `trip.lock` é mantido no diretório e impede a abertura simultânea por outra instância cooperante; não o remova enquanto estiver em uso. Sem essa opção, a viagem continua somente em memória.
+
+Os slots devem ser arquivos regulares separados. O simulador rejeita links simbólicos e arquivos com múltiplos links físicos em Unix e Windows. Não altere o diretório por outros programas enquanto o simulador estiver usando os checkpoints.
+
+Se uma gravação falhar durante a execução, o simulador avisa no terminal, sinaliza o sistema em alerta e tenta novamente na próxima verificação periódica. O alerta também indica falta de redundância entre os registros. Um reset fica pendente até ser gravado nos dois slots, antes de salvar dados posteriores. Até a confirmação, a gravação é incerta e dados anteriores podem reaparecer após uma interrupção. Erros ao abrir ou fechar o armazenamento são informados e encerram a execução; corrupção não é apagada automaticamente.
+
+O simulador atual lê checkpoints da versão anterior e grava no formato versão 2. Versões anteriores do simulador não leem o novo formato; preserve uma cópia do diretório se precisar voltar à versão antiga.
+
+Para verificar: `cargo fmt --all -- --check`, `cargo check --locked --workspace`, `cargo clippy --locked --workspace --all-targets -- -D warnings` e `cargo test --locked --workspace`. O CI configura essas verificações para Linux e Windows; em Linux, a compilação do simulador pode exigir bibliotecas de desenvolvimento do Wayland e `libxkbcommon`. `--locked` impede mudanças automáticas no `Cargo.lock`, mas não fixa o compilador nem garante builds binariamente reproduzíveis.
+
+Para comparar duas compilações isoladas da mesma imagem de teste, execute na raiz do repositório:
+
+```sh
+rustc --edition 2021 -D warnings scripts/check-reproducible.rs -o /tmp/axia-check-reproducible
+/tmp/axia-check-reproducible mps2
+/tmp/axia-check-reproducible virt
+/tmp/axia-check-reproducible armv6
+```
+
+A ferramenta usa Git para copiar arquivos rastreados e não ignorados da árvore de trabalho para dois caminhos temporários distintos, incluindo alterações ainda não commitadas. Arquivos ausentes, nomes que não sejam UTF-8, links simbólicos e arquivos não regulares são recusados; arquivos ignorados e `.git` não são incluídos. Mantenha a árvore estável durante a cópia. A ferramenta usa `--locked` e `SOURCE_DATE_EPOCH=0`, compara cada ELF byte a byte e remove os diretórios ao terminar normalmente. As bancadas exigem os alvos e toolchains descritos nos respectivos READMEs; ARMv6 usa nightly com `rust-src`. Os dois builds compartilham máquina, compilador e ambiente: resultados iguais não demonstram reprodutibilidade entre máquinas ou versões. O CI está configurado para executar as três comparações.
+
+Em qualquer sistema, `rustc --edition 2021 scripts/memory-budget.rs -o /tmp/axia-memory-budget` gera uma ferramenta que recebe uma imagem ELF, o limite de bytes carregados e o limite de RAM estática, e falha quando algum é ultrapassado. O CI usa essa verificação nas imagens QEMU; os limites protegem contra crescimento acidental e não são limites do dispositivo.
+
+No Windows, `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\memory-report.ps1 -Build` compila as três bancadas e apresenta o tamanho de suas seções ELF. É necessário o componente Rust `llvm-tools`, além dos toolchains e alvos descritos nas bancadas. Sem `-Build`, o script analisa as imagens já compiladas.
+
+A arquitetura e limitações estão em [architecture.md](architecture.md); as referências originais estão em `assets/references`. As bibliotecas `axia-render`, `axia-telemetry`, `axia-ui` e `axia-kernel` são `no_std`; a janela é somente uma ferramenta de desenvolvimento. O núcleo também inicializa nas bancadas QEMU [Cortex-M3](../axia-boot/README.md) e [ARMv7-A](../axia-boot/virt/README.md), com renderização em memória. Ele ainda não inicializa no hardware real; gerenciamento de memória, interrupções e drivers permanecem para etapas futuras.
+
+Para comparar o preenchimento de retângulos com a referência por pixel no computador de desenvolvimento, execute `cargo run --release -p axia-render --example bench_fill`. O resultado depende do compilador e do computador e não representa uma medição no dispositivo embarcado.
+
+Para comparar círculos preenchidos por linhas com uma referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_circle`. O programa confere a igualdade dos quadros nos dois formatos e informa tempos do host; não mede desempenho no aparelho.
+
+Para comparar preenchimento e bordas de retângulos arredondados, execute `cargo run --locked --release -p axia-render --example bench_rounded`. A comparação também verifica os quadros nos dois formatos e mede apenas o host.
+
+Para comparar a composição alfa de uma área grande com a referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_blend`. O resultado não estima o desempenho de pequenos glifos ou do aparelho físico.
+
+Para comparar a composição de uma máscara alfa mista com a referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_mask`. A medição é feita no computador de desenvolvimento e confere os quadros nos dois formatos.
+
+Para comparar no computador o redesenho parcial e o completo nas três telas, execute `cargo run --locked --release -p axia-ui --example bench_dashboard`. A medição informa os tempos e a área média de redesenho, e compara os quadros finais. Os números dependem do host e não medem desempenho ou consumo no dispositivo físico.
+
+Há também uma [bancada experimental ARMv6](../axia-boot/armv6/README.md), compilada com nightly e executada no QEMU ARM11. Ela não identifica nem valida o processador do GP-430.
+
+## Capturas do README
+
+As imagens em `docs/screenshots` saem da exportação `--export-visual-matrix`, recortadas para a área do painel (480 × 208 a partir da linha 32), ampliadas duas vezes e com cantos arredondados. Com ImageMagick, para cada uma:
+
+```sh
+magick CAMINHO/dia-normal-inicio.bmp -crop 480x208+0+32 +repage -filter Mitchell -resize 200% \
+  \( +clone -alpha extract -fill black -colorize 100 -fill white -draw "roundrectangle 0,0 959,415 24,24" \) \
+  -alpha off -compose CopyOpacity -composite -strip PNG32:docs/screenshots/painel-inicio.png
+```
