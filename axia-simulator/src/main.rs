@@ -11,9 +11,8 @@ use axia_hal::{
     Input, Platform,
 };
 use axia_kernel::{
-    presentation::{RetryDelay, RetryFault},
-    timers::Timers,
-    Iteration, Kernel,
+    presentation::RetryDelay, timers::Timers, Iteration, Kernel,
+    RetryIterationError as SimulatorIterationError,
 };
 use axia_render::Rect;
 use axia_telemetry::{
@@ -587,7 +586,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut presentation_retry,
             ) {
                 Ok(iteration) => iteration,
-                Err(SimulatorIterationError::Present(error)) => {
+                Err(SimulatorIterationError::Present { error, retry_fault }) => {
+                    if let Some(fault) = retry_fault {
+                        return Err(format!("falha ao apresentar quadro: {error}; falha no relógio de apresentação: {fault:?}").into());
+                    }
                     if !presentation_failed {
                         eprintln!("Axia: falha ao apresentar quadro; novas tentativas a cada 500 ms: {error}");
                         presentation_failed = true;
@@ -623,38 +625,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-enum SimulatorIterationError<E> {
-    Present(E),
-    Clock(RetryFault),
-}
-
-/// Keep processing work while presentation is delayed. A failed attempt uses
-/// the clock after the call, so even a slow failure receives the full delay.
 fn simulator_iteration<P: Platform>(
     kernel: &mut Kernel,
     platform: &mut P,
     retry: &mut RetryDelay,
 ) -> Result<Iteration, SimulatorIterationError<P::PresentError>> {
-    if !retry
-        .ready(platform.monotonic_ms())
-        .map_err(SimulatorIterationError::Clock)?
-    {
-        return Ok(kernel.run_once_deferred(platform));
-    }
-    match kernel.run_once(platform) {
-        Ok(iteration) => {
-            if iteration.presented {
-                retry.succeeded();
-            }
-            Ok(iteration)
-        }
-        Err(error) => {
-            retry
-                .failed(platform.monotonic_ms())
-                .map_err(SimulatorIterationError::Clock)?;
-            Err(SimulatorIterationError::Present(error))
-        }
-    }
+    kernel.run_once_with_retry(platform, retry)
 }
 
 fn update_local_warning<P>(
@@ -689,6 +665,7 @@ fn attempt_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axia_kernel::presentation::RetryFault;
     #[test]
     fn failed_presentation_is_delayed_while_input_and_telemetry_continue() {
         use axia_render::{Framebuffer, PixelFormat};
@@ -749,7 +726,10 @@ mod tests {
         let mut retry = RetryDelay::new(500).unwrap();
         assert!(matches!(
             simulator_iteration(&mut kernel, &mut display, &mut retry),
-            Err(SimulatorIterationError::Present(()))
+            Err(SimulatorIterationError::Present {
+                error: (),
+                retry_fault: None
+            })
         ));
         assert_eq!(retry.deadline(), Ok(Some(530)));
         display.inputs.push_back(Input::Engine);
@@ -767,7 +747,10 @@ mod tests {
         display.now = Some(530);
         assert!(matches!(
             simulator_iteration(&mut kernel, &mut display, &mut retry),
-            Err(SimulatorIterationError::Present(()))
+            Err(SimulatorIterationError::Present {
+                error: (),
+                retry_fault: None
+            })
         ));
         assert_eq!(retry.deadline(), Ok(Some(1_060)));
         display.inputs.push_back(Input::Trip);

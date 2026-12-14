@@ -315,9 +315,10 @@ mod tests {
         platform.enqueue(Input::Engine);
         assert!(matches!(
             super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry),
-            Err(super::super::SimulatorIterationError::Present(
-                PresentationError::Simulated
-            ))
+            Err(super::super::SimulatorIterationError::Present {
+                error: PresentationError::Simulated,
+                retry_fault: None
+            })
         ));
         platform.enqueue(Input::Trip);
         assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());
@@ -347,9 +348,10 @@ mod tests {
         platform.enqueue(Input::Engine);
         assert!(matches!(
             super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry),
-            Err(super::super::SimulatorIterationError::Present(
-                PresentationError::Host(())
-            ))
+            Err(super::super::SimulatorIterationError::Present {
+                error: PresentationError::Host(()),
+                retry_fault: None
+            })
         ));
         platform.enqueue(Input::Home);
         assert!(super::super::simulator_iteration(&mut kernel, &mut platform, &mut retry).is_ok());

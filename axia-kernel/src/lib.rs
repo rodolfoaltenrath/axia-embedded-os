@@ -52,6 +52,23 @@ pub struct DriveResult {
     pub waited: bool,
 }
 
+/// Retry scheduling faults are distinct from presentation errors. When both
+/// occur in one attempt, retain the presentation error as well as the fault.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetryIterationError<P> {
+    Clock(presentation::RetryFault),
+    Present {
+        error: P,
+        retry_fault: Option<presentation::RetryFault>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetryDriveError<P, W> {
+    Iteration(RetryIterationError<P>),
+    Wait(W),
+}
+
 /// Bounded counters since boot or the last explicit reset. Each saturates at
 /// u32::MAX. A wait call may return immediately or wake spuriously, so it does
 /// not measure time spent asleep. These counters are not persistent.
@@ -121,6 +138,36 @@ impl Kernel {
         match self.run_iteration(platform, false) {
             Ok(iteration) => iteration,
             Err(_) => unreachable!(),
+        }
+    }
+
+    /// Process one bounded iteration using a caller-owned retry policy. Between
+    /// attempts, keep processing work and retain damage. The retry delay starts
+    /// after the failed presentation returns. A clock fault is latched by the
+    /// policy; the caller must choose a degraded-mode strategy and coordinate
+    /// a new epoch before replacing it. This method never waits for work.
+    pub fn run_once_with_retry<P: Platform>(
+        &mut self,
+        platform: &mut P,
+        retry: &mut presentation::RetryDelay,
+    ) -> Result<Iteration, RetryIterationError<P::PresentError>> {
+        if !retry
+            .ready(platform.monotonic_ms())
+            .map_err(RetryIterationError::Clock)?
+        {
+            return Ok(self.run_once_deferred(platform));
+        }
+        match self.run_once(platform) {
+            Ok(iteration) => {
+                if iteration.presented {
+                    retry.succeeded();
+                }
+                Ok(iteration)
+            }
+            Err(error) => {
+                let retry_fault = retry.failed(platform.monotonic_ms()).err();
+                Err(RetryIterationError::Present { error, retry_fault })
+            }
         }
     }
 
@@ -268,6 +315,35 @@ impl Kernel {
             });
         }
         self.wait_after_iteration(platform, iteration, external_deadline_ms)
+    }
+
+    /// Process work with bounded presentation retries, then wait for the
+    /// earliest of retry, telemetry expiry and the caller's deadline. On a
+    /// failed presentation, return immediately after scheduling the next
+    /// attempt; the caller should inspect the error and invoke this again.
+    /// The platform remains responsible for race-free wakeups, and external
+    /// deadlines must use the same clock domain and wake the platform if changed.
+    pub fn drive_once_with_retry_until<P: WaitPlatform>(
+        &mut self,
+        platform: &mut P,
+        retry: &mut presentation::RetryDelay,
+        external_deadline_ms: Option<u64>,
+    ) -> Result<DriveResult, RetryDriveError<P::PresentError, P::WaitError>> {
+        let iteration = self
+            .run_once_with_retry(platform, retry)
+            .map_err(RetryDriveError::Iteration)?;
+        let retry_deadline = retry
+            .deadline()
+            .map_err(|fault| RetryDriveError::Iteration(RetryIterationError::Clock(fault)))?;
+        let deadline = match (retry_deadline, external_deadline_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.wait_after_iteration(platform, iteration, deadline)
+            .map_err(|error| match error {
+                DriveError::Wait(error) => RetryDriveError::Wait(error),
+                DriveError::Present(_) => unreachable!(),
+            })
     }
 
     fn wait_after_iteration<P: WaitPlatform>(
@@ -877,6 +953,95 @@ mod tests {
             fail_wait: false,
             inject_input: false,
         }
+    }
+
+    #[test]
+    fn coordinated_retry_combines_deadlines_and_keeps_processing_work() {
+        use axia_telemetry::Sample;
+        let mut platform = wait_platform();
+        platform.inner.fail = true;
+        platform.inner.sample = Some(Sample::uniform(
+            Telemetry {
+                speed: Reading::valid(42),
+                ..Telemetry::default()
+            },
+            Some(0),
+        ));
+        let mut kernel = Kernel::with_telemetry_timeout(Rect::new(0, 0, 480, 272), 40);
+        let mut retry = presentation::RetryDelay::new(100).unwrap();
+        assert_eq!(
+            kernel.drive_once_with_retry_until(&mut platform, &mut retry, Some(60)),
+            Err(RetryDriveError::Iteration(RetryIterationError::Present {
+                error: (),
+                retry_fault: None
+            }))
+        );
+        assert_eq!(platform.calls, 0);
+        assert_eq!(retry.deadline(), Ok(Some(100)));
+        platform.inner.remaining = 33;
+        platform.inner.now = Some(10);
+        let backlog = kernel
+            .drive_once_with_retry_until(&mut platform, &mut retry, Some(60))
+            .unwrap();
+        assert_eq!(backlog.iteration.inputs, 32);
+        assert!(!backlog.waited && !backlog.iteration.presented);
+        let next = kernel
+            .drive_once_with_retry_until(&mut platform, &mut retry, Some(60))
+            .unwrap();
+        assert_eq!(next.iteration.inputs, 1);
+        assert!(next.waited);
+        assert_eq!(platform.deadline, Some(40));
+        platform.inner.now = Some(40);
+        let expired = kernel
+            .drive_once_with_retry_until(&mut platform, &mut retry, Some(60))
+            .unwrap();
+        assert!(!expired.iteration.presented);
+        assert_eq!(platform.deadline, Some(60));
+        platform.inner.now = Some(60);
+        platform.fail_wait = true;
+        assert_eq!(
+            kernel.drive_once_with_retry_until(&mut platform, &mut retry, None),
+            Err(RetryDriveError::Wait("timer unavailable"))
+        );
+        assert!(kernel.presentation_pending());
+        assert_eq!(platform.deadline, Some(100));
+        platform.fail_wait = false;
+        platform.inner.fail = false;
+        platform.inner.now = Some(100);
+        let recovered = kernel
+            .drive_once_with_retry_until(&mut platform, &mut retry, Some(200))
+            .unwrap();
+        assert!(recovered.iteration.presented && recovered.waited);
+        assert_eq!(platform.deadline, Some(200));
+        assert_eq!(retry.deadline(), Ok(None));
+        assert!(!kernel.presentation_pending());
+    }
+
+    #[test]
+    fn coordinated_retry_preserves_presentation_and_scheduling_errors() {
+        let mut platform = wait_platform();
+        platform.inner.now = Some(u64::MAX - 5);
+        platform.inner.fail = true;
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        let mut retry = presentation::RetryDelay::new(10).unwrap();
+        assert_eq!(
+            kernel.drive_once_with_retry_until(&mut platform, &mut retry, None),
+            Err(RetryDriveError::Iteration(RetryIterationError::Present {
+                error: (),
+                retry_fault: Some(presentation::RetryFault::DeadlineOverflow)
+            }))
+        );
+        assert!(kernel.presentation_pending());
+        assert_eq!(
+            kernel.drive_once_with_retry_until(&mut platform, &mut retry, None),
+            Err(RetryDriveError::Iteration(RetryIterationError::Clock(
+                presentation::RetryFault::DeadlineOverflow
+            )))
+        );
+        assert_eq!(platform.calls, 0);
+        platform.inner.remaining = 1;
+        assert_eq!(kernel.run_once_deferred(&mut platform).inputs, 1);
+        assert!(kernel.presentation_pending());
     }
 
     #[test]

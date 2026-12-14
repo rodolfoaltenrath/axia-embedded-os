@@ -4,7 +4,7 @@
 #[cfg(not(axia_qemu_armv6))]
 compile_error!("axia-qemu-armv6 requires --target armv6-none-eabi");
 
-use axia_hal::{clock::CounterClock, Input, Platform};
+use axia_hal::{clock::CounterClock, Input, Platform, WaitPlatform};
 use axia_kernel::Kernel;
 use axia_render::{Framebuffer, PixelFormat, Rect};
 use axia_telemetry::Sample;
@@ -120,6 +120,15 @@ struct FailingPresenter<'a, 'b> {
     now: u64,
     failures: u8,
     attempts: u8,
+    wait_deadline: Option<u64>,
+}
+impl WaitPlatform for FailingPresenter<'_, '_> {
+    type WaitError = Infallible;
+    fn wait_for_work(&mut self, deadline: Option<u64>) -> Result<(), Infallible> {
+        // Synthetic wait: record the deadline and return immediately.
+        self.wait_deadline = deadline;
+        Ok(())
+    }
 }
 impl Platform for FailingPresenter<'_, '_> {
     type PresentError = ();
@@ -774,19 +783,29 @@ extern "C" fn rust_main() -> ! {
         now: 0,
         failures: 2,
         attempts: 0,
+        wait_deadline: None,
     };
-    if retry_kernel.run_once(&mut failing).is_ok() || !retry_kernel.presentation_pending() {
+    if !matches!(
+        retry_kernel.drive_once_with_retry_until(&mut failing, &mut retry, Some(75)),
+        Err(axia_kernel::RetryDriveError::Iteration(
+            axia_kernel::RetryIterationError::Present {
+                error: (),
+                retry_fault: None
+            }
+        ))
+    ) || !retry_kernel.presentation_pending()
+    {
         panic!("initial presentation failure");
     }
-    retry.failed(Some(0)).unwrap();
     failing.inner.input = Some(Input::Next);
     failing.now = 50;
-    if retry.ready(Some(50)).unwrap() {
-        panic!("premature presentation retry");
-    }
-    let deferred = retry_kernel.run_once_deferred(&mut failing);
-    if deferred.inputs != 1
-        || deferred.presented
+    let deferred = retry_kernel
+        .drive_once_with_retry_until(&mut failing, &mut retry, Some(75))
+        .unwrap();
+    if deferred.iteration.inputs != 1
+        || deferred.iteration.presented
+        || !deferred.waited
+        || failing.wait_deadline != Some(75)
         || failing.attempts != 1
         || retry_kernel.screen() != axia_ui::Screen::Engine
         || !retry_kernel.presentation_pending()
@@ -794,16 +813,37 @@ extern "C" fn rust_main() -> ! {
         panic!("deferred presentation work");
     }
     failing.now = 100;
-    if !retry.ready(Some(100)).unwrap() || retry_kernel.run_once(&mut failing).is_ok() {
+    if !matches!(
+        retry_kernel.drive_once_with_retry_until(&mut failing, &mut retry, Some(250)),
+        Err(axia_kernel::RetryDriveError::Iteration(
+            axia_kernel::RetryIterationError::Present {
+                error: (),
+                retry_fault: None
+            }
+        ))
+    ) {
         panic!("presentation retry failure");
     }
-    retry.failed(Some(100)).unwrap();
+    failing.now = 150;
+    let deferred = retry_kernel
+        .drive_once_with_retry_until(&mut failing, &mut retry, Some(250))
+        .unwrap();
+    if !deferred.waited || failing.wait_deadline != Some(200) || failing.attempts != 2 {
+        panic!("retry deadline not selected");
+    }
     failing.now = 200;
-    if !retry.ready(Some(200)).unwrap() || !retry_kernel.run_once(&mut failing).unwrap().presented {
+    if !retry_kernel
+        .drive_once_with_retry_until(&mut failing, &mut retry, Some(250))
+        .unwrap()
+        .iteration
+        .presented
+    {
         panic!("presentation recovery");
     }
-    retry.succeeded();
-    if retry_kernel.presentation_pending() || retry.deadline() != Ok(None) || failing.attempts != 3
+    if retry_kernel.presentation_pending()
+        || retry.deadline() != Ok(None)
+        || failing.attempts != 3
+        || failing.wait_deadline != Some(250)
     {
         panic!("presentation recovery state");
     }
