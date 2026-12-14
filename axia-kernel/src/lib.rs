@@ -13,7 +13,7 @@ pub mod watchdog;
 use axia_hal::{Input, Platform, WaitPlatform};
 use axia_render::{Framebuffer, Rect};
 use axia_telemetry::{Freshness, Status, Telemetry, Timeouts};
-use axia_ui::{Dashboard, Event, Screen};
+use axia_ui::{Appearance, Dashboard, Event, Screen};
 
 /// Clock status for this iteration, including a fault retained after a failed
 /// presentation. A regressed clock is untrusted until it reaches the greatest
@@ -457,6 +457,15 @@ impl Kernel {
     pub fn screen(&self) -> Screen {
         self.dashboard.screen()
     }
+    /// Current selected palette, including changes made by input events.
+    pub fn appearance(&self) -> Appearance {
+        self.dashboard.appearance()
+    }
+    /// Set the selected palette without changing the screen or telemetry.
+    /// The platform must wake the loop and run another iteration to present it.
+    pub fn set_appearance(&mut self, appearance: Appearance) {
+        self.dashboard.set_appearance(appearance);
+    }
     /// Retain a clock failure observed by another component in the same epoch.
     /// The next iteration invalidates telemetry even if the clock or producers
     /// have since recovered. A pending visible change must be presented before
@@ -560,6 +569,54 @@ mod tests {
         assert!(kernel.step(&mut fb, [], Some(data)).is_none());
         assert!(kernel.step(&mut fb, [Event::Home], None).is_some());
         assert_eq!(kernel.screen(), Screen::Home);
+    }
+
+    #[test]
+    fn appearance_can_be_restored_and_changes_follow_input_without_losing_state() {
+        let viewport = Rect::new(0, 0, 480, 272);
+        let mut kernel = Kernel::new(viewport);
+        let mut pixels = [0; 480 * 272 * 2];
+        let mut fb = Framebuffer::new(&mut pixels, 480, 272, 960, PixelFormat::Rgb565).unwrap();
+        let preference = Appearance {
+            theme: axia_ui::Theme::Night,
+            high_contrast: true,
+        };
+        kernel.set_appearance(preference);
+        let data = Telemetry {
+            rpm: Reading::valid(2450),
+            ..Telemetry::default()
+        };
+        assert!(kernel
+            .step(&mut fb, [Event::Select(Screen::Engine)], Some(data))
+            .is_some());
+        assert_eq!(kernel.appearance(), preference);
+        kernel.set_appearance(preference);
+        assert!(kernel.step(&mut fb, [], None).is_none());
+        assert!(kernel
+            .step(&mut fb, [Event::ToggleContrast], None)
+            .is_some());
+        assert_eq!(
+            kernel.appearance(),
+            Appearance {
+                high_contrast: false,
+                ..preference
+            }
+        );
+        kernel.set_appearance(preference);
+        assert!(kernel.step(&mut fb, [], None).is_some());
+        assert_eq!(kernel.screen(), Screen::Engine);
+
+        let mut expected_pixels = [0; 480 * 272 * 2];
+        let mut expected_fb =
+            Framebuffer::new(&mut expected_pixels, 480, 272, 960, PixelFormat::Rgb565).unwrap();
+        let mut expected = Kernel::new(viewport);
+        expected.set_appearance(preference);
+        expected.step(
+            &mut expected_fb,
+            [Event::Select(Screen::Engine)],
+            Some(data),
+        );
+        assert_eq!(pixels, expected_pixels);
     }
 
     #[test]

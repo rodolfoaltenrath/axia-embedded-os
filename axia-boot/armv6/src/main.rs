@@ -941,6 +941,21 @@ extern "C" fn rust_main() -> ! {
         panic!("external clock fault report");
     }
     write0(b"AXIA: ARMv6 external clock fault report OK\n\0");
+    let appearance = axia_ui::Appearance {
+        theme: axia_ui::Theme::Night,
+        high_contrast: true,
+    };
+    external_kernel.set_appearance(appearance);
+    if external_kernel.appearance() != appearance
+        || !external_kernel
+            .run_once(&mut unstable.inner)
+            .unwrap()
+            .presented
+        || external_kernel.screen() != axia_ui::Screen::Engine
+    {
+        panic!("appearance configuration");
+    }
+    write0(b"AXIA: ARMv6 appearance configuration OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");

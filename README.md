@@ -99,6 +99,8 @@ cd axia-embedded-os
 cargo run -p axia-simulator
 ```
 
+Start with night mode and high contrast using `cargo run -p axia-simulator -- --night --high-contrast`. The options are independent and are not saved automatically.
+
 | Key | What happens |
 | --- | --- |
 | `←` `→` or mouse drag | Change screen |
@@ -161,6 +163,8 @@ git clone https://github.com/rodolfoaltenrath/axia-embedded-os.git
 cd axia-embedded-os
 cargo run -p axia-simulator
 ```
+
+Para iniciar no modo noturno e com contraste reforçado, use `cargo run -p axia-simulator -- --night --high-contrast`. As opções são independentes; a escolha não é salva automaticamente.
 
 | Tecla | O que acontece |
 | --- | --- |
@@ -227,6 +231,8 @@ git clone https://github.com/rodolfoaltenrath/axia-embedded-os.git
 cd axia-embedded-os
 cargo run -p axia-simulator
 ```
+
+Para iniciar con modo nocturno y alto contraste, usa `cargo run -p axia-simulator -- --night --high-contrast`. Las opciones son independientes y no se guardan automáticamente.
 
 | Tecla | Qué pasa |
 | --- | --- |

@@ -115,6 +115,21 @@ pub enum Theme {
     Night,
 }
 
+/// User-selected palette, independent of the current screen and telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Appearance {
+    pub theme: Theme,
+    pub high_contrast: bool,
+}
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Day,
+            high_contrast: false,
+        }
+    }
+}
+
 /// Render a minimal recovery view using the same viewport and palette as the
 /// dashboard. Input and the conditions for retry belong to the platform.
 pub fn render_recovery(fb: &mut Framebuffer<'_>, viewport: Rect, retry_available: bool) {
@@ -269,6 +284,26 @@ impl Dashboard {
     pub fn screen(&self) -> Screen {
         self.screen
     }
+    pub fn appearance(&self) -> Appearance {
+        Appearance {
+            theme: self.theme,
+            high_contrast: self.high_contrast,
+        }
+    }
+    /// Apply a complete preference atomically. Reapplying the current value
+    /// does not request a redraw; a change preserves other dashboard state.
+    pub fn set_appearance(&mut self, appearance: Appearance) {
+        if self.appearance() == appearance {
+            return;
+        }
+        self.theme = appearance.theme;
+        self.high_contrast = appearance.high_contrast;
+        self.dirty = Some(
+            self.dirty
+                .unwrap_or(Rect::new(0, 0, 0, 0))
+                .union(self.viewport),
+        );
+    }
     /// The backing framebuffer's contents are no longer reliable. Retain the
     /// UI state and clear/redraw the entire next framebuffer, including margins.
     pub fn invalidate_framebuffer(&mut self) {
@@ -307,24 +342,21 @@ impl Dashboard {
             Event::Select(s) => self.screen = s,
             Event::Home => self.screen = Screen::Home,
             Event::ToggleTheme => {
-                self.theme = if self.theme == Theme::Day {
+                let theme = if self.theme == Theme::Day {
                     Theme::Night
                 } else {
                     Theme::Day
                 };
-                self.dirty = Some(
-                    self.dirty
-                        .unwrap_or(Rect::new(0, 0, 0, 0))
-                        .union(self.viewport),
-                );
+                self.set_appearance(Appearance {
+                    theme,
+                    high_contrast: self.high_contrast,
+                });
             }
             Event::ToggleContrast => {
-                self.high_contrast = !self.high_contrast;
-                self.dirty = Some(
-                    self.dirty
-                        .unwrap_or(Rect::new(0, 0, 0, 0))
-                        .union(self.viewport),
-                );
+                self.set_appearance(Appearance {
+                    theme: self.theme,
+                    high_contrast: !self.high_contrast,
+                });
             }
         }
         if old != self.screen {

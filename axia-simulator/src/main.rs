@@ -22,7 +22,7 @@ use axia_telemetry::{
     validation::Bounds,
     Quality, Reading, Sample, Status, Telemetry,
 };
-use axia_ui::PointerGesture;
+use axia_ui::{Appearance, PointerGesture, Theme};
 use chrono::{Datelike, Local, Timelike};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 use persistence::Persistence;
@@ -301,6 +301,31 @@ fn simulated_reading<T: Copy>(value: T, offline: bool) -> Reading<T> {
         Reading::valid(value)
     }
 }
+
+fn take_appearance_options(args: &mut Vec<String>) -> Result<Appearance, &'static str> {
+    let mut appearance = Appearance::default();
+    let mut night_seen = false;
+    let mut contrast_seen = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--night" if !night_seen => {
+                appearance.theme = Theme::Night;
+                night_seen = true;
+                args.remove(index);
+            }
+            "--high-contrast" if !contrast_seen => {
+                appearance.high_contrast = true;
+                contrast_seen = true;
+                args.remove(index);
+            }
+            "--night" | "--high-contrast" => return Err("opção de aparência repetida"),
+            _ => index += 1,
+        }
+    }
+    Ok(appearance)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args
@@ -347,6 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let appearance = take_appearance_options(&mut args)?;
     let viewport = if args.len() == 4 {
         Rect::new(
             args[0].parse()?,
@@ -357,7 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if args.is_empty() {
         Rect::new(0, 0, 480, 272)
     } else {
-        return Err("uso: axia-simulator [--trip-store diretório] [--touch-calibration arquivo] [--nmea-replay arquivo] [x y largura altura]".into());
+        return Err("uso: axia-simulator [--night] [--high-contrast] [--trip-store diretório] [--touch-calibration arquivo] [--nmea-replay arquivo] [x y largura altura]".into());
     };
     if viewport.x < 0
         || viewport.y < 0
@@ -419,6 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_target_fps(30);
     let mut platform = DesktopPlatform::new(FaultInjectingPresenter::new(window));
     let mut kernel = Kernel::new(viewport);
+    kernel.set_appearance(appearance);
     let mut presentation_retry = RetryDelay::new(500).unwrap();
     let mut viewport_preview = ViewportPreview::new(viewport);
     const SAMPLE: usize = 0;
@@ -664,6 +691,37 @@ fn attempt_checkpoint(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_appearance_options_are_composable_and_reject_duplicates() {
+        use super::*;
+        let mut args = ["12", "--night", "20", "--high-contrast", "200", "100"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            take_appearance_options(&mut args),
+            Ok(Appearance {
+                theme: Theme::Night,
+                high_contrast: true
+            })
+        );
+        assert_eq!(args, ["12", "20", "200", "100"]);
+        assert_eq!(
+            take_appearance_options(&mut vec!["--night".into(), "--night".into()]),
+            Err("opção de aparência repetida")
+        );
+        assert_eq!(
+            take_appearance_options(&mut vec![
+                "--high-contrast".into(),
+                "--high-contrast".into()
+            ]),
+            Err("opção de aparência repetida")
+        );
+        assert_eq!(
+            take_appearance_options(&mut vec![]),
+            Ok(Appearance::default())
+        );
+    }
     use super::*;
     use axia_kernel::presentation::RetryFault;
     #[test]
