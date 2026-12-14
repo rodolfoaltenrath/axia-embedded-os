@@ -330,19 +330,22 @@ fn take_appearance_options(args: &mut Vec<String>) -> Result<Appearance, &'stati
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--export-fixtures" || arg == "--export-visual-matrix")
-    {
+    if args.first().is_some_and(|arg| {
+        arg == "--export-fixtures"
+            || arg == "--export-visual-matrix"
+            || arg == "--export-viewport-matrix"
+    }) {
         if args.len() != 2 {
             return Err(
-                "uso: axia-simulator --export-fixtures|--export-visual-matrix diretório".into(),
+                "uso: axia-simulator --export-fixtures|--export-visual-matrix|--export-viewport-matrix diretório".into(),
             );
         }
         if args[0] == "--export-fixtures" {
             fixtures::export(std::path::Path::new(&args[1]))?;
-        } else {
+        } else if args[0] == "--export-visual-matrix" {
             fixtures::export_visual_matrix(std::path::Path::new(&args[1]))?;
+        } else {
+            fixtures::export_viewport_matrix(std::path::Path::new(&args[1]))?;
         }
         return Ok(());
     }

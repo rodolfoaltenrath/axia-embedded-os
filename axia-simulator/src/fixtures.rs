@@ -106,6 +106,25 @@ pub fn export(directory: &Path) -> io::Result<()> {
 /// Export each screen with the available palettes and three simulated data states.
 /// Each case starts from a fresh kernel, making the captures independent.
 pub fn export_visual_matrix(directory: &Path) -> io::Result<()> {
+    export_matrix(
+        directory,
+        &[("", Rect::new(0, 0, WIDTH as u32, HEIGHT as u32))],
+    )
+}
+
+/// Capture the same states at several viewport sizes within the simulated display.
+pub fn export_viewport_matrix(directory: &Path) -> io::Result<()> {
+    export_matrix(
+        directory,
+        &[
+            ("inteiro-", Rect::new(0, 0, WIDTH as u32, HEIGHT as u32)),
+            ("recuado-", Rect::new(40, 26, 400, 220)),
+            ("estreito-", Rect::new(120, 16, 240, 240)),
+        ],
+    )
+}
+
+fn export_matrix(directory: &Path, viewports: &[(&str, Rect)]) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let mut warning = telemetry();
     warning.status = Status::Warning;
@@ -113,45 +132,44 @@ pub fn export_visual_matrix(directory: &Path) -> io::Result<()> {
     warning.engine_temp.quality = Quality::Invalid;
     warning.elapsed_seconds.quality = Quality::Stale;
     let unavailable = Telemetry::default();
-    for (theme, night, high_contrast) in [
-        ("dia", false, false),
-        ("noite", true, false),
-        ("alto", false, true),
-    ] {
-        for (scenario, data) in [
-            ("normal", telemetry()),
-            ("alerta", warning),
-            ("indisponivel", unavailable),
+    for &(prefix, viewport) in viewports {
+        for (theme, night, high_contrast) in [
+            ("dia", false, false),
+            ("noite", true, false),
+            ("alto", false, true),
         ] {
-            for (screen, input) in [
-                ("inicio", Input::Home),
-                ("motor", Input::Engine),
-                ("viagem", Input::Trip),
+            for (scenario, data) in [
+                ("normal", telemetry()),
+                ("alerta", warning),
+                ("indisponivel", unavailable),
             ] {
-                let mut platform = DesktopPlatform::new(Capture::default());
-                let mut kernel = Kernel::with_telemetry_timeout(
-                    Rect::new(0, 0, WIDTH as u32, HEIGHT as u32),
-                    u64::MAX,
-                );
-                platform.set_telemetry(Sample::uniform(data, Some(platform.now_ms())));
-                if night {
-                    platform
-                        .push(Input::ToggleTheme)
-                        .map_err(io::Error::other)?;
+                for (screen, input) in [
+                    ("inicio", Input::Home),
+                    ("motor", Input::Engine),
+                    ("viagem", Input::Trip),
+                ] {
+                    let mut platform = DesktopPlatform::new(Capture::default());
+                    let mut kernel = Kernel::with_telemetry_timeout(viewport, u64::MAX);
+                    platform.set_telemetry(Sample::uniform(data, Some(platform.now_ms())));
+                    if night {
+                        platform
+                            .push(Input::ToggleTheme)
+                            .map_err(io::Error::other)?;
+                    }
+                    if high_contrast {
+                        platform
+                            .push(Input::ToggleContrast)
+                            .map_err(io::Error::other)?;
+                    }
+                    platform.push(input).map_err(io::Error::other)?;
+                    if !kernel.run_once(&mut platform)?.presented {
+                        return Err(io::Error::other("tela não apresentada"));
+                    }
+                    write_bmp(
+                        &directory.join(format!("{prefix}{theme}-{scenario}-{screen}.bmp")),
+                        &platform.presenter.pixels,
+                    )?;
                 }
-                if high_contrast {
-                    platform
-                        .push(Input::ToggleContrast)
-                        .map_err(io::Error::other)?;
-                }
-                platform.push(input).map_err(io::Error::other)?;
-                if !kernel.run_once(&mut platform)?.presented {
-                    return Err(io::Error::other("tela não apresentada"));
-                }
-                write_bmp(
-                    &directory.join(format!("{theme}-{scenario}-{screen}.bmp")),
-                    &platform.presenter.pixels,
-                )?;
             }
         }
     }
@@ -181,6 +199,56 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn viewport_matrix_covers_all_states_and_keeps_outside_pixels_untouched() {
+        let directory = TestDirectory::new();
+        export_viewport_matrix(&directory.0).unwrap();
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 81);
+        for (prefix, viewport) in [
+            ("inteiro", Rect::new(0, 0, WIDTH as u32, HEIGHT as u32)),
+            ("recuado", Rect::new(40, 26, 400, 220)),
+            ("estreito", Rect::new(120, 16, 240, 240)),
+        ] {
+            for theme in ["dia", "noite", "alto"] {
+                for scenario in ["normal", "alerta", "indisponivel"] {
+                    for screen in ["inicio", "motor", "viagem"] {
+                        let name = format!("{prefix}-{theme}-{scenario}-{screen}.bmp");
+                        let bmp = fs::read(directory.0.join(name)).unwrap();
+                        assert_eq!(&bmp[..2], b"BM");
+                        assert_eq!(bmp.len(), 54 + WIDTH * HEIGHT * 3);
+                        // The capture begins with a zeroed framebuffer. Check
+                        // every pixel outside the requested region, accounting
+                        // for the BMP's bottom-up row order.
+                        let mut painted_inside = 0;
+                        for y in 0..HEIGHT {
+                            for x in 0..WIDTH {
+                                let index = 54 + ((HEIGHT - 1 - y) * WIDTH + x) * 3;
+                                if x < viewport.x as usize
+                                    || y < viewport.y as usize
+                                    || x >= viewport.x as usize + viewport.w as usize
+                                    || y >= viewport.y as usize + viewport.h as usize
+                                {
+                                    assert_eq!(&bmp[index..index + 3], &[0, 0, 0]);
+                                } else if bmp[index..index + 3] != [0, 0, 0] {
+                                    painted_inside += 1;
+                                }
+                            }
+                        }
+                        assert!(
+                            painted_inside > 100,
+                            "empty viewport for {prefix} {theme} {scenario} {screen}"
+                        );
+                    }
+                }
+            }
+        }
+        let full = fs::read(directory.0.join("inteiro-dia-normal-inicio.bmp")).unwrap();
+        let inset = fs::read(directory.0.join("recuado-dia-normal-inicio.bmp")).unwrap();
+        let narrow = fs::read(directory.0.join("estreito-dia-normal-inicio.bmp")).unwrap();
+        assert_ne!(full, inset);
+        assert_ne!(inset, narrow);
     }
 
     #[test]
