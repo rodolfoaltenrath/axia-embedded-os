@@ -96,6 +96,67 @@ mod tests {
     }
 
     #[test]
+    fn arbitrary_text_is_rejected_or_accepted_without_panicking() {
+        let tokens = [
+            "axia-touch-v1",
+            "point",
+            "check",
+            "tolerance",
+            "#",
+            "0",
+            "1",
+            "-1",
+            "479",
+            "271",
+            "2147483647",
+            "-2147483648",
+            "4294967295",
+            "4294967296",
+            "é",
+            "\n",
+            "\n",
+            "\n",
+        ];
+        let viewports = [
+            Rect::new(0, 0, 480, 272),
+            Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX),
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        for round in 0..20_000 {
+            let mut text = String::new();
+            // Half of the inputs have a well-formed shape with hostile
+            // numbers, so the geometry is reached and not only the syntax.
+            if round % 2 == 0 {
+                text.push_str("axia-touch-v1\n");
+                for kind in ["point", "point", "point", "check"] {
+                    text.push_str(kind);
+                    for _ in 0..4 {
+                        text.push(' ');
+                        text.push_str(tokens[5 + below(7)]);
+                    }
+                    text.push('\n');
+                }
+                text.push_str("tolerance ");
+                text.push_str(tokens[5 + below(9)]);
+            } else {
+                for _ in 0..below(60) {
+                    text.push_str(tokens[below(tokens.len())]);
+                    text.push(' ');
+                }
+            }
+            for viewport in viewports {
+                let _ = parse(&text, viewport);
+            }
+        }
+    }
+
+    #[test]
     fn accepts_verified_calibration_and_rejects_bad_checkpoints() {
         let mapper = parse(VALID, viewport()).unwrap();
         assert_eq!(mapper.map(650, 1250), Some((240, 136)));
