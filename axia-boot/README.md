@@ -1,6 +1,6 @@
 # Boot de teste no QEMU
 
-Este executável é uma bancada bare metal para a máquina virtual `mps2-an385` (Cortex-M3 / ARMv7-M). Ele **não é compatível com o GP-430**, cujo processador, mapa de memória e boot ainda precisam ser identificados. O `memory.x` descreve somente a máquina virtual. A inicialização de memória e vetores usa `cortex-m-rt`; o código de aplicação é Rust `no_std`.
+Este executável é uma bancada bare metal para a máquina virtual `mps2-an385` (Cortex-M3 / ARMv7-M). Ele **não é uma imagem para o aparelho**, cujo processador, mapa de memória e boot ainda precisam ser identificados. O `memory.x` descreve somente a máquina virtual. A inicialização de memória e vetores usa `cortex-m-rt`; o código de aplicação é Rust `no_std`.
 
 Instale o alvo com `rustup target add thumbv7m-none-eabi` e tenha `qemu-system-arm` disponível. Na raiz do repositório:
 
@@ -25,7 +25,7 @@ rustc --edition 2021 -D warnings scripts/qemu-mps2-nmea-smoke.rs -o /tmp/axia-mp
 /tmp/axia-mps2-nmea-smoke target/thumbv7m-none-eabi/release/axia-qemu-mps2
 ```
 
-O resultado esperado é `AXIA: MPS2 serial NMEA integration OK`. A IRQ de recepção coloca bytes e instantes lógicos numa fila limitada; a prova verifica uma IRQ pendente imediatamente antes de WFI e força a saturação da fila de software enquanto há velocidade válida. Ao detectar a perda, a bancada descarta os bytes acumulados, invalida a velocidade e atualiza interface e viagem. Também verifica a invalidação após timeout de uma sentença parcial, checksum incorreto e ausência de fix, cada caso após recuperar uma velocidade válida. Novas sentenças válidas recuperam a velocidade sem esconder a lacuna na viagem. O [modelo QEMU](https://github.com/qemu/qemu/blob/master/hw/char/cmsdk-apb-uart.c) aplica backpressure ao byte de entrada. O relógio e o tempo de captura do teste são sintéticos: não demonstram a idade de um fix real, comportamento de sobrecarga física ou compatibilidade com o GP-430. O CI está configurado para executar a prova.
+O resultado esperado é `AXIA: MPS2 serial NMEA integration OK`. A IRQ de recepção coloca bytes e instantes lógicos numa fila limitada; a prova verifica uma IRQ pendente imediatamente antes de WFI e força a saturação da fila de software enquanto há velocidade válida. Ao detectar a perda, a bancada descarta os bytes acumulados, invalida a velocidade e atualiza interface e viagem. Também verifica a invalidação após timeout de uma sentença parcial, checksum incorreto e ausência de fix, cada caso após recuperar uma velocidade válida. Novas sentenças válidas recuperam a velocidade sem esconder a lacuna na viagem. O [modelo QEMU](https://github.com/qemu/qemu/blob/master/hw/char/cmsdk-apb-uart.c) aplica backpressure ao byte de entrada. O relógio e o tempo de captura do teste são sintéticos: não demonstram a idade de um fix real, comportamento de sobrecarga física ou compatibilidade com o aparelho. O CI está configurado para executar a prova.
 
 O framebuffer não está conectado a um display virtual e a tela não é apresentada pelo QEMU. As mensagens e o encerramento de teste usam semihosting apenas nesta bancada; não são drivers do sistema. O semihosting concede ao convidado acesso ao hospedeiro: use-o apenas com imagens confiáveis. Não execute esta imagem no aparelho real.
 

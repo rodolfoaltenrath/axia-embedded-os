@@ -69,7 +69,7 @@ The interface is in Portuguese.</sub>
 Think of the instrument panel of a car, shown on a small screen. Axia is the program that draws that
 panel and decides what can be trusted on it.
 
-The goal is to run it directly on a **Lenoxx GP-430**, a GPS navigator with a 4.3-inch screen,
+The goal is to run it directly on a **Multilaser Tracker TV**, a GPS navigator with a 5-inch screen,
 without Android or Windows underneath. That is what "embedded operating system" means here. **This
 has not happened yet**: an accessible device volume has been inspected, but the hardware and boot
 process still need identification, and no number on screen comes from a real car.
@@ -134,7 +134,7 @@ car. See the [roadmap](ROADMAP.md) (in Portuguese).
 Pense no painel de um carro mostrado em uma telinha. O Axia é o programa que desenha esse painel e
 decide o que nele é confiável.
 
-O objetivo é rodar direto em um **Lenoxx GP-430**, um navegador GPS com tela de 4,3 polegadas, sem
+O objetivo é rodar direto em um **Multilaser Tracker TV**, um navegador GPS com tela de 5 polegadas, sem
 Android nem Windows por baixo. É isso que "sistema operacional embarcado" quer dizer aqui. **Isso
 ainda não aconteceu**: um volume do aparelho foi examinado, mas o hardware e a inicialização ainda
 precisam ser identificados, e nenhum número da tela vem de um carro de verdade.
@@ -187,7 +187,7 @@ automaticamente em Linux e Windows. Ainda não inicia no aparelho real nem lê n
 > um veículo.
 
 Para quem programa: [guia do desenvolvedor](docs/guia-do-desenvolvedor.md),
-[arquitetura](docs/architecture.md) e [o que se sabe sobre o GP-430](docs/gp430-evidence.md).
+[arquitetura](docs/architecture.md) e [evidências sobre o aparelho](docs/device-evidence.md).
 
 [English](#english) · [Português](#portugues) · [Español](#espanol)
 
@@ -202,8 +202,8 @@ Para quem programa: [guia do desenvolvedor](docs/guia-do-desenvolvedor.md),
 Imagina el tablero de un coche mostrado en una pantalla pequeña. Axia es el programa que dibuja ese
 tablero y decide en qué se puede confiar.
 
-El objetivo es que funcione directamente en un **Lenoxx GP-430**, un navegador GPS con pantalla de
-4,3 pulgadas, sin Android ni Windows por debajo. Eso significa aquí "sistema operativo embebido".
+El objetivo es que funcione directamente en un **Multilaser Tracker TV**, un navegador GPS con pantalla de
+5 pulgadas, sin Android ni Windows por debajo. Eso significa aquí "sistema operativo embebido".
 **Todavía no ha ocurrido**: se examinó un volumen del aparato, pero aún falta identificar el hardware
 y el arranque, y ningún número de la pantalla viene de un coche real.
 
@@ -261,5 +261,5 @@ Consulta la [hoja de ruta](ROADMAP.md) (en portugués).
 <div align="center">
 <sub>Licensed under the <a href="LICENSE">GNU GPL v3</a>. The interface font is IBM Plex Sans, under the
 <a href="assets/fonts/OFL.txt">SIL Open Font License</a>. A personal project with no ties to Peugeot,
-Quiksilver or Lenoxx; names and brands belong to their owners.</sub>
+Quiksilver or Multilaser; names and brands belong to their owners.</sub>
 </div>

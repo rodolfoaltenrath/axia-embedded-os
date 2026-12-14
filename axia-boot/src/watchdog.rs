@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-// Experimental QEMU mps2-an385 only; these registers are not for the GP-430.
+// Experimental QEMU mps2-an385 only; these registers are not for the target device.
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 compile_error!("axia-qemu-mps2-watchdog requires --target thumbv7m-none-eabi");
 

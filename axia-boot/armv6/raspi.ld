@@ -1,4 +1,4 @@
-/* QEMU Raspberry Pi Zero test image only, never for the GP-430. */
+/* QEMU Raspberry Pi Zero test image only, never for the target device. */
 ENTRY(_start)
 MEMORY { RAM (rwx) : ORIGIN = 0x00008000, LENGTH = 0x01ff8000 }
 SECTIONS {

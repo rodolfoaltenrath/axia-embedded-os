@@ -2,9 +2,9 @@
 
 [← Voltar à apresentação do projeto](../README.md) · [Roadmap](../ROADMAP.md)
 
-Base experimental em Rust para um futuro sistema operacional embarcado bare metal. Esta fase executa no simulador desktop e em bancadas QEMU; não inicializa o dispositivo real nem acessa o veículo. As especificações do Lenoxx GP-430 são provisórias e não se presume compatibilidade OBD-II.
+Base experimental em Rust para um futuro sistema operacional embarcado bare metal. Esta fase executa no simulador desktop e em bancadas QEMU; não inicializa o dispositivo real nem acessa o veículo. O alvo informado é um Multilaser Tracker TV de 5 polegadas; seu hardware ainda precisa ser identificado e não se presume compatibilidade OBD-II.
 
-As informações públicas encontradas sobre o modelo, suas limitações e as evidências necessárias para identificar a unidade estão em [gp430-evidence.md](gp430-evidence.md).
+As observações da unidade, suas limitações e as evidências necessárias para identificar seus componentes estão em [device-evidence.md](device-evidence.md).
 
 ## Executar
 
@@ -25,7 +25,7 @@ check 240 136 240 136
 tolerance 1
 ```
 
-Execute `cargo run --locked -p axia-simulator -- --touch-calibration arquivo.txt`. As três linhas `point` contêm coordenadas de entrada e pixels de saída; uma ou mais linhas `check` verificam pontos adicionais, com tolerância por eixo em pixels. Comentários começam com `#`. O simulador exige um arquivo regular e recusa arquivos inválidos, acima de 8192 bytes ou com verificação reprovada antes de abrir a janela. As coordenadas de entrada são as do mouse na janela, não leituras de um touchscreen físico; a configuração é experimental e não grava nem calibra o GP-430.
+Execute `cargo run --locked -p axia-simulator -- --touch-calibration arquivo.txt`. As três linhas `point` contêm coordenadas de entrada e pixels de saída; uma ou mais linhas `check` verificam pontos adicionais, com tolerância por eixo em pixels. Comentários começam com `#`. O simulador exige um arquivo regular e recusa arquivos inválidos, acima de 8192 bytes ou com verificação reprovada antes de abrir a janela. As coordenadas de entrada são as do mouse na janela, não leituras de um touchscreen físico; a configuração é experimental e não grava nem calibra o aparelho.
 
 A tecla H alterna uma paleta de contraste reforçado. Ela usa as mesmas cores nos modos dia e noite; ao desativá-la, o tema escolhido com N reaparece. A paleta é experimental e ainda precisa ser avaliada no display físico, inclusive quanto ao brilho em ambiente escuro.
 
@@ -84,7 +84,7 @@ Para comparar a composição de uma máscara alfa mista com a referência por pi
 
 Para comparar no computador o redesenho parcial e o completo nas três telas, execute `cargo run --locked --release -p axia-ui --example bench_dashboard`. A medição informa os tempos e a área média de redesenho, e compara os quadros finais. Os números dependem do host e não medem desempenho ou consumo no dispositivo físico.
 
-Há também uma [bancada experimental ARMv6](../axia-boot/armv6/README.md), compilada com nightly e executada no QEMU ARM11. Ela não identifica nem valida o processador do GP-430.
+Há também uma [bancada experimental ARMv6](../axia-boot/armv6/README.md), compilada com nightly e executada no QEMU ARM11. Ela não identifica nem valida o processador do aparelho.
 
 ## Capturas do README
 

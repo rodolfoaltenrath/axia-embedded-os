@@ -1,6 +1,6 @@
 # Bancada ARMv7-A no QEMU
 
-Este programa `no_std` é uma imagem ELF para a máquina virtual QEMU `virt`, processador Cortex-A15, um núcleo e 128 MiB de RAM. Ela testa o perfil ARMv7-A e **não é uma imagem para o GP-430**. A arquitetura e o boot reais do aparelho ainda não foram confirmados; ARMv7-A não demonstra compatibilidade ARMv6.
+Este programa `no_std` é uma imagem ELF para a máquina virtual QEMU `virt`, processador Cortex-A15, um núcleo e 128 MiB de RAM. Ela testa o perfil ARMv7-A e **não é uma imagem para o aparelho**. A arquitetura e o boot reais do aparelho ainda não foram confirmados; ARMv7-A não demonstra compatibilidade ARMv6.
 
 O carregador ELF do QEMU coloca a imagem na RAM. O ponto de entrada em assembly A32 desabilita interrupções, define a pilha e limpa `.bss`, antes de chamar o Rust. O núcleo renderiza em RGB565 para memória, permanece ocioso e processa um comando de navegação. O teste valida um campo `.bss` deliberadamente preenchido antes da limpeza e verifica a alteração do framebuffer. As seções `.text`, `.data`, `.bss` e pilha são definidas em `virt.ld` somente para essa máquina virtual.
 

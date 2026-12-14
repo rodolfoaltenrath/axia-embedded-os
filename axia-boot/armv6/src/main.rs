@@ -17,7 +17,7 @@ use core::{
 #[path = "../../stack_probe.rs"]
 mod stack_probe;
 
-// QEMU Raspberry Pi Zero RAM test, unrelated to the GP-430 boot chain.
+// QEMU Raspberry Pi Zero RAM test, unrelated to the target device boot chain.
 global_asm!(
     r#"
     .syntax unified

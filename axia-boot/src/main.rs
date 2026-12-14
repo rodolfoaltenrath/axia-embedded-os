@@ -847,7 +847,7 @@ fn wait_past(platform: &mut MemoryPlatform<'_>, instant_ms: u64) {
 }
 
 /// Synthetic interrupt-driven NMEA input over the emulated MPS2 UART0.
-/// This is a QEMU test, not a GP-430 implementation.
+/// This is a QEMU test, not a target device implementation.
 #[cfg(feature = "nmea-serial-smoke")]
 fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
     use axia_telemetry::{

@@ -1,6 +1,12 @@
 # Evidências públicas e observações da unidade
 
-Este documento separa informações publicadas sobre um modelo das observações da unidade que receberia o Axia. Em 14 de dezembro de 2026 foi possível examinar um volume removível apresentado pela unidade, mas seu modelo, placa e cadeia de boot ainda não foram confirmados. Não use essas informações como mapa de memória, pinagem, procedimento de gravação ou prova de compatibilidade.
+Este documento separa o que foi informado pelo proprietário e observado no volume das características ainda não confirmadas. O proprietário identificou a unidade como **Multilaser GPS Tracker TV, Digital TV/FM, com tela de 5 polegadas**. A placa, o processador e a cadeia de boot ainda não foram identificados. Não use essas informações como mapa de memória, pinagem, procedimento de gravação ou prova de compatibilidade.
+
+## Informações relatadas pelo proprietário
+
+Em 14 de dezembro de 2026 o proprietário informou que a tela de informações da unidade apresenta `Rom Version: V.101s.710110.140709`, `APP Version: V1.3.01.1.0.S.14.09.16`, `RAM 128M` e `Flash Size: 4GB`. Esses valores são transcrição do proprietário, não leitura direta feita pelo projeto; a unidade de `128M`, a RAM disponível e o layout da flash ainda precisam de confirmação. O tamanho diagonal de 5 polegadas não determina a resolução em pixels. Identificadores individuais e código de barras não são reproduzidos neste documento público.
+
+O alvo anterior foi identificado erroneamente como Lenoxx GP-430. Trata-se de outro aparelho: as especificações do GP-430, incluindo processador, GPS e resolução de tela, não podem ser atribuídas ao Tracker TV.
 
 ## Volume conectado: observação somente de leitura
 
@@ -14,21 +20,13 @@ Em 14 de dezembro de 2026, no Windows, `E:\` apareceu como volume FAT32 removív
 
 O conjunto exposto parece ser principalmente aplicativos e dados de navegação, não uma cópia comprovadamente completa do Windows CE ou do firmware. Ainda é necessário confirmar a etiqueta do aparelho, a versão em execução, o caminho de boot e a existência de armazenamento não exposto. Preservar uma cópia do volume e comprovar um caminho de recuperação antes de qualquer alteração no dispositivo.
 
-## Fonte e alcance
+## Referência histórica: manual de outro aparelho
+
+Esta referência foi pesquisada quando se acreditava que o alvo seria um Lenoxx GP-430. **Ela não descreve o Multilaser Tracker TV e suas especificações não devem orientar a implementação para a unidade atual.** É mantida apenas para explicar o histórico do projeto.
 
 Uma [reprodução de manual atribuído à Lenoxx para GP-430, GP-435 e GP-500](https://manualzilla.com/doc/6099143/manual-de-instru%C3%A7%C3%A3o) inclui uma tabela de especificações e identifica o distribuidor Lenoxx. A página é hospedada por terceiros, não pelo fabricante; a transcrição mistura colunas e trechos de páginas. Uma [segunda reprodução](https://manualzz.com/doc/5880841/lenoxx-gp-430--gp-435--gp-500-gps-manual-do-usu%C3%A1rio) parece reproduzir o mesmo documento e não constitui confirmação independente do hardware. Consulta realizada em 12 de dezembro de 2026.
 
-| Item | Indicação na reprodução do manual | Estado para o projeto |
-| --- | --- | --- |
-| Identificação | O documento menciona GP-430, GP-435 e GP-500. | Não confirma o modelo, sufixo ou revisão da unidade disponível. Não extrapolar automaticamente para GP-430A. |
-| Processador | MediaTek MT3351/C, família ARM11, com faixa anunciada de 468 a 533 MHz. | Hipótese documental; ainda não confirma o chip, variante, frequência ou núcleo específico da unidade. |
-| Tela | Para GP-430, LCD TFT de 4,3 polegadas; a tabela também informa 480 × 272 pixels. | Hipótese documental; controlador, interface e área visível ainda não identificados. |
-| RAM | A transcrição usa `128Mb` para DDR2 SDRAM. | A grafia de unidade precisa ser conferida na fonte original e na unidade; não converter automaticamente para capacidade em bytes. |
-| Armazenamento | A transcrição usa `4 Gb` para a memória interna. | Unidade, tipo, capacidade utilizável, partições e isolamento dos blocos permanecem desconhecidos. |
-| GPS | A tabela cita o receptor MT3328. | Não comprova protocolo, porta, taxa, ligação ou disponibilidade da saída GPS na unidade. |
-| Sistema de fábrica | A transcrição menciona Windows CE 6.0. | Versão instalada, cadeia de boot e mecanismos de recuperação precisam ser verificados no aparelho. |
-
-A tabela reúne informações de mais de um modelo. A transcrição também cita tela resistiva e interfaces USB e cartão, mas a ordem extraída não permite atribuir todas as características com segurança ao GP-430. A cópia informa que as especificações podem mudar; uma etiqueta ou tela de informações da unidade é evidência mais específica do que o nome de um anúncio.
+Essas reproduções descrevem outros modelos. Nenhuma de suas características de processador, GPS, memória, resolução ou versão do sistema é evidência para o Tracker TV.
 
 ## Evidências necessárias antes de um alvo físico
 
@@ -41,4 +39,4 @@ A tabela reúne informações de mais de um modelo. A transcrição também cita
 
 ## Consequência para a implementação atual
 
-A bancada ARMv6 usa uma máquina Raspberry Pi **emulada** para exercitar código `no_std`, framebuffer, interrupções e temporização. A indicação de ARM11 no manual torna a família de arquitetura relevante para investigação, mas não identifica os periféricos MediaTek, a inicialização ou o mapa de memória da unidade. Nenhum endereço ou driver do `raspi0` deve ser levado ao aparelho por analogia. Os alvos QEMU e o simulador continuam sendo bancadas experimentais, e o dispositivo continua sem suporte físico validado.
+A bancada ARMv6 usa uma máquina Raspberry Pi **emulada** para exercitar código `no_std`, framebuffer, interrupções e temporização. Os aplicativos ARM encontrados no volume não identificam o núcleo do Tracker TV nem demonstram compatibilidade com ARMv6; o manual do GP-430 não se aplica ao aparelho. Nenhum endereço ou driver do `raspi0` deve ser levado ao dispositivo por analogia. Os alvos QEMU e o simulador continuam sendo bancadas experimentais, e o aparelho permanece sem suporte físico validado.

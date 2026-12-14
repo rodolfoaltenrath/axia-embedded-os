@@ -1,4 +1,4 @@
-/* QEMU virt, 128 MiB RAM at 0x40000000. Not for the GP-430. */
+/* QEMU virt, 128 MiB RAM at 0x40000000. Not for the target device. */
 ENTRY(_start)
 MEMORY { RAM (rwx) : ORIGIN = 0x40010000, LENGTH = 0x07ff0000 }
 SECTIONS {

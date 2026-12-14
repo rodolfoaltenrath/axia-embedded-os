@@ -19,7 +19,7 @@ use core::{
 mod stack_probe;
 
 // QEMU loads this ELF into RAM and enters in A32 state. This initializes only
-// the test image's stack and BSS; it is not a boot sequence for the GP-430.
+// the test image's stack and BSS; it is not a boot sequence for the target device.
 global_asm!(
     r#"
     .syntax unified

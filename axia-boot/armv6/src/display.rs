@@ -31,7 +31,7 @@ use axia_telemetry::trip::{storage, ResumePolicy};
 #[cfg(feature = "qemu-display-storage")]
 use core::task::Poll;
 
-// QEMU raspi0 only. This is not a GP-430 boot sequence or hardware driver.
+// QEMU raspi0 only. This is not a target device boot sequence or hardware driver.
 global_asm!(
     r#"
     .syntax unified
@@ -1299,7 +1299,7 @@ extern "C" fn rust_main() -> ! {
         Err(()) => recovery_console(video, None),
     };
     // SAFETY: QEMU raspi0's emulated PL011 is configured with FIFO and RX/TX;
-    // the serial transport is synthetic and is not a GP-430 UART driver.
+    // the serial transport is synthetic and is not a target device UART driver.
     unsafe {
         core::ptr::write_volatile(UART_LINE as *mut u32, 0x70);
         core::ptr::write_volatile(UART_CONTROL as *mut u32, 0x301);
