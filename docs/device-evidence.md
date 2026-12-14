@@ -22,6 +22,8 @@ O dispositivo USB de armazenamento associado foi apresentado como `VID_1B20&PID_
 
 O conjunto exposto parece ser principalmente aplicativos e dados de navegação, não uma cópia comprovadamente completa do Windows CE ou do firmware. Ainda é necessário confirmar a etiqueta do aparelho, a versão em execução, o caminho de boot e a existência de armazenamento não exposto. Preservar uma cópia do volume e comprovar um caminho de recuperação antes de qualquer alteração no dispositivo.
 
+O proprietário informou que o menu original apresenta `\ResidentFlash\IGO\IGO.EXE` como origem de navegação. Existe um arquivo `igo\igo.exe` no volume copiado, com o mesmo caminho relativo; o registro `igo\crash.txt` também contém referências históricas a `\ResidentFlash\IGO\IGO.map`. Esses indícios são compatíveis com o volume exposto corresponder ao armazenamento chamado `ResidentFlash` no Windows CE, mas ainda não comprovam esse mapeamento nem que o registro de erro pertença à execução atual. O caminho informado identifica o aplicativo de navegação selecionado no menu, não o carregador de boot do aparelho. A configuração deve ser preservada durante a investigação.
+
 ## DLLs de integração do navegador
 
 Em 14 de dezembro de 2026, a análise estática foi realizada sobre a cópia local verificada, sem executar as DLLs. `Settings.ini` do Sygic contém uma seção `[Drivers]` com caminhos para `Default\Driver.dll` e `Default\Device.dll`; há um comentário junto ao segundo caminho dizendo para não usá-lo. Isso documenta a configuração, mas não prova que a DLL tenha sido carregada na unidade ou em que momento.
