@@ -123,19 +123,28 @@ impl Simulation {
     fn interrupt_trip_clock(&mut self) {
         self.trip.mark_clock_discontinuity();
     }
+    #[cfg(test)]
     fn sample_at(&mut self, elapsed_ms: u64, now: chrono::DateTime<Local>) -> Telemetry {
+        self.sample_at_with_replay(elapsed_ms, now, true)
+    }
+    fn sample_at_with_replay(
+        &mut self,
+        elapsed_ms: u64,
+        now: chrono::DateTime<Local>,
+        advance_replay: bool,
+    ) -> Telemetry {
         let seconds = elapsed_ms / 1000;
         let wave = seconds % 80;
         let speed = (60 + if wave < 40 { wave } else { 80 - wave }) as u16;
         // Demonstration values only; this does not define a vehicle limit.
         let simulated_bounds = Bounds::new(0, 200).unwrap();
-        let replay_event = self.replay.as_mut().map(nmea_replay::Replay::next_event);
-        let primary = match replay_event {
+        let primary = match &mut self.replay {
             None => Some(Timed {
                 value: Reading::valid(speed),
                 captured_at_ms: elapsed_ms,
             }),
-            Some(event) => event.speed_update(elapsed_ms),
+            Some(replay) if advance_replay => replay.next_event().speed_update(elapsed_ms),
+            Some(_) => None,
         };
         let primary = if self.speed_offline {
             Some(Timed {
@@ -270,8 +279,17 @@ impl Simulation {
         }
     }
 
+    #[cfg(test)]
     fn sample_with_capture_at(&mut self, elapsed_ms: u64, now: chrono::DateTime<Local>) -> Sample {
-        let data = self.sample_at(elapsed_ms, now);
+        self.sample_with_capture_and_replay(elapsed_ms, now, true)
+    }
+    fn sample_with_capture_and_replay(
+        &mut self,
+        elapsed_ms: u64,
+        now: chrono::DateTime<Local>,
+        advance_replay: bool,
+    ) -> Sample {
+        let data = self.sample_at_with_replay(elapsed_ms, now, advance_replay);
         let mut sample = Sample::uniform(data, Some(elapsed_ms));
         sample.captured_at_ms.speed = self.selected_speed_at_ms;
         sample
@@ -413,6 +431,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reported_dropped_inputs = 0;
     let mut presentation_failed = false;
     while platform.presenter.is_open() && !platform.presenter.is_key_down(Key::Escape) {
+        let mut refresh_requested = false;
         for key in platform.presenter.get_keys_pressed(KeyRepeat::No) {
             match key {
                 Key::Right => platform.enqueue(Input::Next),
@@ -458,27 +477,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Key::V => {
                     simulation.speed_offline = !simulation.speed_offline;
-                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                    refresh_requested = true;
                 }
                 Key::I => {
                     simulation.speed_out_of_range = !simulation.speed_out_of_range;
-                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                    refresh_requested = true;
                 }
                 Key::B => {
                     simulation.backup_enabled = !simulation.backup_enabled;
-                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                    refresh_requested = true;
                 }
                 Key::M => {
                     simulation.engine_offline = !simulation.engine_offline;
-                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                    refresh_requested = true;
                 }
                 Key::C => {
                     simulation.clock_offline = !simulation.clock_offline;
-                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                    refresh_requested = true;
                 }
                 Key::T => {
                     simulation.interrupt_trip_clock();
-                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                    refresh_requested = true;
                 }
                 Key::R => {
                     simulation.reset_trip();
@@ -495,7 +514,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .ok_or("relógio do simulador esgotado")?;
                         timers.arm(CHECKPOINT, deadline, Some(10_000)).unwrap();
                     }
-                    timers.arm(SAMPLE, platform.now_ms(), Some(1_000)).unwrap();
+                    refresh_requested = true;
                 }
                 _ => {}
             }
@@ -521,6 +540,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         // Bound work per frame even if a callback takes longer than its period.
+        let mut sample_due = false;
         for _ in 0..2 {
             let Some(expired) = timers
                 .poll(platform.now_ms())
@@ -533,9 +553,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             match expired.slot {
                 SAMPLE => {
-                    let captured_at = platform.now_ms();
-                    let sample = simulation.sample_with_capture_at(captured_at, Local::now());
-                    platform.set_telemetry(sample);
+                    sample_due = true;
                 }
                 CHECKPOINT => {
                     if let Some(store) = &mut persistence {
@@ -548,6 +566,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => unreachable!(),
             }
+        }
+        if sample_due || refresh_requested {
+            let captured_at = platform.now_ms();
+            let sample =
+                simulation.sample_with_capture_and_replay(captured_at, Local::now(), sample_due);
+            platform.set_telemetry(sample);
         }
         update_local_warning(
             &mut kernel,
@@ -926,6 +950,75 @@ mod tests {
         let end = simulation.sample_at(3_000, now);
         assert_eq!(end.speed.quality, Quality::Unavailable);
         assert_eq!(end.status, Status::Warning);
+    }
+
+    #[test]
+    fn replay_does_not_advance_when_controls_request_an_early_sample() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let no_fix = b"$GPRMC,123519,V,,,,,,,230394,,,N*51\r\n";
+        let mut bytes = valid.to_vec();
+        bytes.extend_from_slice(no_fix);
+        bytes.extend_from_slice(valid);
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        let now = Local::now();
+
+        let initial = simulation.sample_with_capture_and_replay(0, now, true);
+        assert_eq!(initial.data.speed, Reading::valid(41));
+        assert_eq!(initial.captured_at_ms.speed, Some(0));
+        simulation.backup_enabled = true;
+        let early = simulation.sample_with_capture_and_replay(400, now, false);
+        assert_eq!(early.data.speed, Reading::valid(41));
+        assert_eq!(early.captured_at_ms.speed, Some(0));
+        simulation.engine_offline = true;
+        assert_eq!(
+            simulation
+                .sample_with_capture_and_replay(800, now, false)
+                .data
+                .speed,
+            Reading::valid(41)
+        );
+
+        let lost = simulation.sample_with_capture_and_replay(1_000, now, true);
+        assert_eq!(simulation.selected_speed_source, Some(1));
+        assert_ne!(lost.data.speed, Reading::valid(41));
+        simulation.backup_enabled = false;
+        let unavailable = simulation.sample_with_capture_and_replay(1_200, now, false);
+        assert_eq!(unavailable.data.speed.quality, Quality::Unavailable);
+        let recovered = simulation.sample_with_capture_and_replay(2_000, now, true);
+        assert_eq!(recovered.data.speed, Reading::valid(41));
+        assert_eq!(recovered.captured_at_ms.speed, Some(2_000));
+        assert_eq!(simulation.selected_speed_source, Some(0));
+        assert_eq!(recovered.data.distance_tenths.quality, Quality::Stale);
+    }
+
+    #[test]
+    fn repeated_control_refreshes_do_not_keep_a_replay_capture_fresh() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let mut bytes = valid.to_vec();
+        bytes.extend_from_slice(valid);
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        let now = Local::now();
+        assert_eq!(
+            simulation
+                .sample_with_capture_and_replay(0, now, true)
+                .data
+                .speed,
+            Reading::valid(41)
+        );
+        for time in [500, 1_500, 2_999] {
+            let reading = simulation.sample_with_capture_and_replay(time, now, false);
+            assert_eq!(reading.data.speed, Reading::valid(41));
+            assert_eq!(reading.captured_at_ms.speed, Some(0));
+        }
+        let expired = simulation.sample_with_capture_and_replay(3_000, now, false);
+        assert_eq!(expired.data.speed.quality, Quality::Unavailable);
+        assert_eq!(expired.captured_at_ms.speed, None);
+        let fresh = simulation.sample_with_capture_and_replay(3_001, now, true);
+        assert_eq!(fresh.data.speed, Reading::valid(41));
+        assert_eq!(fresh.captured_at_ms.speed, Some(3_001));
+        assert_eq!(fresh.data.distance_tenths.quality, Quality::Stale);
     }
 
     #[test]
