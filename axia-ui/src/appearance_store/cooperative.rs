@@ -281,6 +281,198 @@ impl TimedOperation {
     }
 }
 
+/// Progress visible to the application; a loaded preference may be superseded
+/// by a local request made while the read was pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoordinatorEvent {
+    Loaded(Appearance),
+    Saved(Checkpoint),
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoordinatorDeadline {
+    Idle,
+    Ready,
+    Waiting(u64),
+    Faulted,
+}
+
+#[derive(Clone, Copy)]
+enum CoordinatorPhase {
+    Loading,
+    Idle,
+    Saving,
+    Faulted,
+}
+
+/// Coordinates one appearance journal on an exclusively owned async backend.
+/// The application supplies scheduling and decides when to request a save;
+/// changes made during loading or a pending save are coalesced to the latest
+/// request. A failure stops the coordinator: reset the transport and use
+/// `after_failure` to re-read storage before attempting another write.
+pub struct Coordinator {
+    phase: CoordinatorPhase,
+    operation: Option<TimedOperation>,
+    timeout_ms: u64,
+    desired: Appearance,
+    checkpoint: Option<Checkpoint>,
+    requested: bool,
+    changed_during_load: bool,
+    last_now: Option<u64>,
+    uncertain: bool,
+}
+
+impl Coordinator {
+    pub fn new(default: Appearance, timeout_ms: u64) -> Option<Self> {
+        Some(Self {
+            phase: CoordinatorPhase::Loading,
+            operation: Some(TimedOperation::new(Operation::load(), timeout_ms)?),
+            timeout_ms,
+            desired: default,
+            checkpoint: None,
+            requested: false,
+            changed_during_load: false,
+            last_now: None,
+            uncertain: false,
+        })
+    }
+
+    /// Re-read after an uncertain write or sync. The owner must first reset the
+    /// backend and then request the desired appearance. A successful read does
+    /// not prove that a previously failed sync made data durable, so the next
+    /// request cannot be skipped even if both records appear valid.
+    pub fn after_failure(default: Appearance, timeout_ms: u64) -> Option<Self> {
+        let mut coordinator = Self::new(default, timeout_ms)?;
+        coordinator.uncertain = true;
+        Some(coordinator)
+    }
+
+    /// Request persistence of the current choice, superseding older requests.
+    /// A request during load also prevents restored data overriding the choice.
+    pub fn request(&mut self, appearance: Appearance) {
+        self.desired = appearance;
+        self.requested = true;
+        if matches!(self.phase, CoordinatorPhase::Loading) {
+            self.changed_during_load = true;
+        }
+    }
+
+    pub fn appearance(&self) -> Appearance {
+        self.desired
+    }
+
+    /// Exclusive ownership spans the whole load or save, including gaps
+    /// between requests. Faults keep ownership until the platform discards
+    /// this coordinator and reinitializes the transport.
+    pub fn holds_transport(&self) -> bool {
+        !matches!(self.phase, CoordinatorPhase::Idle)
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        self.uncertain
+            || matches!(self.phase, CoordinatorPhase::Faulted)
+            || self.checkpoint.is_some_and(|item| !item.redundant)
+    }
+
+    pub fn deadline(&self) -> CoordinatorDeadline {
+        if matches!(self.phase, CoordinatorPhase::Faulted) {
+            return CoordinatorDeadline::Faulted;
+        }
+        match self.operation.as_ref().map(TimedOperation::deadline) {
+            Some(TimedDeadline::Waiting(deadline)) => CoordinatorDeadline::Waiting(deadline),
+            Some(TimedDeadline::Ready) => CoordinatorDeadline::Ready,
+            Some(TimedDeadline::Finished) => CoordinatorDeadline::Faulted,
+            None if self.requested => CoordinatorDeadline::Ready,
+            None => CoordinatorDeadline::Idle,
+        }
+    }
+
+    /// At most one begin or poll reaches the backend in one call. Even if a
+    /// request is skipped as unchanged, its prior checkpoint must be redundant.
+    pub fn poll<S: AsyncSlots>(
+        &mut self,
+        slots: &mut S,
+        now_ms: Option<u64>,
+    ) -> Poll<Result<CoordinatorEvent, TimedFailure<S::Error>>> {
+        if matches!(self.phase, CoordinatorPhase::Faulted) {
+            return Poll::Ready(Err(TimedFailure::Finished));
+        }
+        let now = match now_ms {
+            None => {
+                self.phase = CoordinatorPhase::Faulted;
+                self.operation = None;
+                return Poll::Ready(Err(TimedFailure::ClockUnavailable));
+            }
+            Some(now) if self.last_now.is_some_and(|last| now < last) => {
+                self.phase = CoordinatorPhase::Faulted;
+                self.operation = None;
+                return Poll::Ready(Err(TimedFailure::ClockWentBackwards));
+            }
+            Some(now) => now,
+        };
+        self.last_now = Some(now);
+        if matches!(self.phase, CoordinatorPhase::Idle) {
+            if !self.requested {
+                return Poll::Ready(Ok(CoordinatorEvent::Idle));
+            }
+            if !self.uncertain
+                && self.checkpoint.is_some_and(|checkpoint| {
+                    checkpoint.redundant && checkpoint.appearance == self.desired
+                })
+            {
+                self.requested = false;
+                return Poll::Ready(Ok(CoordinatorEvent::Idle));
+            }
+            self.requested = false;
+            self.operation = TimedOperation::new(Operation::save(self.desired), self.timeout_ms);
+            self.phase = CoordinatorPhase::Saving;
+        }
+        let result = self
+            .operation
+            .as_mut()
+            .expect("active operation")
+            .poll(slots, Some(now));
+        match result {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => {
+                self.operation = None;
+                self.phase = CoordinatorPhase::Faulted;
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(checkpoint)) => {
+                self.operation = None;
+                match self.phase {
+                    CoordinatorPhase::Loading => {
+                        self.checkpoint = checkpoint;
+                        if !self.changed_during_load {
+                            if let Some(checkpoint) = checkpoint {
+                                self.desired = checkpoint.appearance;
+                            }
+                        }
+                        if checkpoint.is_some_and(|item| !item.redundant) {
+                            self.requested = true;
+                        }
+                        self.phase = CoordinatorPhase::Idle;
+                        Poll::Ready(Ok(CoordinatorEvent::Loaded(self.desired)))
+                    }
+                    CoordinatorPhase::Saving => {
+                        let checkpoint = checkpoint.expect("save yields checkpoint");
+                        self.checkpoint = Some(checkpoint);
+                        self.uncertain = false;
+                        if !checkpoint.redundant || checkpoint.appearance != self.desired {
+                            self.requested = true;
+                        }
+                        self.phase = CoordinatorPhase::Idle;
+                        Poll::Ready(Ok(CoordinatorEvent::Saved(checkpoint)))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +641,205 @@ mod tests {
                 Poll::Ready(Err(TimedFailure::Finished))
             );
         }
+    }
+
+    #[test]
+    fn coordinator_preserves_changes_during_load_and_saves_latest_during_sync() {
+        let mut slots = Backend::default();
+        let old = Appearance::default();
+        let night = Appearance {
+            theme: Theme::Night,
+            high_contrast: false,
+        };
+        let latest = Appearance {
+            theme: Theme::Night,
+            high_contrast: true,
+        };
+        finish(&mut Operation::save(old), &mut slots).unwrap();
+        finish(&mut Operation::save(old), &mut slots).unwrap();
+        let mut coordinator = Coordinator::new(old, 100).unwrap();
+        assert!(coordinator.holds_transport());
+        assert_eq!(coordinator.poll(&mut slots, Some(0)), Poll::Pending);
+        coordinator.request(night);
+        let mut now = 1;
+        loop {
+            let before = slots.calls;
+            let result = coordinator.poll(&mut slots, Some(now));
+            assert!(slots.calls - before <= 1);
+            now += 1;
+            if let Poll::Ready(Ok(CoordinatorEvent::Loaded(value))) = result {
+                assert_eq!(value, night);
+                break;
+            }
+            assert!(now < 50);
+        }
+        assert_eq!(coordinator.deadline(), CoordinatorDeadline::Ready);
+        assert!(!coordinator.holds_transport());
+        loop {
+            assert_eq!(coordinator.poll(&mut slots, Some(now)), Poll::Pending);
+            now += 1;
+            if matches!(slots.request, Some(Request::Sync)) {
+                assert!(coordinator.holds_transport());
+                break;
+            }
+            assert!(now < 100);
+        }
+        coordinator.request(latest);
+        let mut saved = 0;
+        loop {
+            let result = coordinator.poll(&mut slots, Some(now));
+            now += 1;
+            if matches!(result, Poll::Ready(Ok(CoordinatorEvent::Saved(_)))) {
+                saved += 1;
+            }
+            if matches!(coordinator.deadline(), CoordinatorDeadline::Idle) {
+                break;
+            }
+            assert!(now < 150);
+        }
+        assert_eq!(saved, 2);
+        assert_eq!(coordinator.appearance(), latest);
+        assert_eq!(
+            finish(&mut Operation::load(), &mut slots)
+                .unwrap()
+                .unwrap()
+                .appearance,
+            latest
+        );
+        let calls = slots.calls;
+        coordinator.request(latest);
+        assert_eq!(
+            coordinator.poll(&mut slots, Some(now)),
+            Poll::Ready(Ok(CoordinatorEvent::Idle))
+        );
+        assert_eq!(slots.calls, calls);
+    }
+
+    #[test]
+    fn coordinator_repairs_a_single_slot_and_latches_uncertain_failures() {
+        let mut slots = Backend::default();
+        let appearance = Appearance {
+            theme: Theme::Night,
+            high_contrast: true,
+        };
+        finish(&mut Operation::save(appearance), &mut slots).unwrap();
+        let mut coordinator = Coordinator::new(Appearance::default(), 100).unwrap();
+        let mut loaded = false;
+        let mut repaired = false;
+        for now in 0..50 {
+            match coordinator.poll(&mut slots, Some(now)) {
+                Poll::Ready(Ok(CoordinatorEvent::Loaded(value))) => {
+                    assert_eq!(value, appearance);
+                    loaded = true;
+                }
+                Poll::Ready(Ok(CoordinatorEvent::Saved(checkpoint))) => {
+                    assert!(checkpoint.redundant);
+                    repaired = true;
+                    break;
+                }
+                Poll::Pending => {}
+                _ => panic!("unexpected coordinator result"),
+            }
+        }
+        assert!(loaded && repaired);
+        assert_eq!(coordinator.deadline(), CoordinatorDeadline::Idle);
+        assert_eq!(
+            coordinator.poll(&mut slots, Some(0)),
+            Poll::Ready(Err(TimedFailure::ClockWentBackwards))
+        );
+        assert_eq!(coordinator.deadline(), CoordinatorDeadline::Faulted);
+        assert!(coordinator.holds_transport());
+
+        let mut slots = Backend::default();
+        let mut coordinator = Coordinator::new(appearance, 5).unwrap();
+        assert_eq!(coordinator.poll(&mut slots, Some(100)), Poll::Pending);
+        coordinator.request(Appearance::default());
+        assert_eq!(
+            coordinator.poll(&mut slots, Some(105)),
+            Poll::Ready(Err(TimedFailure::Timeout))
+        );
+        assert_eq!(coordinator.appearance(), Appearance::default());
+        assert_eq!(coordinator.deadline(), CoordinatorDeadline::Faulted);
+        assert!(coordinator.holds_transport());
+        assert_eq!(
+            coordinator.poll(&mut slots, Some(106)),
+            Poll::Ready(Err(TimedFailure::Finished))
+        );
+        assert!(!slots.is_synchronized());
+    }
+
+    #[test]
+    fn coordinator_resynchronizes_matching_records_after_uncertain_sync() {
+        let mut slots = Backend::default();
+        let old = Appearance::default();
+        let desired = Appearance {
+            theme: Theme::Night,
+            high_contrast: true,
+        };
+        finish(&mut Operation::save(old), &mut slots).unwrap();
+        finish(&mut Operation::save(old), &mut slots).unwrap();
+        let mut coordinator = Coordinator::new(old, 100).unwrap();
+        let mut now = 0;
+        loop {
+            if matches!(
+                coordinator.poll(&mut slots, Some(now)),
+                Poll::Ready(Ok(CoordinatorEvent::Loaded(_)))
+            ) {
+                break;
+            }
+            now += 1;
+            assert!(now < 50);
+        }
+        now += 1;
+        coordinator.request(desired);
+        slots.fail_sync = true;
+        loop {
+            let result = coordinator.poll(&mut slots, Some(now));
+            now += 1;
+            if matches!(
+                result,
+                Poll::Ready(Err(TimedFailure::Operation(Failure::Storage(
+                    Error::Io(())
+                ))))
+            ) {
+                break;
+            }
+            assert!(now < 100);
+        }
+        assert!(coordinator.needs_attention());
+        assert_eq!(
+            finish(&mut Operation::load(), &mut slots)
+                .unwrap()
+                .unwrap()
+                .appearance,
+            desired
+        );
+        // This synthetic backend has completed its error response. A platform
+        // must still reset a real transport before creating the recovery.
+        slots.fail_sync = false;
+        let mut recovered = Coordinator::after_failure(desired, 100).unwrap();
+        recovered.request(desired);
+        assert!(recovered.needs_attention());
+        let calls = slots.calls;
+        let mut saved = false;
+        loop {
+            match recovered.poll(&mut slots, Some(now)) {
+                Poll::Ready(Ok(CoordinatorEvent::Saved(checkpoint))) => {
+                    assert_eq!(checkpoint.appearance, desired);
+                    saved = true;
+                }
+                Poll::Pending | Poll::Ready(Ok(CoordinatorEvent::Loaded(_))) => {}
+                _ => panic!("unexpected recovery result"),
+            }
+            now += 1;
+            if recovered.deadline() == CoordinatorDeadline::Idle {
+                break;
+            }
+            assert!(now < 150);
+        }
+        assert!(saved);
+        assert!(!recovered.needs_attention());
+        assert!(slots.calls > calls);
     }
     #[test]
     fn cooperative_save_and_load_survive_pending_and_repair_corruption() {

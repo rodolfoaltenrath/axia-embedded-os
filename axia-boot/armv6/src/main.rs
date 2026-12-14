@@ -1109,6 +1109,42 @@ extern "C" fn rust_main() -> ! {
         panic!("timed appearance reload stalled");
     }
     write0(b"AXIA: ARMv6 timed appearance recovery OK\n\0");
+    use axia_ui::appearance_store::cooperative::{
+        Coordinator, CoordinatorDeadline, CoordinatorEvent,
+    };
+    let requested = axia_ui::Appearance::default();
+    let mut coordinator = Coordinator::new(requested, 100).unwrap();
+    if coordinator.poll(&mut reinitialized_slots, Some(200)) != core::task::Poll::Pending {
+        panic!("appearance coordinator initial read");
+    }
+    coordinator.request(requested);
+    let mut saw_load = false;
+    let mut saw_save = false;
+    for now in 201..250 {
+        match coordinator.poll(&mut reinitialized_slots, Some(now)) {
+            core::task::Poll::Ready(Ok(CoordinatorEvent::Loaded(value))) => {
+                if value != requested {
+                    panic!("appearance request lost during load");
+                }
+                saw_load = true;
+            }
+            core::task::Poll::Ready(Ok(CoordinatorEvent::Saved(checkpoint))) => {
+                if checkpoint.appearance != requested {
+                    panic!("appearance request lost during save");
+                }
+                saw_save = true;
+            }
+            core::task::Poll::Ready(Ok(CoordinatorEvent::Idle)) | core::task::Poll::Pending => {}
+            _ => panic!("appearance coordinator failure"),
+        }
+        if saw_load && saw_save && coordinator.deadline() == CoordinatorDeadline::Idle {
+            break;
+        }
+    }
+    if !saw_load || !saw_save || coordinator.deadline() != CoordinatorDeadline::Idle {
+        panic!("appearance coordinator incomplete");
+    }
+    write0(b"AXIA: ARMv6 appearance request coordination OK\n\0");
     // SAFETY: startup painted the dedicated stack, and IRQ/FIQ remain masked.
     unsafe { stack_probe::report(low, high, b"AXIA: ARMv6 observed stack: \0") };
     write0(b"AXIA: ARMv6 boot OK; BSS OK; render OK; navigation OK; trip OK\n\0");
