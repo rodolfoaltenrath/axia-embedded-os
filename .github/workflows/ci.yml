@@ -31,6 +31,20 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
 
+  # Keep the version in step with `rust-version` in Cargo.toml.
+  minimum-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+        with:
+          targets: thumbv7m-none-eabi, armv7a-none-eabi
+      - name: Install Linux window dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked -p axia-boot --features smoke --target thumbv7m-none-eabi --release
+      - run: cargo build --locked -p axia-boot-virt --features smoke --target armv7a-none-eabi --release
+
   bare-metal:
     runs-on: ubuntu-latest
     steps:

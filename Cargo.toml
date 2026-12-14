@@ -1,3 +1,8 @@
 [workspace]
 members = ["axia-boot", "axia-boot/virt", "axia-boot/armv6", "axia-hal", "axia-render", "axia-telemetry", "axia-ui", "axia-kernel", "axia-simulator"]
 resolver = "2"
+
+[workspace.package]
+# Oldest toolchain that builds the stable crates and passes their tests; CI
+# checks it. The ARMv6 bench additionally needs nightly for build-std.
+rust-version = "1.89"
