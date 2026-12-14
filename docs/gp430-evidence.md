@@ -1,6 +1,18 @@
-# Evidências públicas e identificação do GP-430
+# Evidências públicas e observações da unidade
 
-Este documento separa informações publicadas sobre um modelo das evidências da unidade que receberia o Axia. **A unidade do projeto ainda não foi identificada nem testada.** Não use as informações abaixo como mapa de memória, pinagem, procedimento de gravação ou prova de compatibilidade.
+Este documento separa informações publicadas sobre um modelo das observações da unidade que receberia o Axia. Em 14 de dezembro de 2026 foi possível examinar um volume removível apresentado pela unidade, mas seu modelo, placa e cadeia de boot ainda não foram confirmados. Não use essas informações como mapa de memória, pinagem, procedimento de gravação ou prova de compatibilidade.
+
+## Volume conectado: observação somente de leitura
+
+Em 14 de dezembro de 2026, no Windows, `E:\` apareceu como volume FAT32 removível de aproximadamente 3,42 GiB, associado a um dispositivo USB identificado pelo sistema como `Mstar`. Esse nome é uma identificação da interface de armazenamento apresentada ao computador; por si só não identifica o processador, a placa ou o fabricante de todos os componentes. Não foi feita escrita no volume durante a inspeção.
+
+- A raiz continha `Drive`, `Maps`, `Res` e `igo`, além do diretório de metadados do Windows. `Drive\WindowsCE` contém o navegador Sygic e bibliotecas de suporte; `igo` contém outro navegador e seus recursos. A configuração do Sygic identifica distribuição associada à Multilaser, o que não comprova a marca ou o modelo da unidade.
+- Os cabeçalhos PE de `Drive.exe`, `DriveCore.dll`, `DRIVERS\Default\Driver.dll` e `igo\igo.exe` informam arquitetura ARM (`0x01c0`) e subsistema Windows CE (`9`); `Device.dll` e `SDCARD.DLL` informam tipo Thumb (`0x01c2`). Isso caracteriza os arquivos, sem comprovar a revisão do processador nem a versão efetivamente instalada do sistema. As versões de subsistema declaradas nos arquivos são requisitos dos executáveis, não uma leitura da versão em execução.
+- `Drive\WindowsCE\Settings.ini` seleciona `Default\Driver.dll`, autodetecção da porta GPS e `colorMode=RGB565` para o aplicativo Sygic. A configuração `tmc=COM7:,38400;3` refere-se a TMC e não identifica a porta GPS. `igo\SYS.TXT` também define porta e taxa automáticas; `igo\SAVE\system.ini` registra `baud="57600"`, sem porta GPS nesse trecho. Esses arquivos podem ter sido copiados de outra instalação e não confirmam o hardware ou um protocolo ativo.
+- A pasta `DRIVERS\Default` integra a instalação do aplicativo; o nome e a presença das DLLs não demonstram que sejam drivers de kernel, código-fonte, ou que possam ser reutilizadas pelo Axia bare metal. Não foram encontrados nomes de imagens de boot como `nk.bin`, `eboot`, `xldr` ou `u-boot` na busca recursiva pelos arquivos acessíveis; isso não exclui firmware com outro nome, em partição não montada ou em memória não exposta por USB.
+- SHA-256, para reconhecer os arquivos examinados sem copiá-los ao repositório: `Drive.exe` = `d344c97d3f9962bf5a7aee20ee856d54c4ffb9088a48f90f52043697fad8a057`; `DRIVERS\Default\Driver.dll` = `9ad7c0182c41f0bf6e62114525be26c5893140ca7030501b37ee28cb1fbc0666`; `igo\igo.exe` = `8b058d14126a06607e0ec61419652500f3632918e1c6b49c613fd402aefea41d`.
+
+O conjunto exposto parece ser principalmente aplicativos e dados de navegação, não uma cópia comprovadamente completa do Windows CE ou do firmware. Ainda é necessário confirmar a etiqueta do aparelho, a versão em execução, o caminho de boot e a existência de armazenamento não exposto. Preservar uma cópia do volume e comprovar um caminho de recuperação antes de qualquer alteração no dispositivo.
 
 ## Fonte e alcance
 

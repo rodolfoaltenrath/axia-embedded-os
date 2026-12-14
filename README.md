@@ -71,8 +71,8 @@ panel and decides what can be trusted on it.
 
 The goal is to run it directly on a **Lenoxx GP-430**, a GPS navigator with a 4.3-inch screen,
 without Android or Windows underneath. That is what "embedded operating system" means here. **This
-has not happened yet**: the project does not have the device in hand, and no number on screen comes
-from a real car.
+has not happened yet**: an accessible device volume has been inspected, but the hardware and boot
+process still need identification, and no number on screen comes from a real car.
 
 ### What it already does
 
@@ -136,8 +136,8 @@ decide o que nele é confiável.
 
 O objetivo é rodar direto em um **Lenoxx GP-430**, um navegador GPS com tela de 4,3 polegadas, sem
 Android nem Windows por baixo. É isso que "sistema operacional embarcado" quer dizer aqui. **Isso
-ainda não aconteceu**: o projeto não tem o aparelho em mãos, e nenhum número da tela vem de um carro
-de verdade.
+ainda não aconteceu**: um volume do aparelho foi examinado, mas o hardware e a inicialização ainda
+precisam ser identificados, e nenhum número da tela vem de um carro de verdade.
 
 ### O que ele já faz
 
@@ -204,8 +204,8 @@ tablero y decide en qué se puede confiar.
 
 El objetivo es que funcione directamente en un **Lenoxx GP-430**, un navegador GPS con pantalla de
 4,3 pulgadas, sin Android ni Windows por debajo. Eso significa aquí "sistema operativo embebido".
-**Todavía no ha ocurrido**: el proyecto no tiene el aparato, y ningún número de la pantalla viene de
-un coche real.
+**Todavía no ha ocurrido**: se examinó un volumen del aparato, pero aún falta identificar el hardware
+y el arranque, y ningún número de la pantalla viene de un coche real.
 
 ### Lo que ya hace
 
