@@ -391,6 +391,23 @@ extern "C" fn rust_main() -> ! {
         panic!("rounded primitives or alpha mask");
     }
     write0(b"AXIA: ARMv6 rounded primitives and mask OK\n\0");
+    let mut image_target = [0xaau8; 4];
+    {
+        let mut fb = Framebuffer::new(&mut image_target, 2, 1, 4, PixelFormat::Rgb565).unwrap();
+        fb.blit_image(
+            -1,
+            0,
+            (2, 1),
+            8,
+            PixelFormat::Xrgb8888,
+            &[0, 0, 255, 123, 255, 0, 0, 42],
+        )
+        .unwrap();
+    }
+    if image_target != [0x1f, 0, 0xaa, 0xaa] {
+        panic!("clipped image conversion");
+    }
+    write0(b"AXIA: ARMv6 clipped image conversion OK\n\0");
     let touch = axia_hal::touch::TouchMapper::new(
         axia_hal::touch::Axis {
             start: 4000,

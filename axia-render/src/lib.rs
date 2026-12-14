@@ -63,6 +63,14 @@ pub enum MaskError {
     BufferTooSmall,
 }
 
+/// Invalid source layout for a framebuffer image copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlitError {
+    InvalidStride,
+    DimensionsOverflow,
+    BufferTooSmall,
+}
+
 // Pixel-center coverage of a rectangle whose quarter-circle corners have the
 // same radius. Coordinates and extents use i64 to accommodate extreme inputs.
 #[cfg(test)]
@@ -386,6 +394,110 @@ impl<'a> Framebuffer<'a> {
         }
     }
 
+    /// Copy an opaque image at `(x, y)`, converting RGB565 and XRGB8888 as
+    /// needed. Rows may contain padding; the unused X byte is ignored on input
+    /// and set to zero on output. The entire source layout is validated before
+    /// writing, even when the destination is clipped away. Empty images are
+    /// accepted without reading the source or checking its stride.
+    pub fn blit_image(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: (u32, u32),
+        stride: usize,
+        source_format: PixelFormat,
+        source: &[u8],
+    ) -> Result<(), BlitError> {
+        let (width, height) = size;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let source_bpp = match source_format {
+            PixelFormat::Rgb565 => 2,
+            PixelFormat::Xrgb8888 => 4,
+        };
+        let row_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(source_bpp))
+            .ok_or(BlitError::DimensionsOverflow)?;
+        if stride < row_bytes {
+            return Err(BlitError::InvalidStride);
+        }
+        let rows = usize::try_from(height - 1).map_err(|_| BlitError::DimensionsOverflow)?;
+        let needed = rows
+            .checked_mul(stride)
+            .and_then(|bytes| bytes.checked_add(row_bytes))
+            .ok_or(BlitError::DimensionsOverflow)?;
+        if source.len() < needed {
+            return Err(BlitError::BufferTooSmall);
+        }
+        let region = self.clip.intersect(Rect::new(x, y, width, height));
+        if region.w == 0 || region.h == 0 {
+            return Ok(());
+        }
+        let source_x = (i64::from(region.x) - i64::from(x)) as usize;
+        let source_y = (i64::from(region.y) - i64::from(y)) as usize;
+        let target_bpp = match self.format {
+            PixelFormat::Rgb565 => 2,
+            PixelFormat::Xrgb8888 => 4,
+        };
+        let count = region.w as usize;
+        for row in 0..region.h as usize {
+            let src = (source_y + row) * stride + source_x * source_bpp;
+            let dst = (region.y as usize + row) * self.stride + region.x as usize * target_bpp;
+            let source_row = &source[src..src + count * source_bpp];
+            let target_row = &mut self.data[dst..dst + count * target_bpp];
+            match (source_format, self.format) {
+                (PixelFormat::Rgb565, PixelFormat::Rgb565) => {
+                    target_row.copy_from_slice(source_row);
+                }
+                (PixelFormat::Xrgb8888, PixelFormat::Xrgb8888) => {
+                    for (source, target) in source_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(target_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        target.copy_from_slice(&[source[0], source[1], source[2], 0]);
+                    }
+                }
+                (PixelFormat::Rgb565, PixelFormat::Xrgb8888) => {
+                    for (source, target) in source_row
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(target_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        let value = u16::from_le_bytes([source[0], source[1]]);
+                        let r = ((value >> 11) & 31) as u8;
+                        let g = ((value >> 5) & 63) as u8;
+                        let b = (value & 31) as u8;
+                        target.copy_from_slice(&[
+                            (b << 3) | (b >> 2),
+                            (g << 2) | (g >> 4),
+                            (r << 3) | (r >> 2),
+                            0,
+                        ]);
+                    }
+                }
+                (PixelFormat::Xrgb8888, PixelFormat::Rgb565) => {
+                    for (source, target) in source_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(target_row.as_chunks_mut::<2>().0.iter_mut())
+                    {
+                        let value = ((u16::from(source[2]) >> 3) << 11)
+                            | ((u16::from(source[1]) >> 2) << 5)
+                            | (u16::from(source[0]) >> 3);
+                        target.copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Composite an 8-bit alpha mask (for example, an icon) at `(x, y)`.
     /// `stride` is measured in bytes. Validates the entire mask before any
     /// pixel is changed, including when the destination is clipped away.
@@ -567,6 +679,115 @@ impl<'a> Framebuffer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_blit_converts_formats_and_preserves_clipping_and_padding() {
+        for source_format in [PixelFormat::Rgb565, PixelFormat::Xrgb8888] {
+            for target_format in [PixelFormat::Rgb565, PixelFormat::Xrgb8888] {
+                let source_bpp = match source_format {
+                    PixelFormat::Rgb565 => 2,
+                    PixelFormat::Xrgb8888 => 4,
+                };
+                let target_bpp = match target_format {
+                    PixelFormat::Rgb565 => 2,
+                    PixelFormat::Xrgb8888 => 4,
+                };
+                let source_stride = 4 * source_bpp + 3;
+                let target_stride = 5 * target_bpp + 3;
+                let mut source = [0x9b; 3 * 19];
+                let mut actual = [0x71; 4 * 23];
+                let mut expected = actual;
+                for y in 0..3 {
+                    for x in 0..4 {
+                        let color = Color(
+                            (x * 49 + y * 3) as u8,
+                            (x * 13 + y * 71) as u8,
+                            (x * 33 + y * 21) as u8,
+                        );
+                        let index = y * source_stride + x * source_bpp;
+                        match source_format {
+                            PixelFormat::Rgb565 => {
+                                let value = ((u16::from(color.0) >> 3) << 11)
+                                    | ((u16::from(color.1) >> 2) << 5)
+                                    | (u16::from(color.2) >> 3);
+                                source[index..index + 2].copy_from_slice(&value.to_le_bytes());
+                            }
+                            PixelFormat::Xrgb8888 => source[index..index + 4]
+                                .copy_from_slice(&[color.2, color.1, color.0, 0xed]),
+                        }
+                    }
+                }
+                let mut framebuffer =
+                    Framebuffer::new(&mut actual, 5, 4, target_stride, target_format).unwrap();
+                framebuffer.set_clip(Rect::new(1, 1, 3, 2));
+                framebuffer
+                    .blit_image(-1, 1, (4, 3), source_stride, source_format, &source)
+                    .unwrap();
+
+                let mut reference =
+                    Framebuffer::new(&mut expected, 5, 4, target_stride, target_format).unwrap();
+                reference.set_clip(Rect::new(1, 1, 3, 2));
+                for y in 0..3 {
+                    for x in 0..4 {
+                        let index = y * source_stride + x * source_bpp;
+                        let color = match source_format {
+                            PixelFormat::Rgb565 => {
+                                let value = u16::from_le_bytes([source[index], source[index + 1]]);
+                                let r = ((value >> 11) & 31) as u8;
+                                let g = ((value >> 5) & 63) as u8;
+                                let b = (value & 31) as u8;
+                                Color(
+                                    (r << 3) | (r >> 2),
+                                    (g << 2) | (g >> 4),
+                                    (b << 3) | (b >> 2),
+                                )
+                            }
+                            PixelFormat::Xrgb8888 => {
+                                Color(source[index + 2], source[index + 1], source[index])
+                            }
+                        };
+                        reference.pixel(x as i32 - 1, y as i32 + 1, color);
+                    }
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn image_blit_rejects_invalid_layout_before_modifying_pixels() {
+        let mut data = [0x7a; 16];
+        let original = data;
+        let mut framebuffer = Framebuffer::new(&mut data, 2, 2, 8, PixelFormat::Xrgb8888).unwrap();
+        assert_eq!(
+            framebuffer.blit_image(0, 0, (2, 1), 7, PixelFormat::Xrgb8888, &[0; 8]),
+            Err(BlitError::InvalidStride)
+        );
+        assert_eq!(
+            framebuffer.blit_image(
+                i32::MAX,
+                i32::MAX,
+                (1, 2),
+                4,
+                PixelFormat::Xrgb8888,
+                &[0; 7]
+            ),
+            Err(BlitError::BufferTooSmall)
+        );
+        assert_eq!(
+            framebuffer.blit_image(0, 0, (1, 3), usize::MAX, PixelFormat::Rgb565, &[]),
+            Err(BlitError::DimensionsOverflow)
+        );
+        assert_eq!(
+            framebuffer.blit_image(0, 0, (0, u32::MAX), 0, PixelFormat::Rgb565, &[]),
+            Ok(())
+        );
+        assert_eq!(
+            framebuffer.blit_image(i32::MIN, i32::MIN, (1, 1), 2, PixelFormat::Rgb565, &[0; 2]),
+            Ok(())
+        );
+        assert_eq!(data, original);
+    }
 
     #[test]
     fn empty_framebuffer_clips_large_shapes_without_scanning_rows() {
