@@ -5,6 +5,7 @@
 #![no_std]
 
 pub mod boot_history;
+pub mod fault_record;
 pub mod presentation;
 pub mod timers;
 pub mod watchdog;

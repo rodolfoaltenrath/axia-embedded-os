@@ -188,6 +188,8 @@ const UART_RX_ERROR: u32 = 0x0f00;
 // QEMU-only RAM reservation, outside the linked ELF and stack. QEMU preserves
 // it over system reset; initial zeroes are an emulator-specific assumption.
 const RETAINED_HISTORY: usize = 0x01ff_f000;
+// Separate from the boot history in the same QEMU-only reserved page.
+const RETAINED_FATAL: usize = RETAINED_HISTORY + 32;
 
 // QEMU's legacy framebuffer mailbox consumes this 16-byte-aligned buffer.
 #[repr(C, align(16))]
@@ -367,9 +369,71 @@ fn write_hex(value: u32) {
     };
 }
 
+/// Publish the latest fatal diagnostic in retained QEMU RAM. Invalidate the
+/// magic first, write the remaining words, then publish the magic last.
+fn retain_fatal(record: axia_kernel::fault_record::FaultRecord) {
+    let bytes = record.encode();
+    let words = bytes.as_chunks::<4>().0;
+    // SAFETY: this image reserves the aligned QEMU RAM page exclusively;
+    // exception entry masks IRQ/FIQ and no other writer can run concurrently.
+    unsafe {
+        core::ptr::write_volatile(RETAINED_FATAL as *mut u32, 0);
+        asm!("mcr p15, 0, {zero}, c7, c10, 4", zero = in(reg) 0u32, options(nostack));
+        for (index, word) in words.iter().enumerate().skip(1) {
+            core::ptr::write_volatile(
+                (RETAINED_FATAL as *mut u32).add(index),
+                u32::from_le_bytes(*word),
+            );
+        }
+        asm!("mcr p15, 0, {zero}, c7, c10, 4", zero = in(reg) 0u32, options(nostack));
+        core::ptr::write_volatile(RETAINED_FATAL as *mut u32, u32::from_le_bytes(words[0]));
+        asm!("mcr p15, 0, {zero}, c7, c10, 4", zero = in(reg) 0u32, options(nostack));
+    }
+}
+
+fn report_retained_fatal() {
+    let mut bytes = [0u8; axia_kernel::fault_record::RECORD_SIZE];
+    for (index, word) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        // SAFETY: this image owns the aligned retained QEMU RAM page.
+        *word = unsafe { core::ptr::read_volatile((RETAINED_FATAL as *const u32).add(index)) }
+            .to_le_bytes();
+    }
+    if bytes == [0; axia_kernel::fault_record::RECORD_SIZE] {
+        return;
+    }
+    let Ok(record) = axia_kernel::fault_record::FaultRecord::decode(&bytes) else {
+        write0(b"AXIA: QEMU retained fatal record invalid\n\0");
+        return;
+    };
+    write0(b"AXIA: QEMU retained fatal record\nAXIA: retained kind=0x\0");
+    write_hex(record.code);
+    for (label, value) in [
+        (&b"\nAXIA: retained LR=0x\0"[..], record.context[0]),
+        (&b"\nAXIA: retained CPSR=0x\0"[..], record.context[1]),
+        (&b"\nAXIA: retained status=0x\0"[..], record.context[2]),
+        (&b"\nAXIA: retained address=0x\0"[..], record.context[3]),
+    ] {
+        write0(label);
+        write_hex(value);
+    }
+    write0(b"\n\0");
+}
+
 // Fatal paths are specific to QEMU semihosting; no recovery is attempted.
 #[no_mangle]
 extern "C" fn display_fatal(kind: u32, lr: u32, saved_cpsr: u32) -> ! {
+    let mut status = 0;
+    let mut address = 0;
+    if kind == 4 {
+        // SAFETY: ARM1176 fault registers are readable in this privileged QEMU image.
+        unsafe {
+            asm!("mrc p15, 0, {status}, c5, c0, 0", "mrc p15, 0, {address}, c6, c0, 0", status = out(reg) status, address = out(reg) address, options(nostack))
+        };
+    }
+    retain_fatal(axia_kernel::fault_record::FaultRecord {
+        code: kind,
+        context: [lr, saved_cpsr, status, address],
+    });
     write0(match kind {
         0 => b"AXIA: QEMU fatal reset\n\0",
         1 => b"AXIA: QEMU fatal undefined instruction\n\0",
@@ -387,12 +451,6 @@ extern "C" fn display_fatal(kind: u32, lr: u32, saved_cpsr: u32) -> ! {
         write0(b"\n\0");
     }
     if kind == 4 {
-        let status: u32;
-        let address: u32;
-        // SAFETY: ARM1176 fault registers are readable in this privileged QEMU image.
-        unsafe {
-            asm!("mrc p15, 0, {status}, c5, c0, 0", "mrc p15, 0, {address}, c6, c0, 0", status = out(reg) status, address = out(reg) address, options(nostack))
-        };
         write0(b"AXIA: data fault status=0x\0");
         write_hex(status);
         write0(b"\nAXIA: data fault address=0x\0");
@@ -1209,6 +1267,7 @@ fn test_sample() -> Telemetry {
 
 #[no_mangle]
 extern "C" fn rust_main() -> ! {
+    report_retained_fatal();
     let boot = begin_boot();
     let Some(video) = framebuffer_address() else {
         panic!("QEMU framebuffer")
