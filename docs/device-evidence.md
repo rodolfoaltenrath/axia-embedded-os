@@ -51,6 +51,8 @@ Em consulta posterior por `IOCTL_PROCESSOR_INFORMATION`, o proprietário transcr
 
 Na consulta seguinte de identificação da plataforma, o proprietário transcreveu OEM `applo` e plataforma `mtk`. Esses textos são reportados pela imagem Windows CE e não identificam isoladamente o fabricante da placa, o bootloader ou a versão completa do firmware. A relação entre essas designações e o `MSB2531` reportado pela consulta de processador permanece sem confirmação.
 
+A tentativa de consultar `IOCTL_HAL_GET_BOOTLOADER_PARAMS` com `boot-info.c` retornou, segundo o proprietário, `consulta indisponivel, erro 50`. O código 50 corresponde a requisição não suportada; esse resultado não identifica o carregador nem descarta outros meios de obter informações ou preservar o firmware. A definição da consulta usada pela ferramenta vem de um cabeçalho publicado por terceiros, e sua compatibilidade com esta imagem também não foi confirmada.
+
 Posteriormente, o proprietário relatou que, ao iniciar a navegação, apareceu uma mensagem identificando `Sygic Drive 10s-15g-1-MLBRV14PND`. A mesma identificação de produto aparece em `Drive\WindowsCE\Software.ini` da cópia local. Em contrapartida, o arquivo copiado `igo\igo.exe` contém referências textuais a iGO e Nav N Go; uma busca simples por texto ASCII e UTF-16 não encontrou nele o nome Sygic nem essa identificação de produto. A observação sugere que a execução apresentada envolve o Sygic, mas a relação com o caminho configurado para iGO permanece sem explicação: não foi confirmado qual executável foi efetivamente iniciado, se o menu aplicou a configuração ou se há outro mecanismo de encaminhamento.
 
 ## DLLs de integração do navegador
