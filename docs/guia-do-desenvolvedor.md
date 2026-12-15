@@ -2,7 +2,7 @@
 
 [← Voltar à apresentação do projeto](../README.md) · [Roadmap](../ROADMAP.md)
 
-Base experimental em Rust para um futuro sistema operacional embarcado bare metal. Esta fase executa no simulador desktop e em bancadas QEMU; não inicializa o dispositivo real nem acessa o veículo. O alvo informado é um Multilaser Tracker TV de 5 polegadas; seu hardware ainda precisa ser identificado e não se presume compatibilidade OBD-II.
+Base experimental em Rust para um futuro sistema operacional embarcado bare metal. Esta fase executa no simulador desktop e em bancadas QEMU; não inicializa o dispositivo real nem acessa o veículo. A etiqueta interna indica Multilaser GP034, anunciado com tela de 4,3 polegadas; a tela da unidade ainda não foi medida. Os principais componentes ainda precisam ser identificados e não se presume compatibilidade OBD-II.
 
 As observações da unidade, suas limitações e as evidências necessárias para identificar seus componentes estão em [device-evidence.md](device-evidence.md).
 

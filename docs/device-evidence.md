@@ -1,10 +1,25 @@
 # Evidências públicas e observações da unidade
 
-Este documento separa o que foi informado pelo proprietário e observado no volume das características ainda não confirmadas. O proprietário identificou a unidade como **Multilaser GPS Tracker TV, Digital TV/FM, com tela de 5 polegadas**. A placa, o processador e a cadeia de boot ainda não foram identificados. Não use essas informações como mapa de memória, pinagem, procedimento de gravação ou prova de compatibilidade.
+Este documento separa observações da unidade, informações relatadas e características ainda não confirmadas. Uma etiqueta interna indica **Multilaser GP034**; há evidência de que o modelo comercial tem tela de 4,3 polegadas, embora a diagonal desta unidade ainda não tenha sido medida. A placa tem uma identificação visível, mas o processador e a cadeia de boot ainda não foram identificados. Não use essas informações como mapa de memória, pinagem, procedimento de gravação ou prova de compatibilidade.
+
+## Fotografias da unidade aberta
+
+Em 14 de dezembro de 2026 o proprietário compartilhou duas fotografias, examinadas em resolução original. Elas não foram adicionadas ao repositório. As marcações são observações visuais e não estabelecem que todas as peças sejam originais:
+
+| Evidência | Observação e limite |
+| --- | --- |
+| `foto 1.jpeg` | Etiqueta interna com marca Multilaser, `GP034`, `RS239`, `2014` e `QC PASS`. O código aponta para o modelo, mas uma etiqueta interna isolada não garante a identidade de todas as peças. |
+| `foto 2.jpg` | Na placa lê-se `YC-101S-V1.1`, junto a `E213371`, `94V-0` e `RoHS`. A primeira parece ser uma identificação e revisão da placa; não identifica o SoC. `94V-0` refere-se à classificação de inflamabilidade, não ao processador. |
+| `foto 2.jpg` | O alto-falante está marcado `4Ω 1.5W`; a bateria, `3.7V`, `650mAh` e `20141105`. São marcações dos componentes fotografados, não medições de estado ou capacidade. |
+| `foto 2.jpg` | Um cabo flat, fitas e áreas metálicas estão visíveis. As fotos não identificam os chips, o controlador ou a resolução do LCD, nem a função do fio fino de cobre. |
+
+Para reconhecer os arquivos originais, seus SHA-256 são `0618f4369d02c6d56b9f369cc1d03a166aaf9705326fdf23368bbdf6ee8e2ae6` (`foto 1.jpeg`) e `1570394c20409a3f7bc01c4318b1e7526651ac68db135a490c5b7e61d684d9f1` (`foto 2.jpg`). A semelhança entre `101S` na placa e `101s` na ROM relatada é uma pista, não comprova relação entre elas.
+
+Uma [página comercial do GP034](https://www.pontocom.info/?n=GPS+TELA+4.3+C%2FTV+FM+%28GP034%29&visualizaProduto=80231) descreve tela de 4,3 polegadas, bateria de 3,7 V/650 mAh e alto-falante de 1,5 W, coerentes com o modelo da etiqueta e com as marcações fotografadas. É fonte de terceiro, não uma medição desta unidade. O resultado de busca de um [catálogo da Multilaser](https://mkt.multilaser.com.br/emkt/mkt/2017/catalogos-2017/1edicao-online/catalogo_web.pdf#page=132) também associa GP034 a 4,3 polegadas, mas o PDF não pôde ser aberto diretamente na consulta de 14/12/2026. Para confirmar a tela instalada, medir a diagonal da área visível: 4,3 polegadas correspondem a 10,92 cm; 5 polegadas, a 12,70 cm. A diagonal não determina a resolução em pixels.
 
 ## Informações relatadas pelo proprietário
 
-Em 14 de dezembro de 2026 o proprietário informou que a tela de informações da unidade apresenta `Rom Version: V.101s.710110.140709`, `APP Version: V1.3.01.1.0.S.14.09.16`, `RAM 128M` e `Flash Size: 4GB`. Esses valores são transcrição do proprietário, não leitura direta feita pelo projeto; a unidade de `128M`, a RAM disponível e o layout da flash ainda precisam de confirmação. O tamanho diagonal de 5 polegadas não determina a resolução em pixels. Identificadores individuais e código de barras não são reproduzidos neste documento público.
+Em 14 de dezembro de 2026 o proprietário informou que a tela de informações da unidade apresenta `Rom Version: V.101s.710110.140709`, `APP Version: V1.3.01.1.0.S.14.09.16`, `RAM 128M` e `Flash Size: 4GB`. Esses valores são transcrição do proprietário, não leitura direta feita pelo projeto; a unidade de `128M`, a RAM disponível e o layout da flash ainda precisam de confirmação. A diagonal anunciada anteriormente como 5 polegadas também precisa de medição. Identificadores individuais e código de barras não são reproduzidos neste documento público.
 
 O alvo anterior foi identificado erroneamente como Lenoxx GP-430. Trata-se de outro aparelho: as especificações do GP-430, incluindo processador, GPS e resolução de tela, não podem ser atribuídas ao Tracker TV.
 
@@ -59,9 +74,9 @@ Essas reproduções descrevem outros modelos. Nenhuma de suas características d
 
 ## Evidências necessárias antes de um alvo físico
 
-- Registrar modelo completo e sufixo da etiqueta, versão ou revisão visível, e fotografias externas suficientes para distinguir a unidade. Dados pessoais e números de série podem ser ocultados em material compartilhado.
+- Complementar a etiqueta interna com identificação externa, medir a diagonal visível e registrar fotografias suficientes para distinguir a unidade. Dados pessoais e números de série podem ser ocultados em material compartilhado.
 - Registrar o comportamento de inicialização e as informações de sistema disponibilizadas pela interface original, sem acionar restauração de fábrica ou atualização. Anotar qual observação veio diretamente da unidade e qual veio apenas do manual.
-- Identificar a placa, marcações dos componentes, display, entrada e interfaces com evidência apropriada, incluindo revisão da placa. Não inferir registradores ou pinagem apenas pelo nome comercial.
+- Complementar a identificação `YC-101S-V1.1` com marcações dos chips, display, entrada e interfaces; fotografar o outro lado da placa quando possível, sem forçar cabos ou remover blindagens soldadas. Não inferir registradores ou pinagem apenas pelo nome comercial.
 - Identificar capacidade, organização e meios de leitura do armazenamento; preservar uma cópia verificável do firmware e documentar um caminho de recuperação **antes** de considerar alterações. Uma cópia de arquivos expostos pelo sistema não prova ser uma imagem completa de boot ou da memória.
 - Verificar alimentação, bateria, interface elétrica e condições de uso com documentação e medições adequadas antes de conectar equipamentos. Não presumir que a porta USB, um contato exposto ou a alimentação automotiva tenha uma função ou tensão específica.
 - Registrar origem, data, versão e método de cada evidência, diferenças entre ela e o manual e o que ainda não foi confirmado. Protocolos de GPS e diagnóstico do veículo precisam de evidência própria; o manual não comprova OBD-II.

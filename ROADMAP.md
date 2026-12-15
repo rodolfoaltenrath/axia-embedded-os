@@ -1,6 +1,6 @@
 # Roadmap do Axia Embedded OS
 
-Este documento descreve o estado verificável do projeto e as entregas previstas. O proprietário identificou o alvo como Multilaser Tracker TV de 5 polegadas. Um volume do aparelho foi examinado, mas a identificação dos componentes, a resolução em pixels e a cadeia de boot ainda precisam de confirmação. Nenhuma etapa de gravação de firmware ou comunicação com o veículo está autorizada por este roadmap.
+Este documento descreve o estado verificável do projeto e as entregas previstas. A etiqueta interna do alvo indica Multilaser GP034, modelo anunciado com tela de 4,3 polegadas; a diagonal desta unidade ainda não foi medida. Um volume do aparelho foi examinado, mas a identificação dos principais componentes, a resolução em pixels e a cadeia de boot ainda precisam de confirmação. Nenhuma etapa de gravação de firmware ou comunicação com o veículo está autorizada por este roadmap.
 
 Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em andamento** — trabalho iniciado, ainda sem todos os critérios; **Planejado** — depende de implementação ou validação; **Dependente do hardware** — requer evidências do aparelho ou veículo.
 
@@ -202,9 +202,9 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 
 ## 5. Descoberta e suporte do dispositivo
 
-- **Em andamento:** [registro de evidências](docs/device-evidence.md) documenta a identificação do Multilaser Tracker TV pelo proprietário e a inspeção somente de leitura do volume conectado em 14/12/2026. Aplicativos para Windows CE/ARM foram encontrados, sem localizar pelos nomes conhecidos uma imagem de boot. O manual de um Lenoxx GP-430 anteriormente considerado não se aplica; placa, processador exato e firmware completo permanecem desconhecidos.
+- **Em andamento:** [registro de evidências](docs/device-evidence.md) documenta etiqueta Multilaser GP034 e serigrafia `YC-101S-V1.1` fotografadas pelo proprietário, além da inspeção somente de leitura do volume conectado em 14/12/2026. Aplicativos para Windows CE/ARM foram encontrados, sem localizar pelos nomes conhecidos uma imagem de boot. O manual de um Lenoxx GP-430 anteriormente considerado não se aplica; processador exato e firmware completo permanecem desconhecidos.
 - **Entregue:** análise estática da cópia local identificou exportações de identificação em `Device.dll` e funções relacionadas a GPS e controles em `Driver.dll`, ambas associadas à configuração do navegador. Não foi encontrada evidência de que `Device.dll` controle o boot; o carregamento efetivo e o comportamento completo não foram observados.
-- **Dependente do hardware:** registrar identificação da placa, SoC, RAM, flash, tela, touch, interfaces, tensões e pontos de teste com evidências e fotos.
+- **Dependente do hardware:** confirmar a identificação da placa e registrar SoC, RAM, flash, tela, touch, interfaces, tensões e pontos de teste com evidências e fotos.
 - **Dependente do hardware:** documentar cadeia de boot e meios de recuperação, preservar cópia verificável do firmware e avaliar riscos antes de qualquer alteração física.
 - **Dependente do hardware:** projetar e testar drivers nativos para os controladores efetivamente identificados, começando por inicialização, display, entrada e armazenamento.
 - **Dependente do hardware:** integrar energia e alimentação automotiva, proteção e comportamento de desligamento após medições e projeto específicos.

@@ -69,7 +69,8 @@ The interface is in Portuguese.</sub>
 Think of the instrument panel of a car, shown on a small screen. Axia is the program that draws that
 panel and decides what can be trusted on it.
 
-The goal is to run it directly on a **Multilaser Tracker TV**, a GPS navigator with a 5-inch screen,
+The goal is to run it directly on a **Multilaser GP034**, a GPS navigator advertised with a 4.3-inch screen
+(the actual unit has not yet been measured),
 without Android or Windows underneath. That is what "embedded operating system" means here. **This
 has not happened yet**: an accessible device volume has been inspected, but the hardware and boot
 process still need identification, and no number on screen comes from a real car.
@@ -134,7 +135,8 @@ car. See the [roadmap](ROADMAP.md) (in Portuguese).
 Pense no painel de um carro mostrado em uma telinha. O Axia é o programa que desenha esse painel e
 decide o que nele é confiável.
 
-O objetivo é rodar direto em um **Multilaser Tracker TV**, um navegador GPS com tela de 5 polegadas, sem
+O objetivo é rodar direto em um **Multilaser GP034**, navegador GPS anunciado com tela de 4,3 polegadas
+(a unidade ainda não foi medida), sem
 Android nem Windows por baixo. É isso que "sistema operacional embarcado" quer dizer aqui. **Isso
 ainda não aconteceu**: um volume do aparelho foi examinado, mas o hardware e a inicialização ainda
 precisam ser identificados, e nenhum número da tela vem de um carro de verdade.
@@ -202,8 +204,8 @@ Para quem programa: [guia do desenvolvedor](docs/guia-do-desenvolvedor.md),
 Imagina el tablero de un coche mostrado en una pantalla pequeña. Axia es el programa que dibuja ese
 tablero y decide en qué se puede confiar.
 
-El objetivo es que funcione directamente en un **Multilaser Tracker TV**, un navegador GPS con pantalla de
-5 pulgadas, sin Android ni Windows por debajo. Eso significa aquí "sistema operativo embebido".
+El objetivo es que funcione directamente en un **Multilaser GP034**, navegador GPS anunciado con pantalla
+de 4,3 pulgadas (la unidad aún no se ha medido), sin Android ni Windows por debajo. Eso significa aquí "sistema operativo embebido".
 **Todavía no ha ocurrido**: se examinó un volumen del aparato, pero aún falta identificar el hardware
 y el arranque, y ningún número de la pantalla viene de un coche real.
 
