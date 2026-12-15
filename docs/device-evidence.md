@@ -57,6 +57,8 @@ A enumeração da raiz pelo `root-info.c` retornou, conforme transcrição do pr
 
 A busca por dispositivos com nome legado `DSK*`, usando `disk-devices.c`, retornou zero itens e código 18, conforme transcrição do proprietário. O código corresponde a `ERROR_NO_MORE_FILES`, compatível com nenhuma correspondência para o padrão. Não prova que não exista armazenamento: a busca não abrange dispositivos com outros nomes ou sem nome legado, nem o conteúdo da flash.
 
+Na busca seguinte por todos os nomes legados, o proprietário informou 44 itens, oito mostrados e código final 18: `SDC1:`, `SDH1:`, `I2C0:`, `WAM1:`, `SIP0:`, `COM4:`, `COM5:` e `COM8:`. São nomes reportados pelo gerenciador de dispositivos; o prefixo não identifica sozinho a função efetiva, memória física, porta GPS ou protocolo. Os 36 nomes restantes não foram exibidos.
+
 Posteriormente, o proprietário relatou que, ao iniciar a navegação, apareceu uma mensagem identificando `Sygic Drive 10s-15g-1-MLBRV14PND`. A mesma identificação de produto aparece em `Drive\WindowsCE\Software.ini` da cópia local. Em contrapartida, o arquivo copiado `igo\igo.exe` contém referências textuais a iGO e Nav N Go; uma busca simples por texto ASCII e UTF-16 não encontrou nele o nome Sygic nem essa identificação de produto. A observação sugere que a execução apresentada envolve o Sygic, mas a relação com o caminho configurado para iGO permanece sem explicação: não foi confirmado qual executável foi efetivamente iniciado, se o menu aplicou a configuração ou se há outro mecanismo de encaminhamento.
 
 ## DLLs de integração do navegador
