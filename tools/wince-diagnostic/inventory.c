@@ -163,6 +163,64 @@ static void device_info(void)
     record(line);
 }
 
+/* Enumerate selected driver configuration, never modify it. Limit names,
+ * data and count so malformed or unexpectedly large values cannot grow the
+ * report without bound. Unhandled types are identified, not interpreted. */
+static void registry_settings(void)
+{
+    static const WCHAR *paths[] = {
+        L"Drivers\\BuiltIn\\FMC", L"Drivers\\BuiltIn\\COLUMBUS_SDHC",
+        L"Drivers\\BuiltIn\\SDBusDriver", L"Drivers\\BuiltIn\\Serial0",
+        L"Drivers\\BuiltIn\\Serial1", L"Drivers\\BuiltIn\\Serial2",
+        L"Drivers\\BuiltIn\\I2C", L"Drivers\\BuiltIn\\spi",
+        L"Drivers\\BuiltIn\\AsyncBus\\dwspi", L"Drivers\\BuiltIn\\Scaler",
+        L"Drivers\\BuiltIn\\BackLight", L"Drivers\\BuiltIn\\Display",
+        L"System\\StorageManager"
+    };
+    WCHAR name[128];
+    HKEY key;
+    DWORD i, index, name_len, data_len, type, number;
+    LONG result;
+    record(L"\r\n[Configuracoes dos drivers selecionados]\r\n");
+    for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        wsprintfW(line, L"\r\n%s\r\n", paths[i]);
+        record(line);
+        result = RegOpenKeyExW(HKEY_LOCAL_MACHINE, paths[i], 0, KEY_READ, &key);
+        if (result != ERROR_SUCCESS) {
+            wsprintfW(line, L"  Chave indisponivel: %ld\r\n", result);
+            record(line);
+            continue;
+        }
+        for (index = 0; index < 64; index++) {
+            name_len = 128;
+            data_len = sizeof(value);
+            type = 0;
+            name[0] = value[0] = 0;
+            result = RegEnumValueW(key, index, name, &name_len, NULL, &type,
+                                   (BYTE *)value, &data_len);
+            if (result == ERROR_NO_MORE_ITEMS) break;
+            name[127] = 0;
+            value[255] = 0;
+            if (result != ERROR_SUCCESS) {
+                wsprintfW(line, L"  Valor %lu: erro %ld\r\n", index, result);
+            } else if ((type == REG_SZ || type == REG_EXPAND_SZ) &&
+                       data_len >= sizeof(WCHAR)) {
+                wsprintfW(line, L"  %s = %s (tipo %lu)\r\n", name, value, type);
+            } else if (type == REG_DWORD && data_len == sizeof(DWORD)) {
+                const BYTE *p = (const BYTE *)value;
+                number = (DWORD)p[0] | ((DWORD)p[1] << 8) |
+                         ((DWORD)p[2] << 16) | ((DWORD)p[3] << 24);
+                wsprintfW(line, L"  %s = 0x%08lX (%lu)\r\n", name, number, number);
+            } else {
+                wsprintfW(line, L"  %s: tipo %lu, %lu bytes\r\n", name, type, data_len);
+            }
+            record(line);
+        }
+        if (index == 64) record(L"  Limite de valores atingido\r\n");
+        RegCloseKey(key);
+    }
+}
+
 static void boot_info(void)
 {
     DWORD returned = 0;
@@ -200,6 +258,7 @@ void WinMainCRTStartup(void)
     system_info();
     root_info();
     device_info();
+    registry_settings();
     boot_info();
     record(L"\r\n[FIM DO INVENTARIO]\r\n");
     CloseHandle(report);
