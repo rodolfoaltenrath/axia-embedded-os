@@ -8,6 +8,14 @@ typedef BOOL (WINAPI *FindNextDeviceFn)(HANDLE, PDEVMGR_DEVICE_INFORMATION);
 static DEVMGR_DEVICE_INFORMATION info;
 static WCHAR text[256];
 
+#ifdef AXIA_ALL_DEVICES
+#define AXIA_PATTERN L"*"
+#define AXIA_TITLE L"Axia - Dispositivos"
+#else
+#define AXIA_PATTERN L"DSK*"
+#define AXIA_TITLE L"Axia - Discos"
+#endif
+
 void WinMainCRTStartup(void)
 {
     HMODULE core = GetModuleHandleW(L"coredll.dll");
@@ -26,7 +34,7 @@ void WinMainCRTStartup(void)
         ExitProcess(0);
     }
     info.dwSize = sizeof(info);
-    search = first(DeviceSearchByLegacyName, L"DSK*", &info);
+    search = first(DeviceSearchByLegacyName, AXIA_PATTERN, &info);
     if (search == INVALID_HANDLE_VALUE) {
         error = GetLastError();
     } else {
@@ -42,9 +50,8 @@ void WinMainCRTStartup(void)
         } while (next(search, &info));
         error = GetLastError();
         FindClose(search);
-        if (error == ERROR_NO_MORE_ITEMS) error = 0;
     }
-    wsprintfW(text + pos, L"Discos: %u (mostrados: %u)\r\nErro: %lu", count, shown, error);
-    MessageBoxW(NULL, text, L"Axia - Discos", MB_OK);
+    wsprintfW(text + pos, L"Itens: %u (mostrados: %u)\r\nCodigo final: %lu", count, shown, error);
+    MessageBoxW(NULL, text, AXIA_TITLE, MB_OK);
     ExitProcess(0);
 }

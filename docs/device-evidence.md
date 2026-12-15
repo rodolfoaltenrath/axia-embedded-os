@@ -55,6 +55,8 @@ A tentativa de consultar `IOCTL_HAL_GET_BOOTLOADER_PARAMS` com `boot-info.c` ret
 
 A enumeração da raiz pelo `root-info.c` retornou, conforme transcrição do proprietário, seis pastas e erro zero: `\Network`, `\ResidentFlash`, `\My Documents`, `\Program Files`, `\Temp` e `\Windows`. A presença de `ResidentFlash` confirma que esse nome aparece na raiz do Windows CE, mas não comprova a identidade física nem a organização de qualquer volume. A ausência de outros nomes na raiz não descarta armazenamento ou firmware não montado.
 
+A busca por dispositivos com nome legado `DSK*`, usando `disk-devices.c`, retornou zero itens e código 18, conforme transcrição do proprietário. O código corresponde a `ERROR_NO_MORE_FILES`, compatível com nenhuma correspondência para o padrão. Não prova que não exista armazenamento: a busca não abrange dispositivos com outros nomes ou sem nome legado, nem o conteúdo da flash.
+
 Posteriormente, o proprietário relatou que, ao iniciar a navegação, apareceu uma mensagem identificando `Sygic Drive 10s-15g-1-MLBRV14PND`. A mesma identificação de produto aparece em `Drive\WindowsCE\Software.ini` da cópia local. Em contrapartida, o arquivo copiado `igo\igo.exe` contém referências textuais a iGO e Nav N Go; uma busca simples por texto ASCII e UTF-16 não encontrou nele o nome Sygic nem essa identificação de produto. A observação sugere que a execução apresentada envolve o Sygic, mas a relação com o caminho configurado para iGO permanece sem explicação: não foi confirmado qual executável foi efetivamente iniciado, se o menu aplicou a configuração ou se há outro mecanismo de encaminhamento.
 
 ## DLLs de integração do navegador
