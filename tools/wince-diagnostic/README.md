@@ -30,7 +30,7 @@ O executável gerado declara Windows CE/ARM e importa apenas `MessageBoxW` e `Te
 
 ## Sonda de consultas de hardware
 
-Quando o diagnóstico completo abre a primeira tela e fecha ao avançar, `hardware-probe.c` consulta CPU, memória e resolução separadamente. Antes de cada consulta apresenta uma mensagem; fotografe cada resultado e, se fechar, registre qual foi a última tela. O ponto exato da falha ainda pode ser a consulta, a formatação ou a apresentação. Não executa consultas de fabricante nem grava arquivos.
+Quando o diagnóstico completo abre a primeira tela e fecha ao avançar, `hardware-probe.c` consulta CPU, memória e resolução separadamente. A versão normal consulta CPU primeiro; antes das outras consultas apresenta uma mensagem. Fotografe cada resultado e, se fechar, registre qual foi a última tela. O ponto exato da falha ainda pode ser a consulta, a formatação ou a apresentação. Não executa consultas de fabricante nem grava arquivos. Se a consulta inicial de CPU impedir o restante, compile com `-DSKIP_CPU` para tentar memória e tela separadamente.
 
 ```sh
 arm-mingw32ce-gcc -Os -Wall -Wextra -nostdlib -Wl,-e,WinMainCRTStartup hardware-probe.c -lcoredll -o AXIAHW.EXE

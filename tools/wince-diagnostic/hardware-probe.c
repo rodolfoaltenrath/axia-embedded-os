@@ -3,17 +3,20 @@
 
 void WinMainCRTStartup(void)
 {
+#ifndef SKIP_CPU
     SYSTEM_INFO system;
+#endif
     MEMORYSTATUS memory;
     WCHAR text[256];
     int width, height;
 
-    MessageBoxW(NULL, L"Proxima consulta: processador. Toque OK.", L"Axia - CPU", MB_OK);
+#ifndef SKIP_CPU
     GetSystemInfo(&system);
     wsprintfW(text, L"Tipo: %lu\r\nNivel: %u\r\nRevisao: %u",
               system.dwProcessorType, (unsigned)system.wProcessorLevel,
               (unsigned)system.wProcessorRevision);
     MessageBoxW(NULL, text, L"Axia - CPU resultado", MB_OK);
+#endif
 
     MessageBoxW(NULL, L"Proxima consulta: memoria. Toque OK.", L"Axia - RAM", MB_OK);
     memory.dwLength = sizeof(memory);
