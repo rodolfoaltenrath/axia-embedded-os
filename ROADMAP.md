@@ -203,6 +203,7 @@ Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em and
 ## 5. Descoberta e suporte do dispositivo
 
 - **Em andamento:** [registro de evidências](docs/device-evidence.md) documenta etiqueta Multilaser GP034 e serigrafia `YC-101S-V1.1` fotografadas pelo proprietário, além da inspeção somente de leitura do volume conectado em 14/12/2026. Aplicativos para Windows CE/ARM foram encontrados, sem localizar pelos nomes conhecidos uma imagem de boot. O manual de um Lenoxx GP-430 anteriormente considerado não se aplica; processador exato e firmware completo permanecem desconhecidos.
+- **Entregue:** diagnóstico executado na unidade reportou Windows CE 6.0, resolução de `480 x 272` pixels e campos de CPU, conforme transcrição do proprietário. A resolução observada não identifica o controlador de vídeo nem comprova compatibilidade do Axia com o aparelho.
 - **Entregue:** análise estática da cópia local identificou exportações de identificação em `Device.dll` e funções relacionadas a GPS e controles em `Driver.dll`, ambas associadas à configuração do navegador. Não foi encontrada evidência de que `Device.dll` controle o boot; o carregamento efetivo e o comportamento completo não foram observados.
 - **Dependente do hardware:** confirmar a identificação da placa e registrar SoC, RAM, flash, tela, touch, interfaces, tensões e pontos de teste com evidências e fotos.
 - **Dependente do hardware:** documentar cadeia de boot e meios de recuperação, preservar cópia verificável do firmware e avaliar riscos antes de qualquer alteração física.
