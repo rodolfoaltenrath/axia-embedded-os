@@ -189,6 +189,48 @@ extern "C" fn rust_main() -> ! {
     }
     #[cfg(feature = "smoke")]
     {
+        use axia_render::pitched::{copy_rgb565, Layout};
+        let source = Layout {
+            width: 3,
+            height: 2,
+            origin: 0,
+            x_stride: 2,
+            y_stride: STRIDE as i32,
+        };
+        let target = Layout {
+            width: 3,
+            height: 2,
+            origin: 16,
+            x_stride: -8,
+            y_stride: 2,
+        };
+        let mut rotated = [0xa5; 24];
+        copy_rgb565(
+            platform.pixels,
+            source,
+            &mut rotated,
+            target,
+            Rect::new(0, 0, 3, 2),
+        )
+        .expect("pitched copy");
+        for y in 0..2usize {
+            for x in 0..3usize {
+                let source_offset = y * STRIDE + x * 2;
+                let target_offset = 16 - x * 8 + y * 2;
+                if rotated[target_offset..target_offset + 2]
+                    != platform.pixels[source_offset..source_offset + 2]
+                {
+                    panic!("pitched copy pixels");
+                }
+            }
+        }
+        if rotated[4..8] != [0xa5; 4]
+            || rotated[12..16] != [0xa5; 4]
+            || rotated[20..24] != [0xa5; 4]
+        {
+            panic!("pitched copy padding");
+        }
+        write0(b"AXIA: pitched framebuffer copy OK\n\0");
         let mut trip = axia_telemetry::trip::Trip::new(60_000);
         trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();
         trip.observe(60_000, axia_telemetry::Reading::valid(0))

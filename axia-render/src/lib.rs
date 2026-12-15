@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod pitched;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,

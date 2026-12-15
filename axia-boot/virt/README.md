@@ -6,6 +6,8 @@ O carregador ELF do QEMU coloca a imagem na RAM. O ponto de entrada em assembly 
 
 O framebuffer em RAM tem 480 × 272 pixels RGB565, oito bytes de padding entre linhas e nenhum padding após a última linha. A bancada verifica que o padding existente continua intacto durante a renderização e a navegação. Essas características exercitam o contrato de memória do Axia e não foram identificadas no display físico.
 
+Com `smoke`, uma parte do quadro renderizado também é copiada para outra área de RAM com eixos transpostos e passo horizontal negativo; a prova confere os pixels e os bytes de preenchimento. Os passos e o formato são sintéticos, e a cópia não apresenta nada em uma tela física.
+
 Com `smoke`, a inicialização também marca a pilha e a saída inclui `AXIA: ARMv7-A observed stack: ... bytes`. Essa profundidade reflete apenas os caminhos executados até a leitura; regiões reservadas sem escrita, marcas iguais ao padrão e trabalho posterior podem não aparecer. Não é limite máximo nem detecção completa de estouro. A imagem sem `smoke` não executa a marcação.
 
 ```sh
