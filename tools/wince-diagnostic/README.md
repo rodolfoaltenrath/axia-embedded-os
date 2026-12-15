@@ -28,4 +28,12 @@ arm-mingw32ce-gcc -Os -Wall -Wextra -nostdlib -Wl,-e,WinMainCRTStartup launch-pr
 
 O executável gerado declara Windows CE/ARM e importa apenas `MessageBoxW` e `TerminateProcess` de `COREDLL`. A ausência das demais dependências do diagnóstico reduz as hipóteses, mas não garante que o menu ou o sistema aceitem a sonda. Se ela abrir, teste o diagnóstico completo novamente; se não abrir, registre o resultado e restaure o caminho original. O resultado, isoladamente, não identifica o SoC nem explica por que uma tentativa falhou.
 
+## Sonda de consultas de hardware
+
+Quando o diagnóstico completo abre a primeira tela e fecha ao avançar, `hardware-probe.c` consulta CPU, memória e resolução separadamente. Antes de cada consulta apresenta uma mensagem; fotografe cada resultado e, se fechar, registre qual foi a última tela. O ponto exato da falha ainda pode ser a consulta, a formatação ou a apresentação. Não executa consultas de fabricante nem grava arquivos.
+
+```sh
+arm-mingw32ce-gcc -Os -Wall -Wextra -nostdlib -Wl,-e,WinMainCRTStartup hardware-probe.c -lcoredll -o AXIAHW.EXE
+```
+
 Referências das APIs: [GetSystemInfo](https://learn.microsoft.com/en-us/previous-versions/ms960847%28v%3Dmsdn.10%29), [GetSystemMetrics](https://learn.microsoft.com/en-us/previous-versions/ms960850%28v%3Dmsdn.10%29), [SystemParametersInfo](https://learn.microsoft.com/en-us/previous-versions/windows/embedded/ms940383%28v%3Dmsdn.10%29).
