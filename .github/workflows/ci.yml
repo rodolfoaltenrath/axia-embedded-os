@@ -95,6 +95,11 @@ jobs:
       - run: /tmp/axia-memory-budget target/armv7a-none-eabi/release/axia-qemu-virt 131072 270336
       - run: timeout 60s qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
       - run: timeout 60s qemu-system-arm -M virt -cpu cortex-a7 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
+      - run: cargo clippy --locked -p axia-boot-virt --features functional-smoke --target armv7a-none-eabi -- -D warnings
+      - run: cargo build --locked -p axia-boot-virt --features functional-smoke --target armv7a-none-eabi --release
+      - run: /tmp/axia-memory-budget target/armv7a-none-eabi/release/axia-qemu-virt 150000 540000
+      - run: timeout 60s qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
+      - run: timeout 60s qemu-system-arm -M virt -cpu cortex-a7 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
 
   armv6-experimental:
     runs-on: ubuntu-latest

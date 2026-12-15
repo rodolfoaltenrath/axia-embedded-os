@@ -66,6 +66,10 @@ const ROW_BYTES: usize = WIDTH * 2;
 const STRIDE: usize = ROW_BYTES + 8;
 const PIXEL_BYTES: usize = (HEIGHT - 1) * STRIDE + ROW_BYTES;
 static mut PIXELS: [u8; PIXEL_BYTES] = [0; PIXEL_BYTES];
+#[cfg(feature = "functional-smoke")]
+const TARGET_PITCH: usize = HEIGHT * 2 + 8;
+#[cfg(feature = "functional-smoke")]
+static mut TARGET_PIXELS: [u8; WIDTH * TARGET_PITCH] = [0; WIDTH * TARGET_PITCH];
 #[no_mangle]
 static mut BSS_PROBE: u32 = 0;
 extern "C" {
@@ -231,6 +235,8 @@ extern "C" fn rust_main() -> ! {
             panic!("pitched copy padding");
         }
         write0(b"AXIA: pitched framebuffer copy OK\n\0");
+        #[cfg(feature = "functional-smoke")]
+        functional_smoke(&mut kernel, &mut platform);
         let mut trip = axia_telemetry::trip::Trip::new(60_000);
         trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();
         trip.observe(60_000, axia_telemetry::Reading::valid(0))
@@ -256,6 +262,91 @@ extern "C" fn rust_main() -> ! {
             asm!("wfi", options(nomem, nostack));
         }
     }
+}
+
+#[cfg(feature = "functional-smoke")]
+fn functional_smoke(kernel: &mut Kernel, platform: &mut MemoryPlatform<'_>) {
+    use axia_hal::touch::{Axis, TouchMapper};
+    use axia_render::pitched::{copy_rgb565, Layout};
+    use axia_ui::{Event, PointerGesture, Screen};
+
+    let viewport = Rect::new(0, 0, WIDTH as u32, HEIGHT as u32);
+    let mapper = TouchMapper::new(
+        Axis {
+            start: 0,
+            end: 4095,
+        },
+        Axis {
+            start: 0,
+            end: 4095,
+        },
+        viewport,
+        false,
+    )
+    .expect("synthetic touch calibration");
+    let source = Layout {
+        width: WIDTH as u32,
+        height: HEIGHT as u32,
+        origin: 0,
+        x_stride: 2,
+        y_stride: STRIDE as i32,
+    };
+    let target = Layout {
+        width: WIDTH as u32,
+        height: HEIGHT as u32,
+        origin: (WIDTH - 1) * TARGET_PITCH,
+        x_stride: -(TARGET_PITCH as i32),
+        y_stride: 2,
+    };
+    // SAFETY: one CPU, interrupts masked, and this function is called once.
+    let displayed = unsafe { &mut *core::ptr::addr_of_mut!(TARGET_PIXELS) };
+    displayed.fill(0xa5);
+    let mut pointer = PointerGesture::default();
+    assert!(pointer.sample(viewport, true, false, None).is_none());
+    let mut hashes = [0u32; 3];
+    for (index, screen) in [Screen::Engine, Screen::Trip, Screen::Home]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(kernel.screen(), screen);
+        copy_rgb565(platform.pixels, source, displayed, target, viewport)
+            .expect("full framebuffer copy");
+        let mut hash = 0u32;
+        for x in 0..WIDTH {
+            let column = (WIDTH - 1 - x) * TARGET_PITCH;
+            for y in 0..HEIGHT {
+                let src = y * STRIDE + x * 2;
+                let dst = column + y * 2;
+                assert_eq!(&displayed[dst..dst + 2], &platform.pixels[src..src + 2]);
+                hash = hash
+                    .wrapping_mul(31)
+                    .wrapping_add(u32::from(displayed[dst]));
+                hash = hash
+                    .wrapping_mul(31)
+                    .wrapping_add(u32::from(displayed[dst + 1]));
+            }
+            assert!(displayed[column + HEIGHT * 2..column + TARGET_PITCH]
+                .iter()
+                .all(|&b| b == 0xa5));
+        }
+        hashes[index] = hash;
+        if index == 2 {
+            break;
+        }
+        let start = mapper.map(3500, 2000);
+        let end = mapper.map(500, 2000);
+        assert!(pointer.sample(viewport, true, true, start).is_none());
+        assert!(pointer.sample(viewport, true, true, end).is_none());
+        assert!(matches!(
+            pointer.sample(viewport, true, false, end),
+            Some(Event::Next)
+        ));
+        platform.input = Some(Input::Next);
+        let report = kernel.run_once(platform).unwrap();
+        assert!(report.rendered && report.presented && report.inputs == 1);
+    }
+    assert!(hashes[0] != hashes[1] && hashes[1] != hashes[2] && hashes[0] != hashes[2]);
+    write0(b"AXIA: full frames and touch navigation OK\n\0");
 }
 
 #[panic_handler]

@@ -8,6 +8,14 @@ O framebuffer em RAM tem 480 × 272 pixels RGB565, oito bytes de padding entre l
 
 Com `smoke`, uma parte do quadro renderizado também é copiada para outra área de RAM com eixos transpostos e passo horizontal negativo; a prova confere os pixels e os bytes de preenchimento. Os passos e o formato são sintéticos, e a cópia não apresenta nada em uma tela física.
 
+A variante `functional-smoke` reserva uma segunda área de RAM para uma cópia integral de cada uma das três telas. Amostras de toque sintéticas passam pelo mapeamento e pelo reconhecedor de gesto, e os comandos resultantes navegam entre as telas; a prova confere cada pixel e o preenchimento da área transposta. A calibração, os gestos e o armazenamento de vídeo são simulados: não há entrada ou vídeo físicos. No Windows, execute:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-virt-smoke.ps1 -Distribution FedoraLinux-44 -Functional
+```
+
+Omitir `-Distribution` usa a distribuição WSL padrão. A variante funcional imprime `AXIA: full frames and touch navigation OK` em cada CPU testada; a mensagem final comum continua igual à de `smoke`.
+
 Com `smoke`, a inicialização também marca a pilha e a saída inclui `AXIA: ARMv7-A observed stack: ... bytes`. Essa profundidade reflete apenas os caminhos executados até a leitura; regiões reservadas sem escrita, marcas iguais ao padrão e trabalho posterior podem não aparecer. Não é limite máximo nem detecção completa de estouro. A imagem sem `smoke` não executa a marcação.
 
 ```sh

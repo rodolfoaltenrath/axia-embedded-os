@@ -1,9 +1,10 @@
-param([string]$Distribution = "")
+param([string]$Distribution = "", [switch]$Functional)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
-    & cargo build -p axia-boot-virt --features smoke --target armv7a-none-eabi --release
+    $features = if ($Functional) { "functional-smoke" } else { "smoke" }
+    & cargo build -p axia-boot-virt --features $features --target armv7a-none-eabi --release
     if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar a imagem ARMv7-A." }
     $wslArgs = @()
     if ($Distribution) { $wslArgs += @("-d", $Distribution) }
