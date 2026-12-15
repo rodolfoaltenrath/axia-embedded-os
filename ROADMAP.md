@@ -1,6 +1,6 @@
 # Roadmap do Axia Embedded OS
 
-Este documento descreve o estado verificável do projeto e as entregas previstas. A etiqueta interna do alvo indica Multilaser GP034, modelo anunciado com tela de 4,3 polegadas; a diagonal desta unidade ainda não foi medida. Um volume do aparelho foi examinado, mas a identificação dos principais componentes, a resolução em pixels e a cadeia de boot ainda precisam de confirmação. Nenhuma etapa de gravação de firmware ou comunicação com o veículo está autorizada por este roadmap.
+Este documento descreve o estado verificável do projeto e as entregas previstas. A etiqueta interna do alvo indica Multilaser GP034, modelo anunciado com tela de 4,3 polegadas; a diagonal desta unidade ainda não foi medida. O Windows CE informou resolução de 480 × 272 pixels e processador MSB2531 Cortex-A7. A cadeia de boot e os controladores efetivos ainda precisam de identificação. Nenhuma etapa de gravação de firmware ou comunicação com o veículo está autorizada por este roadmap.
 
 Legenda: **Entregue** — implementado e verificado no escopo indicado; **Em andamento** — trabalho iniciado, ainda sem todos os critérios; **Planejado** — depende de implementação ou validação; **Dependente do hardware** — requer evidências do aparelho ou veículo.
 
