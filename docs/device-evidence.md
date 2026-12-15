@@ -59,6 +59,8 @@ A busca por dispositivos com nome legado `DSK*`, usando `disk-devices.c`, retorn
 
 Na busca seguinte por todos os nomes legados, o proprietário informou 44 itens, oito mostrados e código final 18: `SDC1:`, `SDH1:`, `I2C0:`, `WAM1:`, `SIP0:`, `COM4:`, `COM5:` e `COM8:`. São nomes reportados pelo gerenciador de dispositivos; o prefixo não identifica sozinho a função efetiva, memória física, porta GPS ou protocolo. Os 36 nomes restantes não foram exibidos.
 
+Na consulta específica, o proprietário informou que `SDC1:` aponta para `Drivers\BuiltIn\SDBusDriver` e `SDH1:` para `Drivers\BuiltIn\COLUMBUS_SDHC`. São caminhos de registro fornecidos pelo gerenciador de dispositivos do Windows CE. Os nomes sugerem componentes da pilha SD, mas não identificam sozinhos o chip de armazenamento, seus registradores ou a cadeia de boot; não foi estabelecido se atendem o armazenamento interno ou o slot externo.
+
 Posteriormente, o proprietário relatou que, ao iniciar a navegação, apareceu uma mensagem identificando `Sygic Drive 10s-15g-1-MLBRV14PND`. A mesma identificação de produto aparece em `Drive\WindowsCE\Software.ini` da cópia local. Em contrapartida, o arquivo copiado `igo\igo.exe` contém referências textuais a iGO e Nav N Go; uma busca simples por texto ASCII e UTF-16 não encontrou nele o nome Sygic nem essa identificação de produto. A observação sugere que a execução apresentada envolve o Sygic, mas a relação com o caminho configurado para iGO permanece sem explicação: não foi confirmado qual executável foi efetivamente iniciado, se o menu aplicou a configuração ou se há outro mecanismo de encaminhamento.
 
 ## DLLs de integração do navegador
