@@ -1,6 +1,6 @@
 # Bancada ARMv7-A no QEMU
 
-Este programa `no_std` é uma imagem ELF para a máquina virtual QEMU `virt`, processador Cortex-A15, um núcleo e 128 MiB de RAM. Ela testa o perfil ARMv7-A e **não é uma imagem para o aparelho**. A arquitetura e o boot reais do aparelho ainda não foram confirmados; ARMv7-A não demonstra compatibilidade ARMv6.
+Este programa `no_std` é uma imagem ELF para a máquina virtual QEMU `virt`, com um núcleo Cortex-A15 ou Cortex-A7 e 128 MiB de RAM. O Windows CE informou Cortex-A7 no GPS, mas a placa virtual, sua inicialização e seus periféricos não representam o MSB2531: **esta não é uma imagem para o aparelho**.
 
 O carregador ELF do QEMU coloca a imagem na RAM. O ponto de entrada em assembly A32 desabilita interrupções, define a pilha e limpa `.bss`, antes de chamar o Rust. O núcleo renderiza em RGB565 para memória, permanece ocioso e processa um comando de navegação. O teste valida um campo `.bss` deliberadamente preenchido antes da limpeza e verifica a alteração do framebuffer. As seções `.text`, `.data`, `.bss` e pilha são definidas em `virt.ld` somente para essa máquina virtual.
 
@@ -10,9 +10,10 @@ Com `smoke`, a inicialização também marca a pilha e a saída inclui `AXIA: AR
 rustup target add armv7a-none-eabi
 cargo build -p axia-boot-virt --features smoke --target armv7a-none-eabi --release
 qemu-system-arm -M virt -cpu cortex-a15 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
+qemu-system-arm -M virt -cpu cortex-a7 -m 128M -smp 1 -nic none -nographic -semihosting-config enable=on,target=native -kernel target/armv7a-none-eabi/release/axia-qemu-virt
 ```
 
-A saída esperada é `AXIA: ARMv7-A boot OK; BSS OK; render OK; navigation OK`, seguida de código zero. No Windows com QEMU no WSL, execute `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-virt-smoke.ps1 -Distribution FedoraLinux-44` ou omita o parâmetro para a distribuição padrão.
+A saída esperada em cada CPU é `AXIA: ARMv7-A boot OK; BSS OK; render OK; navigation OK`, seguida de código zero. No Windows com QEMU no WSL, execute `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qemu-virt-smoke.ps1 -Distribution FedoraLinux-44` ou omita o parâmetro para a distribuição padrão.
 
 O semihosting serve apenas para mensagens e término do teste e permite acesso ao hospedeiro: execute somente imagens confiáveis. Sem a feature `smoke`, após a validação inicial a imagem permanece em espera; não existem interrupções, relógio, display ou entrada virtual funcionais nessa bancada. A saída gráfica é apenas em memória. Não use esta imagem no dispositivo físico.
 
