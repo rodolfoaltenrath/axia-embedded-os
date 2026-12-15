@@ -4,7 +4,7 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use axia_hal::{Input, Platform, Queue};
+use axia_hal::{video::PixelRows, Input, Platform, Queue};
 use axia_render::{Framebuffer, PixelFormat, Rect};
 use axia_telemetry::Sample;
 use axia_ui::{Event, Screen};
@@ -154,16 +154,21 @@ impl<P: Presenter> Platform for DesktopPlatform<P> {
         self.present_damage(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32))
     }
     fn present_damage(&mut self, damage: Rect) -> Result<(), Self::PresentError> {
-        let area = Rect::new(0, 0, WIDTH as u32, HEIGHT as u32).intersect(damage);
-        if area.w != 0 && area.h != 0 {
-            for y in area.y as usize..area.y as usize + area.h as usize {
-                let first = y * WIDTH + area.x as usize;
-                let end = first + area.w as usize;
-                for index in first..end {
-                    let i = index * 4;
-                    self.pixels[index] =
-                        u32::from_le_bytes(self.framebuffer[i..i + 4].try_into().unwrap());
-                }
+        let rows = PixelRows::new(
+            PixelFormat::Xrgb8888,
+            (WIDTH as u32, HEIGHT as u32),
+            (WIDTH * 4, WIDTH * 4),
+            (self.framebuffer.len(), self.pixels.len() * 4),
+            damage,
+        )
+        .expect("superfícies válidas");
+        for row in rows {
+            let pixels = &mut self.pixels[row.destination.start / 4..row.destination.end / 4];
+            for (pixel, bytes) in pixels
+                .iter_mut()
+                .zip(self.framebuffer[row.source].as_chunks::<4>().0.iter())
+            {
+                *pixel = u32::from_le_bytes(*bytes);
             }
         }
         self.presenter.present(&self.pixels)
@@ -282,6 +287,33 @@ mod tests {
         assert!(!retry.rendered && retry.presented);
         assert_eq!(platform.pixels, original_pixels);
         assert_eq!(platform.presenter.calls, 2);
+    }
+    #[test]
+    fn desktop_partial_presentation_updates_only_clipped_pixels() {
+        let mut platform = DesktopPlatform::new(TestPresenter::default());
+        platform.pixels.fill(0xdead_beef);
+        for (index, bytes) in platform
+            .framebuffer
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            bytes.copy_from_slice(&(index as u32).to_le_bytes());
+        }
+        platform
+            .present_damage(Rect::new(-2, HEIGHT as i32 - 2, 5, 4))
+            .unwrap();
+        for (index, value) in platform.pixels.iter().enumerate() {
+            let x = index % WIDTH;
+            let y = index / WIDTH;
+            let expected = if x < 3 && y >= HEIGHT - 2 {
+                index as u32
+            } else {
+                0xdead_beef
+            };
+            assert_eq!(*value, expected, "pixel {x},{y}");
+        }
     }
     #[test]
     fn desktop_retry_presents_damage_accumulated_during_outage() {
