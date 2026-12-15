@@ -1,9 +1,9 @@
-//! Validate and clip RGB565 framebuffer transfers without assuming a device.
+//! Validate and clip framebuffer transfers without assuming a device.
 //!
 //! This calculates byte ranges only. The platform owns presentation, memory
 //! attributes, synchronization, cache maintenance and any device access.
 
-use axia_render::Rect;
+use axia_render::{PixelFormat, Rect};
 use core::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,11 +19,11 @@ pub struct CopyRow {
     pub destination: Range<usize>,
 }
 
-/// Rows of a clipped transfer between equally sized RGB565 surfaces.
+/// Rows of a clipped transfer between equally sized surfaces of the same format.
 /// Source and destination may have different byte strides. Both layouts are
 /// checked in full before any row is returned, including for an empty damage
 /// rectangle. The caller must ensure the buffers actually match the lengths.
-pub struct Rgb565Rows {
+pub struct PixelRows {
     source: usize,
     destination: usize,
     source_stride: usize,
@@ -32,16 +32,21 @@ pub struct Rgb565Rows {
     remaining: u32,
 }
 
-impl Rgb565Rows {
+impl PixelRows {
     pub fn new(
+        format: PixelFormat,
         dimensions: (u32, u32),
         strides: (usize, usize),
         lengths: (usize, usize),
         damage: Rect,
     ) -> Result<Self, LayoutError> {
         let (width, height) = dimensions;
+        let bytes_per_pixel = match format {
+            PixelFormat::Rgb565 => 2,
+            PixelFormat::Xrgb8888 => 4,
+        };
         let row_bytes = (width as usize)
-            .checked_mul(2)
+            .checked_mul(bytes_per_pixel)
             .ok_or(LayoutError::DimensionsOverflow)?;
         if strides.0 < row_bytes || strides.1 < row_bytes {
             return Err(LayoutError::StrideTooSmall);
@@ -69,20 +74,20 @@ impl Rgb565Rows {
                 remaining: 0,
             });
         }
-        let x = area.x as usize * 2;
+        let x = area.x as usize * bytes_per_pixel;
         let y = area.y as usize;
         Ok(Self {
             source: y * strides.0 + x,
             destination: y * strides.1 + x,
             source_stride: strides.0,
             destination_stride: strides.1,
-            row_bytes: area.w as usize * 2,
+            row_bytes: area.w as usize * bytes_per_pixel,
             remaining: area.h,
         })
     }
 }
 
-impl Iterator for Rgb565Rows {
+impl Iterator for PixelRows {
     type Item = CopyRow;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -99,6 +104,28 @@ impl Iterator for Rgb565Rows {
             self.destination += self.destination_stride;
         }
         Some(row)
+    }
+}
+
+/// Backwards-compatible RGB565 transfer, with byte strides and lengths.
+pub struct Rgb565Rows(PixelRows);
+
+impl Rgb565Rows {
+    pub fn new(
+        dimensions: (u32, u32),
+        strides: (usize, usize),
+        lengths: (usize, usize),
+        damage: Rect,
+    ) -> Result<Self, LayoutError> {
+        PixelRows::new(PixelFormat::Rgb565, dimensions, strides, lengths, damage).map(Self)
+    }
+}
+
+impl Iterator for Rgb565Rows {
+    type Item = CopyRow;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
     }
 }
 
@@ -164,6 +191,50 @@ mod tests {
                 Rect::new(0, 0, 0, 0)
             ),
             Err(LayoutError::DimensionsOverflow)
+        ));
+    }
+
+    #[test]
+    fn xrgb8888_clips_rows_and_preserves_padding() {
+        let source: Vec<u8> = (0..44).collect();
+        let mut destination = [0xee; 50];
+        let rows = PixelRows::new(
+            PixelFormat::Xrgb8888,
+            (3, 3),
+            (16, 19),
+            (source.len(), destination.len()),
+            Rect::new(1, -1, 4, 3),
+        )
+        .unwrap();
+        for row in rows {
+            destination[row.destination].copy_from_slice(&source[row.source]);
+        }
+        assert_eq!(&destination[4..12], &source[4..12]);
+        assert_eq!(&destination[23..31], &source[20..28]);
+        for (i, value) in destination.iter().enumerate() {
+            if !(4..12).contains(&i) && !(23..31).contains(&i) {
+                assert_eq!(*value, 0xee);
+            }
+        }
+        assert!(matches!(
+            PixelRows::new(
+                PixelFormat::Xrgb8888,
+                (3, 3),
+                (11, 19),
+                (44, 50),
+                Rect::new(0, 0, 0, 0),
+            ),
+            Err(LayoutError::StrideTooSmall)
+        ));
+        assert!(matches!(
+            PixelRows::new(
+                PixelFormat::Xrgb8888,
+                (3, 3),
+                (16, 19),
+                (43, 50),
+                Rect::new(0, 0, 0, 0),
+            ),
+            Err(LayoutError::BufferTooSmall)
         ));
     }
 
