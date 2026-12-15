@@ -136,6 +136,8 @@ pub struct Framebuffer<'a> {
     clip: Rect,
 }
 impl<'a> Framebuffer<'a> {
+    /// Construct a retained surface with byte stride. Only bytes through the
+    /// final visible pixel are required; padding after the last row is optional.
     pub fn new(
         data: &'a mut [u8],
         width: u32,
@@ -147,11 +149,21 @@ impl<'a> Framebuffer<'a> {
             PixelFormat::Rgb565 => 2,
             PixelFormat::Xrgb8888 => 4,
         };
-        if width > i32::MAX as u32
-            || height > i32::MAX as u32
-            || (width as usize).checked_mul(bpp)? > stride
-            || stride.checked_mul(height as usize)? > data.len()
-        {
+        if width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return None;
+        }
+        let row_bytes = (width as usize).checked_mul(bpp)?;
+        if row_bytes > stride {
+            return None;
+        }
+        let required = if width == 0 || height == 0 {
+            0
+        } else {
+            (height as usize - 1)
+                .checked_mul(stride)?
+                .checked_add(row_bytes)?
+        };
+        if required > data.len() {
             return None;
         }
         Some(Self {
@@ -1165,6 +1177,41 @@ mod tests {
         assert_eq!(&bytes[20..24], &[3, 2, 1, 0]);
         assert_eq!(bytes[0], 0xaa);
         assert_eq!(bytes[12], 0xaa);
+    }
+
+    #[test]
+    fn surface_needs_no_padding_after_last_visible_row() {
+        for (format, bpp) in [(PixelFormat::Rgb565, 2), (PixelFormat::Xrgb8888, 4)] {
+            let stride = 5 * bpp + 7;
+            let required = 2 * stride + 5 * bpp;
+            let mut short = [0xa5; 128];
+            let mut full = [0xa5; 128];
+            assert!(Framebuffer::new(&mut short[..required - 1], 5, 3, stride, format).is_none());
+            let draw = |data: &mut [u8]| {
+                let mut fb = Framebuffer::new(data, 5, 3, stride, format).unwrap();
+                fb.fill(Rect::new(0, 0, 5, 3), Color(10, 20, 30));
+                fb.blend_fill(Rect::new(1, 1, 4, 2), Color(100, 70, 40), 127);
+                fb.pixel(4, 2, Color(255, 0, 128));
+                fb.blend_pixel(3, 2, Color(50, 80, 220), 180);
+                fb.blit_image(3, 2, (2, 1), 4, PixelFormat::Rgb565, &[0, 248, 0xe0, 7])
+                    .unwrap();
+                fb.blit_mask(4, 2, (1, 1), 1, &[128], Color(100, 200, 10))
+                    .unwrap();
+            };
+            draw(&mut short[..required]);
+            draw(&mut full[..3 * stride]);
+            assert_eq!(&short[..required], &full[..required]);
+            assert!(short[required..].iter().all(|&b| b == 0xa5));
+            assert!(full[required..].iter().all(|&b| b == 0xa5));
+        }
+    }
+
+    #[test]
+    fn empty_surface_does_not_require_storage_or_multiply_stride() {
+        let mut data = [];
+        let mut fb = Framebuffer::new(&mut data, 0, 5, usize::MAX, PixelFormat::Rgb565).unwrap();
+        fb.fill(Rect::new(0, 0, 5, 5), Color(1, 2, 3));
+        assert!(Framebuffer::new(&mut data, 1, 2, usize::MAX, PixelFormat::Rgb565).is_none());
     }
     #[test]
     fn rgb565() {

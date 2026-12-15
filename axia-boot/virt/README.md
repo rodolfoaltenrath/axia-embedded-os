@@ -4,6 +4,8 @@ Este programa `no_std` é uma imagem ELF para a máquina virtual QEMU `virt`, co
 
 O carregador ELF do QEMU coloca a imagem na RAM. O ponto de entrada em assembly A32 desabilita interrupções, define a pilha e limpa `.bss`, antes de chamar o Rust. O núcleo renderiza em RGB565 para memória, permanece ocioso e processa um comando de navegação. O teste valida um campo `.bss` deliberadamente preenchido antes da limpeza e verifica a alteração do framebuffer. As seções `.text`, `.data`, `.bss` e pilha são definidas em `virt.ld` somente para essa máquina virtual.
 
+O framebuffer em RAM tem 480 × 272 pixels RGB565, oito bytes de padding entre linhas e nenhum padding após a última linha. A bancada verifica que o padding existente continua intacto durante a renderização e a navegação. Essas características exercitam o contrato de memória do Axia e não foram identificadas no display físico.
+
 Com `smoke`, a inicialização também marca a pilha e a saída inclui `AXIA: ARMv7-A observed stack: ... bytes`. Essa profundidade reflete apenas os caminhos executados até a leitura; regiões reservadas sem escrita, marcas iguais ao padrão e trabalho posterior podem não aparecer. Não é limite máximo nem detecção completa de estouro. A imagem sem `smoke` não executa a marcação.
 
 ```sh

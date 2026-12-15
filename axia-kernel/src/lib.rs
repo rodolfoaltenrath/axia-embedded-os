@@ -572,6 +572,38 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_renders_with_padded_rows_and_no_final_padding() {
+        const ROW: usize = 480 * 2;
+        const STRIDE: usize = ROW + 8;
+        const HEIGHT: usize = 272;
+        let mut padded = [0xa5; (HEIGHT - 1) * STRIDE + ROW];
+        let mut tight = [0xa5; HEIGHT * ROW];
+        let viewport = Rect::new(0, 0, 480, HEIGHT as u32);
+        let mut padded_kernel = Kernel::new(viewport);
+        let mut tight_kernel = Kernel::new(viewport);
+        {
+            let mut padded_fb =
+                Framebuffer::new(&mut padded, 480, HEIGHT as u32, STRIDE, PixelFormat::Rgb565)
+                    .unwrap();
+            let mut tight_fb =
+                Framebuffer::new(&mut tight, 480, HEIGHT as u32, ROW, PixelFormat::Rgb565).unwrap();
+            for event in [None, Some(Event::Next), Some(Event::Home)] {
+                assert!(padded_kernel.step(&mut padded_fb, event, None).is_some());
+                assert!(tight_kernel.step(&mut tight_fb, event, None).is_some());
+            }
+        }
+        for y in 0..HEIGHT {
+            assert_eq!(
+                &padded[y * STRIDE..y * STRIDE + ROW],
+                &tight[y * ROW..(y + 1) * ROW]
+            );
+            if y + 1 < HEIGHT {
+                assert_eq!(&padded[y * STRIDE + ROW..(y + 1) * STRIDE], &[0xa5; 8]);
+            }
+        }
+    }
+
+    #[test]
     fn appearance_can_be_restored_and_changes_follow_input_without_losing_state() {
         let viewport = Rect::new(0, 0, 480, 272);
         let mut kernel = Kernel::new(viewport);

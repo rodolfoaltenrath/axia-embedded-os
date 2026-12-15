@@ -61,7 +61,11 @@ _start:
 
 const WIDTH: usize = 480;
 const HEIGHT: usize = 272;
-static mut PIXELS: [u8; WIDTH * HEIGHT * 2] = [0; WIDTH * HEIGHT * 2];
+// Exercise non-tight line pitch without allocating padding after the last row.
+const ROW_BYTES: usize = WIDTH * 2;
+const STRIDE: usize = ROW_BYTES + 8;
+const PIXEL_BYTES: usize = (HEIGHT - 1) * STRIDE + ROW_BYTES;
+static mut PIXELS: [u8; PIXEL_BYTES] = [0; PIXEL_BYTES];
 #[no_mangle]
 static mut BSS_PROBE: u32 = 0;
 extern "C" {
@@ -110,7 +114,7 @@ impl Platform for MemoryPlatform<'_> {
             self.pixels,
             WIDTH as u32,
             HEIGHT as u32,
-            WIDTH * 2,
+            STRIDE,
             PixelFormat::Rgb565,
         )
         .expect("framebuffer")
@@ -164,6 +168,14 @@ extern "C" fn rust_main() -> ! {
         .fold(0u32, |a, &p| a.wrapping_mul(31).wrapping_add(u32::from(p)));
     if before == after {
         panic!("framebuffer unchanged");
+    }
+    for row in 0..HEIGHT - 1 {
+        if platform.pixels[row * STRIDE + ROW_BYTES..(row + 1) * STRIDE]
+            .iter()
+            .any(|&byte| byte != 0)
+        {
+            panic!("framebuffer padding");
+        }
     }
     let sp: usize;
     // SAFETY: reading SP and the linker-defined bounds has no side effects.

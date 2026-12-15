@@ -1,0 +1,12 @@
+LIBRARY AXQTEST
+EXPORTS
+    AXQ_Init
+    AXQ_Deinit
+    AXQ_Open
+    AXQ_Close
+    AXQ_Read
+    AXQ_Write
+    AXQ_Seek
+    AXQ_IOControl
+    AXQ_PowerUp
+    AXQ_PowerDown
