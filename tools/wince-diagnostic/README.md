@@ -18,4 +18,14 @@ Na compilação local, `llvm-readobj --file-headers --coff-imports` confirmou ca
 
 Preserve o iGO e anote o caminho de navegação atual. Copie o diagnóstico com nome próprio para uma pasta separada do armazenamento exposto; depois, somente se o seletor original permitir escolher outro executável, selecione o diagnóstico, desconecte o USB com segurança e abra a navegação. Fotografe as três telas e volte a selecionar o caminho anterior após o teste. Não renomeie nem sobrescreva o iGO. Se não houver seletor ou se o aplicativo não abrir, interrompa e registre a mensagem; a relação entre a unidade USB e `ResidentFlash` ainda requer confirmação.
 
+## Sonda mínima de abertura
+
+Se o navegador original abre, mas o diagnóstico completo não, `launch-probe.c` permite testar apenas a abertura de um executável simples. Ele mostra uma mensagem e sai; não coleta dados nem grava arquivos. Compilação experimental com o mesmo CeGCC:
+
+```sh
+arm-mingw32ce-gcc -Os -Wall -Wextra -nostdlib -Wl,-e,WinMainCRTStartup launch-probe.c -lcoredll -o AXIATST.EXE
+```
+
+O executável gerado declara Windows CE/ARM e importa apenas `MessageBoxW` e `TerminateProcess` de `COREDLL`. A ausência das demais dependências do diagnóstico reduz as hipóteses, mas não garante que o menu ou o sistema aceitem a sonda. Se ela abrir, teste o diagnóstico completo novamente; se não abrir, registre o resultado e restaure o caminho original. O resultado, isoladamente, não identifica o SoC nem explica por que uma tentativa falhou.
+
 Referências das APIs: [GetSystemInfo](https://learn.microsoft.com/en-us/previous-versions/ms960847%28v%3Dmsdn.10%29), [GetSystemMetrics](https://learn.microsoft.com/en-us/previous-versions/ms960850%28v%3Dmsdn.10%29), [SystemParametersInfo](https://learn.microsoft.com/en-us/previous-versions/windows/embedded/ms940383%28v%3Dmsdn.10%29).
