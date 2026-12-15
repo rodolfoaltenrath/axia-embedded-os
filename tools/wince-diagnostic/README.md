@@ -38,4 +38,8 @@ arm-mingw32ce-gcc -Os -Wall -Wextra -nostdlib -Wl,-e,WinMainCRTStartup hardware-
 
 `single-page.c` executa as três consultas antes de exibir uma única caixa, para aparelhos nos quais a apresentação de uma segunda caixa não funciona. Se alguma consulta ou a formatação falhar antes da caixa, nenhum resultado será exibido; nesse caso é necessário isolá-las. Compilação com o mesmo comando, substituindo o arquivo-fonte e o nome de saída.
 
+## Identificação fornecida pelo fabricante
+
+`processor-info.c` solicita a consulta opcional de leitura [IOCTL_PROCESSOR_INFORMATION](https://learn.microsoft.com/en-us/previous-versions/windows/embedded/ms904476%28v%3Dmsdn.10%29), que pode informar núcleo, nome, fabricante e outras características. O fabricante pode não implementá-la ou retornar campos vazios ou genéricos; o resultado é informação do Windows CE, não leitura direta da marcação do SoC. Não consulta o identificador individual do aparelho nem altera configurações. Compilação com o mesmo comando da sonda mínima, trocando o arquivo-fonte e o nome de saída. Os nomes e valores são exibidos em uma única caixa.
+
 Referências das APIs: [GetSystemInfo](https://learn.microsoft.com/en-us/previous-versions/ms960847%28v%3Dmsdn.10%29), [GetSystemMetrics](https://learn.microsoft.com/en-us/previous-versions/ms960850%28v%3Dmsdn.10%29), [SystemParametersInfo](https://learn.microsoft.com/en-us/previous-versions/windows/embedded/ms940383%28v%3Dmsdn.10%29).
