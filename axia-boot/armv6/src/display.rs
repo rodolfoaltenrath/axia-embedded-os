@@ -4,7 +4,7 @@
 #[cfg(not(axia_qemu_armv6))]
 compile_error!("axia-qemu-raspi-display requires --target armv6-none-eabi");
 
-use axia_hal::{Input, Platform, Queue, WaitPlatform};
+use axia_hal::{video::Rgb565Rows, Input, Platform, Queue, WaitPlatform};
 use axia_kernel::{
     boot_history::{BootMode, History},
     timers::Timers,
@@ -866,32 +866,34 @@ impl Platform for DisplayPlatform<'_> {
         if area.w == 0 || area.h == 0 {
             return Ok(());
         }
-        let start_x = area.x as usize;
-        let end_x = start_x + area.w as usize;
-        for y in area.y as usize..area.y as usize + area.h as usize {
-            let row = y * WIDTH;
-            let mut x = start_x;
-            if x % 2 != 0 {
-                let i = (row + x) * 2;
-                let value = u16::from_le_bytes([self.pixels[i], self.pixels[i + 1]]);
+        let rows = Rgb565Rows::new(
+            (WIDTH as u32, HEIGHT as u32),
+            (WIDTH * 2, WIDTH * 2),
+            (self.pixels.len(), BYTES),
+            area,
+        )
+        .expect("validated framebuffer layout");
+        for row in rows {
+            let mut source = row.source.start;
+            let mut destination = row.destination.start;
+            if destination % 4 != 0 {
+                let value = u16::from_le_bytes([self.pixels[source], self.pixels[source + 1]]);
                 // SAFETY: clipped pixel lies within aligned, validated video RAM.
-                unsafe { core::ptr::write_volatile((self.video as *mut u16).add(row + x), value) };
-                x += 1;
+                unsafe { core::ptr::write_volatile((self.video + destination) as *mut u16, value) };
+                source += 2;
+                destination += 2;
             }
-            while x + 1 < end_x {
-                let i = (row + x) * 2;
-                let value = u32::from_le_bytes(self.pixels[i..i + 4].try_into().unwrap());
+            while destination + 4 <= row.destination.end {
+                let value = u32::from_le_bytes(self.pixels[source..source + 4].try_into().unwrap());
                 // SAFETY: each pair starts on an even pixel and stays in the clipped row.
-                unsafe {
-                    core::ptr::write_volatile((self.video as *mut u32).add((row + x) / 2), value)
-                };
-                x += 2;
+                unsafe { core::ptr::write_volatile((self.video + destination) as *mut u32, value) };
+                source += 4;
+                destination += 4;
             }
-            if x < end_x {
-                let i = (row + x) * 2;
-                let value = u16::from_le_bytes([self.pixels[i], self.pixels[i + 1]]);
+            if destination < row.destination.end {
+                let value = u16::from_le_bytes([self.pixels[source], self.pixels[source + 1]]);
                 // SAFETY: the final clipped pixel lies in validated video RAM.
-                unsafe { core::ptr::write_volatile((self.video as *mut u16).add(row + x), value) };
+                unsafe { core::ptr::write_volatile((self.video + destination) as *mut u16, value) };
             }
         }
         #[cfg(feature = "qemu-display-probe")]

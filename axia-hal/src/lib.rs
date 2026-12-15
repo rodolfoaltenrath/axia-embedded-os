@@ -3,6 +3,7 @@
 pub mod button;
 pub mod clock;
 pub mod touch;
+pub mod video;
 use axia_render::{Framebuffer, Rect};
 use axia_telemetry::Sample;
 
