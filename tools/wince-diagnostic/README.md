@@ -36,4 +36,6 @@ Quando o diagnóstico completo abre a primeira tela e fecha ao avançar, `hardwa
 arm-mingw32ce-gcc -Os -Wall -Wextra -nostdlib -Wl,-e,WinMainCRTStartup hardware-probe.c -lcoredll -o AXIAHW.EXE
 ```
 
+`single-page.c` executa as três consultas antes de exibir uma única caixa, para aparelhos nos quais a apresentação de uma segunda caixa não funciona. Se alguma consulta ou a formatação falhar antes da caixa, nenhum resultado será exibido; nesse caso é necessário isolá-las. Compilação com o mesmo comando, substituindo o arquivo-fonte e o nome de saída.
+
 Referências das APIs: [GetSystemInfo](https://learn.microsoft.com/en-us/previous-versions/ms960847%28v%3Dmsdn.10%29), [GetSystemMetrics](https://learn.microsoft.com/en-us/previous-versions/ms960850%28v%3Dmsdn.10%29), [SystemParametersInfo](https://learn.microsoft.com/en-us/previous-versions/windows/embedded/ms940383%28v%3Dmsdn.10%29).
