@@ -1,0 +1,17 @@
+[package]
+name = "axia-wince-kernel-probe"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+[lib]
+crate-type = ["staticlib"]
+[dependencies]
+axia-kernel = { path = "../../../axia-kernel" }
+axia-hal = { path = "../../../axia-hal" }
+axia-render = { path = "../../../axia-render" }
+axia-telemetry = { path = "../../../axia-telemetry" }
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

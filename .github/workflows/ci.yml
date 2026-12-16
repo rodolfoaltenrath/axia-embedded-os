@@ -67,6 +67,7 @@ jobs:
       - run: /tmp/axia-b000ff-tests
       - run: rustc --edition 2021 -D warnings --test scripts/wince-xip-inspect.rs -o /tmp/axia-wince-xip-tests
       - run: /tmp/axia-wince-xip-tests
+      - run: python3 -m unittest discover -s tools/wince-diagnostic -p test_pack_kernel_probe.py
       - run: rustc --edition 2021 -D warnings scripts/memory-budget.rs -o /tmp/axia-memory-budget
       - run: /tmp/axia-check-reproducible virt
       - run: cargo clippy --locked -p axia-boot --features smoke --target thumbv7m-none-eabi -- -D warnings

@@ -1,5 +1,23 @@
 # Diagnóstico para Windows CE
 
+## Provas ARM/Rust e núcleo
+
+As fontes `rust-*-probe.rs`, `rust-*-loader.c` e `privileged-*.c` foram usadas para investigar execução em RAM e modo privilegiado; não são um carregador de boot autônomo. Os resultados e as próximas etapas estão no [roadmap](../../ROADMAP.md) e em [continuidade-wince.md](../../docs/continuidade-wince.md). O teste do núcleo usa `rust-kernel-probe`, um adaptador `no_std` para a HAL que executa uma iteração do `axia-kernel` e retorna; o framebuffer é memória controlada pela sonda.
+
+Para reconstruir a imagem experimental em Linux/WSL, com Rust para `armv7a-none-eabi`, LLVM e LLD instalados, na raiz do repositório:
+
+```sh
+RUSTFLAGS='-C relocation-model=pic' cargo build --locked --release --target armv7a-none-eabi --manifest-path tools/wince-diagnostic/rust-kernel-probe/Cargo.toml
+ld.lld -m armelf -pie --no-dynamic-linker -e axia_kernel_probe --gc-sections tools/wince-diagnostic/rust-kernel-probe/target/armv7a-none-eabi/release/libaxia_wince_kernel_probe.a -o target/wince-diagnostic/axia-kernel-pie.elf
+python3 tools/wince-diagnostic/pack-kernel-probe.py target/wince-diagnostic/axia-kernel-pie.elf target/wince-diagnostic/axia-kernel-probe.axkp
+python3 tools/wince-diagnostic/kernel-probe-header.py target/wince-diagnostic/axia-kernel-probe.axkp target/wince-diagnostic/kernel-probe-info.h
+python3 -m unittest discover -s tools/wince-diagnostic -p test_pack_kernel_probe.py
+```
+
+O empacotador não substitui um arquivo existente e rejeita segmentos sobrepostos, bibliotecas dinâmicas e relocações alocadas diferentes de `R_ARM_RELATIVE`. Ele e o carregador são experimentais e não constituem um validador geral de ELF não confiável; a verificação FNV não é autenticação. Os cabeçalhos de bytes Rust para os carregadores são gerados a partir dos objetos ARM depois de inspecionar código, tamanho e relocações. As DLLs CE são compiladas com CeGCC, com os arquivos binários extraídos e cabeçalhos gerados junto às fontes, em um filesystem Linux nativo. Os artefatos não entram no Git.
+
+`privileged-kernel-capture-driver.c` e `privileged-kernel-capture-launch.c` compilam a sonda seguinte, que tenta copiar o framebuffer produzido pelo núcleo privilegiado para `AXKC000.BIN` ou o próximo nome livre. Ela ainda não foi executada no aparelho. O driver cria uma chave temporária para ativação e a remove após desativação bem-sucedida; uma falha durante uma chamada privilegiada pode travar o aparelho e deixar a chave para investigação.
+
 Aplicativo auxiliar de diagnóstico, independente do kernel Axia. Exibe três caixas de mensagem sucessivas, fechadas pelo botão OK: versão do Windows CE; resolução, memória física e campos de processador reportados pelo sistema; e informações de plataforma/fabricante disponíveis. Os valores são fornecidos pelo Windows CE e podem ser genéricos, indisponíveis ou não corresponder à memória instalada. O aplicativo não consulta números de série, não grava arquivos nem altera configurações ou firmware. APIs e componentes presentes dependem da imagem fornecida pelo fabricante.
 
 O código é C porque o alvo Windows CE ARM não está disponível entre os alvos Rust instalados; é uma ferramenta externa ao SO e não uma implementação de driver. A compatibilidade com a unidade específica ainda **não foi testada**. Chamadas não suportadas ou dependências ausentes podem impedir a execução. A versão declarada no cabeçalho do executável não identifica a versão efetivamente instalada no aparelho.
