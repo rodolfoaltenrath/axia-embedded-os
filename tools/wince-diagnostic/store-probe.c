@@ -11,6 +11,7 @@ typedef BOOL (WINAPI *NextStoreFn)(HANDLE, void *);
 typedef BOOL (WINAPI *CloseStoreFn)(HANDLE);
 static DWORD store_info[STORE_INFO_BYTES / sizeof(DWORD)];
 static WCHAR line[256];
+static WCHAR report_path[64];
 static HANDLE report;
 static BOOL write_error;
 /* Windows Mobile GETRAWFRAMEBUFFER convention. Availability on this CE image
@@ -76,10 +77,14 @@ void WinMainCRTStartup(void)
     WORD bom = 0xfeff;
     DWORD count = 0, n, error = 0;
     unsigned int i;
-    report = CreateFileW(L"\\ResidentFlash\\AXSTORE.TXT", GENERIC_WRITE, FILE_SHARE_READ,
-                         NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    for (i = 0; i < 1000; ++i) {
+        wsprintfW(report_path, L"\\ResidentFlash\\AXST%03u.TXT", i);
+        report = CreateFileW(report_path, GENERIC_WRITE, FILE_SHARE_READ,
+                             NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (report != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) break;
+    }
     if (report == INVALID_HANDLE_VALUE) {
-        MessageBoxW(NULL, L"Nao foi criado AXSTORE.TXT; verifique se ja existe.", L"Axia armazenamento", MB_OK);
+        MessageBoxW(NULL, L"Nao foi possivel criar o relatorio AXSTxxx.TXT.", L"Axia armazenamento", MB_OK);
         ExitProcess(1);
     }
     if (!WriteFile(report, &bom, sizeof(bom), &n, NULL) || n != sizeof(bom)) write_error = TRUE;
@@ -122,7 +127,7 @@ void WinMainCRTStartup(void)
     }
     record(L"[FIM]\r\n");
     CloseHandle(report);
-    MessageBoxW(NULL, write_error ? L"Erro ao gravar AXSTORE.TXT." : L"Relatorio AXSTORE.TXT criado.",
+    MessageBoxW(NULL, write_error ? L"Erro ao gravar relatorio AXSTxxx.TXT." : report_path,
                 L"Axia armazenamento", MB_OK);
     ExitProcess(write_error ? 1 : 0);
 }

@@ -95,6 +95,8 @@ O módulo `axia_render::pitched` copia áreas RGB565 entre buffers limitados com
 
 Quando os arquivos do outro computador estiverem disponíveis, preservar os relatórios originais sem sobrescrevê-los, inclusive `AXSTORE.TXT` se tiver sido criado, os relatórios `AXIA*.TXT` e qualquer log serial. Os arquivos podem conter nomes e dados específicos do aparelho; mantenha os originais e imagens proprietárias fora do Git. O log serial, se existir, deve ser identificado como captura desta unidade, sem confundi-lo com registros do aparelho de referência.
 
+Em 16/12, a sonda `store-probe.c` foi compilada nesta máquina em `target/wince-diagnostic/AXIATST.EXE` (SHA-256 `efba6134eff8f59864d68c97ca5ff4711df3e707b5aaba7e4404eac7f802daf2`). Esta versão cria `AXST000.TXT` a `AXST999.TXT` sem sobrescrever resultados; o arquivo PE declara Windows CE GUI e ARM. A inspeção do executável não prova que carregará nem que as consultas funcionarão no GPS. O resultado ainda não foi coletado.
+
 `scripts/b000ff.rs` empacota e verifica imagens B000FF (cabeçalho, registros com soma de bytes e ponto de entrada), com testes. Ele só trata o contêiner: não gera o `ROMHDR` que a referência diz que aquele bootloader exige, não define endereço de carga e não afirma o que o GP034 aceita. Tudo isso depende do log do bootloader. Uso: `rustc --edition 2021 scripts/b000ff.rs -o b000ff`, depois `b000ff pack FLAT OUT BASE ENTRY` e `b000ff check IMAGE`.
 
 Pendência: copiar o volume USB inteiro. A identidade de `AXIATST.EXE` deve ser verificada no GPS antes de cada teste, pois o arquivo é substituído para diferentes sondas.
