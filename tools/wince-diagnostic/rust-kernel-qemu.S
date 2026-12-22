@@ -87,9 +87,13 @@ _start:
     ldr r0, =pixels1
     ldr r1, =pixels2
     ldr r2, =261120
+    ldr r6, =reference_pixels
     mov r3, #0
 1:  ldrb r4, [r0], #1
     ldrb r5, [r1], #1
+    cmp r4, r5
+    bne failed
+    ldrb r5, [r6], #1
     cmp r4, r5
     bne failed
     orr r3, r3, r4
@@ -127,6 +131,13 @@ done:
 packed:
     .incbin "target/wince-diagnostic/axia-kernel-probe.axkp"
 packed_end:
+.align 2
+reference_pixels:
+    .incbin "target/wince-diagnostic/kernel-reference.rgb565"
+reference_end:
+.if (reference_end - reference_pixels) != 261120
+    .error "invalid RGB565 reference length"
+.endif
 .section .bss,"aw",%nobits
 .align 4
 entry1: .space 4
