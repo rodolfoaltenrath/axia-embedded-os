@@ -78,6 +78,12 @@ setup_qemu_mmu:
     add r1, r1, #0x100000
     cmp r1, r2
     blo 3b
+#ifdef AXIA_HANDOFF_INTERACTIVE
+    /* QEMU virt PL011: 1 MiB strongly ordered device section. */
+    ldr r1, =0x09000000
+    ldr r2, =0x09000c02
+    str r2, [r0, r1, lsr #18]
+#endif
     mov r1, #0
     dsb sy
     mcr p15, 0, r1, c2, c0, 2  /* TTBCR: short descriptors, TTBR0 */
@@ -132,7 +138,11 @@ failed:
 .section .rodata,"a"
 .align 2
 packed:
+#ifdef AXIA_HANDOFF_INTERACTIVE
+    .incbin "target/wince-diagnostic/axia-interactive-probe.axkp"
+#else
     .incbin "target/wince-diagnostic/axia-handoff-probe.axkp"
+#endif
 packed_end:
 .align 2
 reference:

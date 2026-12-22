@@ -87,6 +87,28 @@ pub struct QemuHandoff {
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn axia_qemu_handoff_entry(context: *const QemuHandoff) -> ! {
+    let context = &*context;
+    if let Err(message) = qemu_handoff_state(context) {
+        qemu_exit(false, message);
+    }
+    const FRAME_BYTES: usize = 480 * 272 * 2;
+    let rendered = axia_kernel_probe(context.pixels, FRAME_BYTES as u32) == 0x4158_4b52;
+    let pixels = slice::from_raw_parts(context.pixels, FRAME_BYTES);
+    let reference = slice::from_raw_parts(context.reference, FRAME_BYTES);
+    let valid =
+        rendered && pixels == reference && context.stack_bottom.read_volatile() == 0x19a2_5c67;
+    qemu_exit(
+        valid,
+        if valid {
+            b"AXIA: handoff frame and state OK\n\0"
+        } else {
+            b"AXIA: handoff validation failed\n\0"
+        },
+    )
+}
+
+#[cfg(target_arch = "arm")]
+unsafe fn qemu_handoff_state(context: &QemuHandoff) -> Result<(), &'static [u8]> {
     use core::arch::asm;
 
     let cpsr: u32;
@@ -104,44 +126,149 @@ pub unsafe extern "C" fn axia_qemu_handoff_entry(context: *const QemuHandoff) ->
         pc = out(reg) pc,
         options(nomem, nostack, preserves_flags),
     );
-    let context = &*context;
     let bottom = context.stack_bottom as u32;
     let observed_sctlr = sctlr & ((1 << 12) | (1 << 2) | 1);
     let state_matches = observed_sctlr == context.expected_sctlr;
     let address_matches = (context.image_start..context.image_end).contains(&pc);
-    let mut valid = cpsr & 0xc0 == 0xc0 // IRQ and FIQ masked
+    let valid = cpsr & 0xc0 == 0xc0 // IRQ and FIQ masked
         && cpsr & 0x1f != 0x10 // privileged mode
         && state_matches
         && address_matches
         && sp > bottom + 4
         && sp <= context.stack_top
         && context.stack_bottom.read_volatile() == 0x19a2_5c67;
-    const FRAME_BYTES: usize = 480 * 272 * 2;
     if valid {
-        valid = axia_kernel_probe(context.pixels, FRAME_BYTES as u32) == 0x4158_4b52;
-    }
-    if valid {
-        let pixels = slice::from_raw_parts(context.pixels, FRAME_BYTES);
-        let reference = slice::from_raw_parts(context.reference, FRAME_BYTES);
-        valid = pixels == reference && context.stack_bottom.read_volatile() == 0x19a2_5c67;
-    }
-    let message: &[u8] = if valid {
-        b"AXIA: handoff frame and state OK\n\0"
+        Ok(())
     } else if cpsr & 0x80 == 0 {
-        b"AXIA: handoff rejected unmasked IRQ\n\0"
+        Err(b"AXIA: handoff rejected unmasked IRQ\n\0")
     } else if !state_matches {
-        b"AXIA: handoff rejected MMU/cache state\n\0"
+        Err(b"AXIA: handoff rejected MMU/cache state\n\0")
     } else if !address_matches {
-        b"AXIA: handoff rejected execution address\n\0"
+        Err(b"AXIA: handoff rejected execution address\n\0")
     } else {
-        b"AXIA: handoff validation failed\n\0"
-    };
+        Err(b"AXIA: handoff validation failed\n\0")
+    }
+}
+
+#[cfg(target_arch = "arm")]
+unsafe fn qemu_exit(valid: bool, message: &[u8]) -> ! {
+    use core::arch::asm;
     asm!("svc #0x123456", in("r0") 4u32, in("r1") message.as_ptr(), options(nostack));
     let reason = if valid { 0x20026u32 } else { 0x20023u32 };
     asm!("svc #0x123456", in("r0") 0x18u32, in("r1") reason, options(nostack));
     loop {
         core::hint::spin_loop();
     }
+}
+
+#[cfg(target_arch = "arm")]
+struct InteractivePlatform<'a> {
+    pixels: &'a mut [u8],
+    input: Option<Input>,
+    sample: Option<Sample>,
+    now_ms: u64,
+}
+
+#[cfg(target_arch = "arm")]
+impl Platform for InteractivePlatform<'_> {
+    type PresentError = Infallible;
+    fn poll_input(&mut self) -> Option<Input> {
+        self.input.take()
+    }
+    fn take_telemetry(&mut self) -> Option<Sample> {
+        self.sample.take()
+    }
+    fn monotonic_ms(&mut self) -> Option<u64> {
+        Some(self.now_ms)
+    }
+    fn framebuffer(&mut self) -> Framebuffer<'_> {
+        Framebuffer::new(self.pixels, 480, 272, 960, PixelFormat::Rgb565).unwrap()
+    }
+    fn present(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+}
+
+/// QEMU virt PL011 and synthetic telemetry; not a GPS driver or vehicle input.
+///
+/// # Safety
+/// The handoff context must satisfy `axia_qemu_handoff_entry`'s contract, and
+/// the QEMU-only PL011 MMIO range must be mapped as device memory.
+#[cfg(target_arch = "arm")]
+#[no_mangle]
+pub unsafe extern "C" fn axia_qemu_interactive_entry(context: *const QemuHandoff) -> ! {
+    use axia_telemetry::{Reading, Telemetry};
+
+    const UART: usize = 0x0900_0000;
+    const FRAME_BYTES: usize = 480 * 272 * 2;
+    let context = &*context;
+    if let Err(message) = qemu_handoff_state(context) {
+        qemu_exit(false, message);
+    }
+    let registers = UART as *mut u32;
+    registers.add(0x30 / 4).write_volatile(0x301); // UART, TX and RX enabled.
+    let mut platform = InteractivePlatform {
+        pixels: slice::from_raw_parts_mut(context.pixels, FRAME_BYTES),
+        input: None,
+        sample: None,
+        now_ms: 0,
+    };
+    let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+    let Ok(initial) = kernel.run_once(&mut platform);
+    if !initial.rendered
+        || !initial.presented
+        || platform.pixels != slice::from_raw_parts(context.reference, FRAME_BYTES)
+    {
+        qemu_exit(false, b"AXIA: interactive initial frame failed\n\0");
+    }
+    qemu_uart_write(registers, b'R');
+    loop {
+        while registers.add(0x18 / 4).read_volatile() & (1 << 4) != 0 {
+            core::hint::spin_loop();
+        }
+        let word = registers.read_volatile();
+        if word & 0xf00 != 0 {
+            qemu_exit(false, b"AXIA: interactive UART receive error\n\0");
+        }
+        match word as u8 {
+            b'e' => platform.input = Some(Input::Engine),
+            b't' => platform.input = Some(Input::Trip),
+            b'h' => platform.input = Some(Input::Home),
+            b's' => {
+                let data = Telemetry {
+                    speed: Reading::valid(65),
+                    engine_temp: Reading::valid(90),
+                    voltage_tenths: Reading::valid(139),
+                    ..Telemetry::default()
+                };
+                platform.sample = Some(Sample::uniform(data, Some(platform.now_ms)));
+            }
+            b'x' => platform.now_ms = platform.now_ms.saturating_add(6001),
+            b'i' => {}
+            b'q' => qemu_exit(true, b"AXIA: interactive handoff completed\n\0"),
+            _ => {
+                qemu_uart_write(registers, b'!');
+                continue;
+            }
+        }
+        let Ok(iteration) = kernel.run_once(&mut platform);
+        if context.stack_bottom.read_volatile() != 0x19a2_5c67 {
+            qemu_exit(false, b"AXIA: interactive stack guard failed\n\0");
+        }
+        match (iteration.rendered, iteration.presented) {
+            (true, true) => qemu_uart_write(registers, b'D'),
+            (false, false) => qemu_uart_write(registers, b'I'),
+            _ => qemu_exit(false, b"AXIA: interactive presentation failed\n\0"),
+        }
+    }
+}
+
+#[cfg(target_arch = "arm")]
+unsafe fn qemu_uart_write(registers: *mut u32, value: u8) {
+    while registers.add(0x18 / 4).read_volatile() & (1 << 5) != 0 {
+        core::hint::spin_loop();
+    }
+    registers.write_volatile(value as u32);
 }
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {
