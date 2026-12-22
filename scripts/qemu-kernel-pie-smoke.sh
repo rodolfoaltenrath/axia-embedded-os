@@ -16,6 +16,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/target/wince-diagnostic"
 ld.lld -m armelf -pie --no-dynamic-linker -e axia_kernel_probe --gc-sections \
     "$library" -o "$work/kernel.elf"
+AXIA_TEST_ELF="$work/kernel.elf" python3 -m unittest discover -s tools/wince-diagnostic -p test_pack_kernel_probe.py
 python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
     "$work/target/wince-diagnostic/axia-kernel-probe.axkp"
 (
