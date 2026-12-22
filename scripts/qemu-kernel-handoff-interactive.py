@@ -63,7 +63,7 @@ def main():
         log_path = os.path.join(directory, 'qemu.log')
         with open(log_path, 'w+b') as log:
             process = subprocess.Popen([
-                'qemu-system-arm', '-M', 'virt', '-cpu', 'cortex-a7', '-m', '128M',
+                'qemu-system-arm', '-M', 'virt,secure=off,virtualization=off', '-cpu', 'cortex-a7', '-m', '128M',
                 '-smp', '1', '-nic', 'none', '-display', 'none', '-monitor', 'none',
                 '-serial', f'unix:{serial_path},server=on,wait=off', '-S',
                 '-qmp', f'unix:{qmp_path},server=on,wait=off',

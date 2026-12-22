@@ -102,7 +102,7 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
     context: *const QemuHandoff,
     entry: u32,
 ) -> u32 {
-    use axia_image_loader::armv7::Registers;
+    use axia_image_loader::armv7::{Access, AccessCheck, AccessContext, Registers, WalkError};
     use axia_image_loader::handoff::{HandoffLayout, PhysicalSpan, Region, Rgb565Surface};
     use axia_image_loader::LoadedImage;
     use core::arch::asm;
@@ -116,18 +116,26 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
     let mut ttbcr: u32;
     let mut ttbr0: u32;
     let mut ttbr1: u32;
+    let mut dacr: u32;
     asm!(
         "mrc p15, 0, {sctlr}, c1, c0, 0",
         "mrc p15, 0, {ttbcr}, c2, c0, 2",
         "mrc p15, 0, {ttbr0}, c2, c0, 0",
         "mrc p15, 0, {ttbr1}, c2, c0, 1",
+        "mrc p15, 0, {dacr}, c3, c0, 0",
         sctlr = out(reg) sctlr, ttbcr = out(reg) ttbcr,
         ttbr0 = out(reg) ttbr0, ttbr1 = out(reg) ttbr1,
+        dacr = out(reg) dacr,
         options(nomem, nostack, preserves_flags),
     );
     let mut resolved = [PhysicalSpan::new(0, 1).unwrap(); 256];
     const BAD_MAPPING: u32 = 2;
     const BAD_LAYOUT: u32 = 0;
+    const BAD_PERMISSIONS: u32 = 3;
+    let error_code = |error| match error {
+        WalkError::PermissionDenied | WalkError::UnsupportedAccessState => BAD_PERMISSIONS,
+        _ => BAD_MAPPING,
+    };
     let result = (|| -> Result<(), u32> {
         let image = if sctlr & 1 == 0 {
             if c.image_span_count != 0 || c.image_virtual != c.image_physical {
@@ -153,9 +161,36 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
                 ttbr1: Some(ttbr1),
                 fcseidr: None,
             };
+            // The QEMU machine is explicitly non-secure with virtualization off.
+            let access_context = AccessContext { dacr };
+            let check = |access| AccessCheck {
+                context: access_context,
+                access,
+            };
             let count = regs
-                .collect(c.image_virtual, 1048576, &mut resolved, &mut read)
-                .map_err(|_| BAD_MAPPING)?;
+                .collect_checked(
+                    c.image_virtual,
+                    1048576,
+                    &mut resolved,
+                    &mut read,
+                    check(Access::Execute),
+                )
+                .map_err(error_code)?;
+            let stack_start = c.stack_bottom as u32;
+            let stack_size = c.stack_top.checked_sub(stack_start).ok_or(BAD_LAYOUT)?;
+            for (start, length, access) in [
+                (stack_start, stack_size, Access::ReadWrite),
+                (c.pixels as u32, 480 * 272 * 2, Access::ReadWrite),
+                (
+                    context as u32,
+                    core::mem::size_of::<QemuHandoff>() as u32,
+                    Access::Read,
+                ),
+                (c.reference as u32, 480 * 272 * 2, Access::Read),
+            ] {
+                regs.verify_access(start, length, &mut read, check(access))
+                    .map_err(error_code)?;
+            }
             if c.image_span_count == 0 {
                 if count != 1
                     || resolved[0]

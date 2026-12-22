@@ -27,7 +27,11 @@ _start:
 #endif
 
     ldr r0, =context
+#ifdef AXIA_HANDOFF_READONLY_FRAME
+    ldr r1, =0x80000000       /* Page will be made read-only below. */
+#else
     ldr r1, =pixels
+#endif
     str r1, [r0, #0]
     ldr r1, =reference
     str r1, [r0, #4]
@@ -109,8 +113,45 @@ _start:
     str r2, [r0, #64]
     str r2, [r0, #68]
 #endif
+#ifdef AXIA_HANDOFF_XN_IMAGE
+    ldr r2, =second_level
+    ldr r3, [r2]
+    orr r3, r3, #1             /* First image page marked execute-never. */
+    str r3, [r2]
+    dsb sy
+#endif
+#ifdef AXIA_HANDOFF_READONLY_FRAME
+    ldr r2, =second_level
+    ldr r3, [r2]
+    bic r3, r3, #0x30
+    orr r3, r3, #0x10
+    orr r3, r3, #0x200        /* AP=101: privileged read-only. */
+    str r3, [r2]
+    dsb sy
+    mov r3, #0
+    mcr p15, 0, r3, c8, c7, 0
+    dsb sy
+    isb sy
+    ldr r2, =0x80000000
+    mcr p15, 0, r2, c7, c8, 1 /* ATS1CPW: PL1 write translation. */
+    isb sy
+    mrc p15, 0, r3, c7, c4, 0 /* PAR: bit 0 indicates a fault. */
+    tst r3, #1
+    beq failed
+    ldr r1, =write_fault_message
+    mov r0, #4
+    svc #0x123456
+    ldr r0, =context
+#endif
+#ifdef AXIA_HANDOFF_MANAGER_DOMAIN
+    mov r2, #3                 /* Manager ignores descriptor permissions. */
+    mcr p15, 0, r2, c3, c0, 0
+    isb sy
+#endif
     mov r1, r4
     bl axia_qemu_validate_handoff
+    cmp r0, #3
+    beq bad_permissions
     cmp r0, #2
     beq bad_mapping
     cmp r0, #1
@@ -135,6 +176,12 @@ bad_plan:
 
 bad_mapping:
     ldr r1, =bad_mapping_message
+    mov r0, #4
+    svc #0x123456
+    b failed
+
+bad_permissions:
+    ldr r1, =bad_permissions_message
     mov r0, #4
     svc #0x123456
     b failed
@@ -264,6 +311,8 @@ failed:
 .align 2
 bad_plan_message: .asciz "AXIA: handoff layout rejected\n"
 bad_mapping_message: .asciz "AXIA: handoff mapping rejected\n"
+bad_permissions_message: .asciz "AXIA: handoff permissions rejected\n"
+write_fault_message: .asciz "AXIA: QEMU write translation fault confirmed\n"
 .align 2
 packed:
 #ifdef AXIA_HANDOFF_INTERACTIVE

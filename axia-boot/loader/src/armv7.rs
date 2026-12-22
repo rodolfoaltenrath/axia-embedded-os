@@ -1,7 +1,7 @@
 //! Inspect ARMv7-A short-descriptor mappings through a caller-owned reader.
 //!
-//! This does not read physical memory itself, check access permissions, security
-//! state, cached TLB entries, or prevent concurrent page-table modifications.
+//! This does not read physical memory itself, establish security or stage-2
+//! state, inspect cached TLB entries, or freeze page-table modifications.
 //! Only use results from a stable, independently authorized snapshot.
 
 use crate::handoff::PhysicalSpan;
@@ -16,6 +16,29 @@ pub enum WalkError {
     ReadFailure,
     InvalidRange,
     OutputTooSmall,
+    PermissionDenied,
+    UnsupportedAccessState,
+}
+
+/// Required access by privileged software in a non-secure, stage-1-only regime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Access {
+    Read,
+    ReadWrite,
+    Execute,
+}
+
+/// The caller must establish that stage 2 is disabled and the current security
+/// state is non-secure. A descriptor-only check cannot verify those facts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccessContext {
+    pub dacr: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccessCheck {
+    pub context: AccessContext,
+    pub access: Access,
 }
 
 /// Register values captured together on the CPU whose address space is read.
@@ -36,6 +59,76 @@ pub struct Translation {
     pub bytes_remaining: u32,
     pub level1: u32,
     pub level2: Option<u32>,
+}
+
+impl Translation {
+    /// Check a conservative subset of PL1 short-descriptor permissions.
+    /// This assumes a stable, non-secure stage-1-only address space; it does
+    /// not establish ownership, TLB freshness, or the absence of bus faults.
+    pub fn check_access(
+        self,
+        sctlr: u32,
+        context: AccessContext,
+        access: Access,
+    ) -> Result<(), WalkError> {
+        // AFE changes AP semantics; TRE changes memory-type interpretation.
+        if sctlr & 1 == 0
+            || sctlr & (1 << 23) == 0
+            || sctlr & ((1 << 25) | (1 << 29) | (1 << 28)) != 0
+        {
+            return Err(WalkError::UnsupportedAccessState);
+        }
+        let domain = (self.level1 >> 5) & 15;
+        let domain_mode = (context.dacr >> (domain * 2)) & 3;
+        // Manager domains skip AP/XN checks. Refuse rather than infer protection.
+        if domain_mode != 1 {
+            return Err(if domain_mode == 0 {
+                WalkError::PermissionDenied
+            } else {
+                WalkError::UnsupportedAccessState
+            });
+        }
+        let (ap, xn, pxn, tex, cb) = match self.level2 {
+            Some(page) if self.level1 & 3 == 1 && page & 2 != 0 => (
+                ((page >> 4) & 3) | ((page >> 7) & 4),
+                page & 1 != 0,
+                self.level1 & 4 != 0,
+                (page >> 6) & 7,
+                (page >> 2) & 3,
+            ),
+            None if self.level1 & 3 == 2 && self.level1 & (1 << 18) == 0 => (
+                ((self.level1 >> 10) & 3) | ((self.level1 >> 13) & 4),
+                self.level1 & (1 << 4) != 0,
+                self.level1 & 1 != 0,
+                (self.level1 >> 12) & 7,
+                (self.level1 >> 2) & 3,
+            ),
+            _ => return Err(WalkError::UnsupportedDescriptor),
+        };
+        // Recognize only two normal-memory encodings needed by this bench.
+        // Device/strongly ordered and other encodings are not accepted as RAM.
+        if tex != 1 || (cb != 0 && cb != 3) {
+            return Err(WalkError::UnsupportedAccessState);
+        }
+        let privileged_read = matches!(ap, 1 | 2 | 3 | 5 | 6 | 7);
+        let privileged_write = matches!(ap, 1..=3);
+        let unprivileged_write = ap == 3;
+        let executable = privileged_read
+            && !xn
+            && !pxn
+            && !(sctlr & (1 << 19) != 0 && privileged_write)
+            && !(sctlr & (1 << 20) != 0 && unprivileged_write);
+        let allowed = match access {
+            Access::Read => privileged_read,
+            Access::ReadWrite => privileged_read && privileged_write,
+            Access::Execute => executable,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(WalkError::PermissionDenied)
+        }
+    }
 }
 
 impl Registers {
@@ -116,6 +209,51 @@ impl Registers {
         output: &mut [PhysicalSpan],
         read: &mut impl FnMut(u32) -> Option<u32>,
     ) -> Result<usize, WalkError> {
+        self.collect_inner(start, length, output, read, None)
+    }
+
+    /// Collect only if every descriptor permits the requested access under
+    /// the caller's explicitly established access context.
+    pub fn collect_checked(
+        self,
+        start: u32,
+        length: u32,
+        output: &mut [PhysicalSpan],
+        read: &mut impl FnMut(u32) -> Option<u32>,
+        check: AccessCheck,
+    ) -> Result<usize, WalkError> {
+        self.collect_inner(start, length, output, read, Some(check))
+    }
+
+    /// Verify every descriptor in the range without producing physical spans.
+    pub fn verify_access(
+        self,
+        start: u32,
+        length: u32,
+        read: &mut impl FnMut(u32) -> Option<u32>,
+        check: AccessCheck,
+    ) -> Result<(), WalkError> {
+        if length == 0 || u64::from(start) + u64::from(length) > 1u64 << 32 {
+            return Err(WalkError::InvalidRange);
+        }
+        let mut position = u64::from(start);
+        let end = position + u64::from(length);
+        while position < end {
+            let entry = self.translate(position as u32, read)?;
+            entry.check_access(self.sctlr, check.context, check.access)?;
+            position += (end - position).min(u64::from(entry.bytes_remaining));
+        }
+        Ok(())
+    }
+
+    fn collect_inner(
+        self,
+        start: u32,
+        length: u32,
+        output: &mut [PhysicalSpan],
+        read: &mut impl FnMut(u32) -> Option<u32>,
+        check: Option<AccessCheck>,
+    ) -> Result<usize, WalkError> {
         if length == 0 || u64::from(start) + u64::from(length) > 1u64 << 32 {
             return Err(WalkError::InvalidRange);
         }
@@ -124,6 +262,9 @@ impl Registers {
         let mut count = 0usize;
         while position < end {
             let entry = self.translate(position as u32, read)?;
+            if let Some(check) = check {
+                entry.check_access(self.sctlr, check.context, check.access)?;
+            }
             let chunk = (end - position).min(u64::from(entry.bytes_remaining)) as u32;
             if count > 0
                 && u64::from(output[count - 1].start()) + u64::from(output[count - 1].length())
@@ -267,6 +408,176 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(output[0], PhysicalSpan::new(u32::MAX, 1).unwrap());
+    }
+
+    fn section_with_ap(ap: u32) -> Translation {
+        Translation {
+            physical_address: 0x6000_0000,
+            bytes_remaining: 0x100000,
+            level1: 0x6000_100e | ((ap & 3) << 10) | ((ap & 4) << 13),
+            level2: None,
+        }
+    }
+
+    fn page_with_ap(ap: u32) -> Translation {
+        Translation {
+            physical_address: 0x6000_0000,
+            bytes_remaining: 4096,
+            level1: 0x20001,
+            level2: Some(0x6000_004e | ((ap & 3) << 4) | ((ap & 4) << 7)),
+        }
+    }
+
+    #[test]
+    fn checks_privileged_read_write_and_execute_for_all_ap_encodings() {
+        let context = AccessContext { dacr: 1 };
+        for ap in 0..=7 {
+            for entry in [section_with_ap(ap), page_with_ap(ap)] {
+                let read = matches!(ap, 1 | 2 | 3 | 5 | 6 | 7);
+                let write = matches!(ap, 1..=3);
+                for (access, allowed) in [
+                    (Access::Read, read),
+                    (Access::ReadWrite, write),
+                    (Access::Execute, read),
+                ] {
+                    assert_eq!(
+                        entry.check_access(regs().sctlr, context, access).is_ok(),
+                        allowed,
+                        "AP={ap} {access:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_domains_execute_never_and_uncertain_memory_attributes() {
+        let context = AccessContext { dacr: 1 };
+        let section = section_with_ap(3);
+        for dacr in [0, 2, 3] {
+            assert!(section
+                .check_access(regs().sctlr, AccessContext { dacr }, Access::Read)
+                .is_err());
+        }
+        let xn = Translation {
+            level1: section.level1 | (1 << 4),
+            ..section
+        };
+        assert_eq!(
+            xn.check_access(regs().sctlr, context, Access::Execute),
+            Err(WalkError::PermissionDenied)
+        );
+        assert!(xn
+            .check_access(regs().sctlr, context, Access::ReadWrite)
+            .is_ok());
+        let page = page_with_ap(3);
+        let xn_page = Translation {
+            level2: Some(page.level2.unwrap() | 1),
+            ..page
+        };
+        assert_eq!(
+            xn_page.check_access(regs().sctlr, context, Access::Execute),
+            Err(WalkError::PermissionDenied)
+        );
+        let pxn = Translation {
+            level1: page.level1 | 4,
+            ..page
+        };
+        assert_eq!(
+            pxn.check_access(regs().sctlr, context, Access::Execute),
+            Err(WalkError::PermissionDenied)
+        );
+        for sctlr in [regs().sctlr | (1 << 28), regs().sctlr | (1 << 29)] {
+            assert_eq!(
+                page.check_access(sctlr, context, Access::Read),
+                Err(WalkError::UnsupportedAccessState)
+            );
+        }
+        let device = Translation {
+            level2: Some(page.level2.unwrap() & !0x4c),
+            ..page
+        };
+        assert_eq!(
+            device.check_access(regs().sctlr, context, Access::Execute),
+            Err(WalkError::UnsupportedAccessState)
+        );
+        let domain_five = Translation {
+            level1: page.level1 | (5 << 5),
+            ..page
+        };
+        assert!(domain_five
+            .check_access(
+                regs().sctlr,
+                AccessContext { dacr: 1 << 10 },
+                Access::ReadWrite
+            )
+            .is_ok());
+        assert_eq!(
+            domain_five.check_access(regs().sctlr, context, Access::Read),
+            Err(WalkError::PermissionDenied)
+        );
+        assert_eq!(
+            page.check_access(0, context, Access::Read),
+            Err(WalkError::UnsupportedAccessState)
+        );
+    }
+
+    #[test]
+    fn checks_write_implies_execute_never_and_unprivileged_write() {
+        let context = AccessContext { dacr: 1 };
+        let wxn = regs().sctlr | (1 << 19);
+        let uwxn = regs().sctlr | (1 << 20);
+        assert_eq!(
+            page_with_ap(1).check_access(wxn, context, Access::Execute),
+            Err(WalkError::PermissionDenied)
+        );
+        assert!(page_with_ap(5)
+            .check_access(wxn, context, Access::Execute)
+            .is_ok());
+        assert_eq!(
+            page_with_ap(3).check_access(uwxn, context, Access::Execute),
+            Err(WalkError::PermissionDenied)
+        );
+        assert!(page_with_ap(2)
+            .check_access(uwxn, context, Access::Execute)
+            .is_ok());
+    }
+
+    #[test]
+    fn checks_every_page_of_a_range() {
+        let mut table = BTreeMap::new();
+        table.insert(0x10000 + 0x800 * 4, 0x20001);
+        table.insert(0x20000, 0x4000_007e);
+        table.insert(0x20004, 0x4000_107f); // XN, but still readable.
+        let check = AccessCheck {
+            context: AccessContext { dacr: 1 },
+            access: Access::Execute,
+        };
+        let mut output = [PhysicalSpan::new(0, 1).unwrap(); 2];
+        assert_eq!(
+            regs().collect_checked(
+                0x8000_0000,
+                8192,
+                &mut output,
+                &mut |a| read(&table, a),
+                check
+            ),
+            Err(WalkError::PermissionDenied)
+        );
+        assert_eq!(
+            regs().verify_access(0x8000_0000, 8192, &mut |a| read(&table, a), check),
+            Err(WalkError::PermissionDenied)
+        );
+        assert!(regs()
+            .verify_access(0x8000_0000, 4096, &mut |a| read(&table, a), check)
+            .is_ok());
+        let check = AccessCheck {
+            access: Access::ReadWrite,
+            ..check
+        };
+        assert!(regs()
+            .verify_access(0x8000_0000, 8192, &mut |a| read(&table, a), check)
+            .is_ok());
     }
 
     #[test]

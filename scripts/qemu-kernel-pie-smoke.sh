@@ -38,7 +38,7 @@ python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
         ld.lld -m armelf -T "$root/axia-boot/virt/virt.ld" -e _start probe.o trampoline.o "$library" -o test.elf
     }
     run_test() {
-        timeout 60s qemu-system-arm -M virt -cpu cortex-a7 -m 128M -smp 1 -nic none \
+        timeout 60s qemu-system-arm -M virt,secure=off,virtualization=off -cpu cortex-a7 -m 128M -smp 1 -nic none \
             -nographic -semihosting-config enable=on,target=native -kernel test.elf
     }
     build_test
@@ -111,6 +111,23 @@ python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
     output=$(run_test 2>&1) || status=$?
     if [[ $status -ne 1 || $output != *'AXIA: handoff mapping rejected'* ]]; then
         echo "wrong physical page order returned unexpected QEMU status $status: $output" >&2
+        exit 1
+    fi
+    for negative in AXIA_HANDOFF_XN_IMAGE AXIA_HANDOFF_MANAGER_DOMAIN; do
+        build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_FRAGMENTED=1 "-D${negative}=1"
+        status=0
+        output=$(run_test 2>&1) || status=$?
+        if [[ $status -ne 1 || $output != *'AXIA: handoff permissions rejected'* ]]; then
+            echo "$negative returned unexpected QEMU status $status: $output" >&2
+            exit 1
+        fi
+    done
+    build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_FRAGMENTED=1 -DAXIA_HANDOFF_READONLY_FRAME=1
+    status=0
+    output=$(run_test 2>&1) || status=$?
+    if [[ $status -ne 1 || $output != *'AXIA: QEMU write translation fault confirmed'* ||
+          $output != *'AXIA: handoff permissions rejected'* ]]; then
+        echo "read-only framebuffer returned unexpected QEMU status $status: $output" >&2
         exit 1
     fi
     ld.lld -m armelf -pie --no-dynamic-linker -e axia_qemu_interactive_entry --gc-sections \
