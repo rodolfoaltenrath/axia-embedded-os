@@ -74,6 +74,13 @@ python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
     fi
     build_handoff -DAXIA_HANDOFF_MMU=1
     run_test
+    build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_BAD_PLAN=1
+    status=0
+    output=$(run_test 2>&1) || status=$?
+    if [[ $status -ne 1 || $output != *'AXIA: handoff layout rejected'* ]]; then
+        echo "overlapping backing returned unexpected QEMU status $status: $output" >&2
+        exit 1
+    fi
     build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_WRONG_STATE=1
     status=0
     output=$(run_test 2>&1) || status=$?

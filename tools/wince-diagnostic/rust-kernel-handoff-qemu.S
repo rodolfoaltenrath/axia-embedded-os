@@ -47,6 +47,48 @@ _start:
     str r2, [r0, #20]
     add r2, r2, #0x100000
     str r2, [r0, #24]
+
+    /* Declare both the virtual mapping and the physical backing. QEMU owns
+       these ranges; a real platform must establish that separately. */
+    ldr r2, =image
+#ifdef AXIA_HANDOFF_MMU
+    add r2, r2, #0x40000000
+#endif
+    str r2, [r0, #28]
+#ifdef AXIA_HANDOFF_BAD_PLAN
+    ldr r2, =pixels             /* Physical alias with the framebuffer. */
+#else
+    ldr r2, =image
+#endif
+    str r2, [r0, #32]
+    ldr r2, =packed
+    ldr r2, [r2, #4]
+    str r2, [r0, #36]
+    ldr r2, =_start
+    str r2, [r0, #40]
+    ldr r3, =__bss_start
+    sub r3, r3, r2
+    str r3, [r0, #44]
+    ldr r2, =payload_stack_top
+    str r2, [r0, #48]
+    ldr r2, =16384
+    str r2, [r0, #52]
+#ifdef AXIA_HANDOFF_MMU
+    ldr r2, =page_table
+    str r2, [r0, #56]
+    ldr r2, =16384
+    str r2, [r0, #60]
+#else
+    mov r2, #0
+    str r2, [r0, #56]
+    str r2, [r0, #60]
+#endif
+    mov r1, r4
+    bl axia_qemu_validate_handoff
+    cmp r0, #1
+    bne bad_plan
+    ldr r0, =context
+    ldr r1, [r0, #12]
     mov sp, r1
     /* No running OS exists on this QEMU-only test image. */
     dsb sy
@@ -56,6 +98,12 @@ _start:
 #endif
     ldr lr, =failed
     bx r4
+
+bad_plan:
+    ldr r1, =bad_plan_message
+    mov r0, #4
+    svc #0x123456
+    b failed
 
 #ifdef AXIA_HANDOFF_MMU
 /* QEMU virt RAM is 0x40000000..0x47ffffff. Create 1 MiB sections with
@@ -137,6 +185,8 @@ failed:
 1:  b 1b
 .section .rodata,"a"
 .align 2
+bad_plan_message: .asciz "AXIA: handoff layout rejected\n"
+.align 2
 packed:
 #ifdef AXIA_HANDOFF_INTERACTIVE
     .incbin "target/wince-diagnostic/axia-interactive-probe.axkp"
@@ -153,7 +203,7 @@ reference_end:
 .endif
 .section .bss,"aw",%nobits
 .align 4
-context: .space 28
+context: .space 64
 image: .space 1048576
 pixels: .space 261120
 .align 4

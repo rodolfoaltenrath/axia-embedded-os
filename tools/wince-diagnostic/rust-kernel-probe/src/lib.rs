@@ -77,6 +77,71 @@ pub struct QemuHandoff {
     pub expected_sctlr: u32,
     pub image_start: u32,
     pub image_end: u32,
+    pub image_virtual: u32,
+    pub image_physical: u32,
+    pub image_size: u32,
+    pub loader_start: u32,
+    pub loader_size: u32,
+    pub loader_stack_start: u32,
+    pub loader_stack_size: u32,
+    pub table_start: u32,
+    pub table_size: u32,
+}
+
+/// Validate the QEMU bench's declared mappings before switching stacks.
+///
+/// # Safety
+/// The context must be readable and its mapping declarations must describe
+/// the actual contiguous, owned QEMU memory regions.
+#[cfg(target_arch = "arm")]
+#[no_mangle]
+pub unsafe extern "C" fn axia_qemu_validate_handoff(
+    context: *const QemuHandoff,
+    entry: u32,
+) -> u32 {
+    use axia_image_loader::handoff::{HandoffLayout, Region, Rgb565Surface};
+    use axia_image_loader::LoadedImage;
+
+    if context.is_null() {
+        return 0;
+    }
+    let c = &*context;
+    let make = |start: u32, size: u32| Region::new(start, start, size).ok();
+    let result = (|| {
+        let image = Region::new(c.image_virtual, c.image_physical, 1048576).ok()?;
+        let stack_start = c.stack_bottom as u32;
+        let stack = make(stack_start, c.stack_top.checked_sub(stack_start)?)?;
+        let framebuffer = make(c.pixels as u32, 480 * 272 * 2)?;
+        let info = make(context as u32, core::mem::size_of::<QemuHandoff>() as u32)?;
+        let loader = make(c.loader_start, c.loader_size)?;
+        let loader_stack = make(c.loader_stack_start, c.loader_stack_size)?;
+        let table = if c.table_size == 0 {
+            loader // Protected ranges are allowed to overlap one another.
+        } else {
+            make(c.table_start, c.table_size)?
+        };
+        let protected = [loader, loader_stack, table];
+        let plan = HandoffLayout {
+            image,
+            loaded: LoadedImage {
+                entry,
+                size: c.image_size as usize,
+            },
+            stack,
+            minimum_stack: 65536,
+            framebuffer,
+            surface: Rgb565Surface {
+                width: 480,
+                height: 272,
+                stride: 960,
+            },
+            context: info,
+            minimum_context: core::mem::size_of::<QemuHandoff>() as u32,
+            protected: &protected,
+        };
+        plan.validate().ok()
+    })();
+    u32::from(result.is_some())
 }
 
 /// QEMU-only entry point; semihosting reports success without returning.

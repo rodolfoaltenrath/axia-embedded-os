@@ -1,6 +1,8 @@
 //! Loading for the experimental AXKP probe format, not a device bootloader.
 #![no_std]
 
+pub mod handoff;
+
 #[cfg(test)]
 extern crate std;
 
