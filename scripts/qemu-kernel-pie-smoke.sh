@@ -47,5 +47,25 @@ python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
         echo "corrupted reference returned unexpected QEMU status $status" >&2
         exit 1
     fi
+    # Restore the reference and build a distinct PIE entry which never
+    # returns to the loader, then try it with IRQ masked and unmasked.
+    python3 -c 'from pathlib import Path; p = Path("target/wince-diagnostic/kernel-reference.rgb565"); b = bytearray(p.read_bytes()); b[0] ^= 1; p.write_bytes(b)'
+    ld.lld -m armelf -pie --no-dynamic-linker -e axia_qemu_handoff_entry --gc-sections \
+        "$library" -o handoff.elf
+    python3 "$root/tools/wince-diagnostic/pack-kernel-probe.py" handoff.elf \
+        target/wince-diagnostic/axia-handoff-probe.axkp
+    build_handoff() {
+        clang --target=armv7-none-eabi "$@" -c "$root/tools/wince-diagnostic/rust-kernel-handoff-qemu.S" -o handoff.o
+        ld.lld -m armelf -T "$root/axia-boot/virt/virt.ld" -e _start handoff.o "$library" -o test.elf
+    }
+    build_handoff
+    run_test
+    build_handoff -DAXIA_HANDOFF_IRQ_UNMASKED=1
+    status=0
+    output=$(run_test 2>&1) || status=$?
+    if [[ $status -ne 1 || $output != *'AXIA: handoff rejected unmasked IRQ'* ]]; then
+        echo "unmasked IRQ returned unexpected QEMU status $status: $output" >&2
+        exit 1
+    fi
 )
-echo 'PIE relocation and host framebuffer comparison passed on QEMU Cortex-A7'
+echo 'PIE loading, frame comparison and non-returning handoff passed on QEMU Cortex-A7'
