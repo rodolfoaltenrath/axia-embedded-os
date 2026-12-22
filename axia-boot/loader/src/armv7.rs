@@ -18,6 +18,7 @@ pub enum WalkError {
     OutputTooSmall,
     PermissionDenied,
     UnsupportedAccessState,
+    MappingMismatch,
 }
 
 /// Required access by privileged software in a non-secure, stage-1-only regime.
@@ -242,6 +243,35 @@ impl Registers {
             let entry = self.translate(position as u32, read)?;
             entry.check_access(self.sctlr, check.context, check.access)?;
             position += (end - position).min(u64::from(entry.bytes_remaining));
+        }
+        Ok(())
+    }
+
+    /// Verify permissions and a caller-declared contiguous physical backing.
+    /// This compares every traversed descriptor, including unaligned ranges.
+    /// The caller must independently establish ownership and snapshot stability.
+    pub fn verify_linear_checked(
+        self,
+        start: u32,
+        physical_start: u32,
+        length: u32,
+        read: &mut impl FnMut(u32) -> Option<u32>,
+        check: AccessCheck,
+    ) -> Result<(), WalkError> {
+        if length == 0
+            || u64::from(start) + u64::from(length) > 1u64 << 32
+            || u64::from(physical_start) + u64::from(length) > 1u64 << 32
+        {
+            return Err(WalkError::InvalidRange);
+        }
+        let mut offset = 0u64;
+        while offset < u64::from(length) {
+            let entry = self.translate((u64::from(start) + offset) as u32, read)?;
+            entry.check_access(self.sctlr, check.context, check.access)?;
+            if u64::from(entry.physical_address) != u64::from(physical_start) + offset {
+                return Err(WalkError::MappingMismatch);
+            }
+            offset += (u64::from(length) - offset).min(u64::from(entry.bytes_remaining));
         }
         Ok(())
     }
@@ -578,6 +608,56 @@ mod tests {
         assert!(regs()
             .verify_access(0x8000_0000, 8192, &mut |a| read(&table, a), check)
             .is_ok());
+    }
+
+    #[test]
+    fn verifies_contiguous_backing_and_access_across_page_boundaries() {
+        let mut table = BTreeMap::new();
+        table.insert(0x10000 + 0x800 * 4, 0x20001);
+        table.insert(0x20000, 0x4000_007e);
+        table.insert(0x20004, 0x4000_107e);
+        let check = AccessCheck {
+            context: AccessContext { dacr: 1 },
+            access: Access::ReadWrite,
+        };
+        let verify = |table: &BTreeMap<_, _>, physical| {
+            regs().verify_linear_checked(0x8000_0ff0, physical, 32, &mut |a| read(table, a), check)
+        };
+        assert_eq!(verify(&table, 0x4000_0ff0), Ok(()));
+        assert_eq!(verify(&table, 0x8000_0ff0), Err(WalkError::MappingMismatch));
+        table.insert(0x20004, 0x4000_307e);
+        assert_eq!(verify(&table, 0x4000_0ff0), Err(WalkError::MappingMismatch));
+        table.insert(0x20004, 0x4000_125e); // AP=101, read-only
+        assert_eq!(
+            verify(&table, 0x4000_0ff0),
+            Err(WalkError::PermissionDenied)
+        );
+        table.remove(&0x20004);
+        assert_eq!(verify(&table, 0x4000_0ff0), Err(WalkError::ReadFailure));
+    }
+
+    #[test]
+    fn verifies_linear_ranges_at_address_space_boundaries() {
+        let check = AccessCheck {
+            context: AccessContext { dacr: 1 },
+            access: Access::Read,
+        };
+        assert_eq!(
+            regs().verify_linear_checked(u32::MAX, u32::MAX, 1, &mut |_| Some(0xfff0_1c0e), check),
+            Ok(())
+        );
+        for (virt, phys, len) in [(0, 0, 0), (u32::MAX, 0, 2), (0, u32::MAX, 2)] {
+            assert_eq!(
+                regs().verify_linear_checked(
+                    virt,
+                    phys,
+                    len,
+                    &mut |_| panic!("invalid range read"),
+                    check
+                ),
+                Err(WalkError::InvalidRange)
+            );
+        }
     }
 
     #[test]

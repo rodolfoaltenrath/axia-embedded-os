@@ -31,6 +31,9 @@ _start:
     ldr r1, =0x80000000       /* Page will be made read-only below. */
 #else
     ldr r1, =pixels
+#ifdef AXIA_HANDOFF_NONIDENTITY_FRAME
+    add r1, r1, #0x40000000   /* Valid alias, but declared as identity below. */
+#endif
 #endif
     str r1, [r0, #0]
     ldr r1, =reference

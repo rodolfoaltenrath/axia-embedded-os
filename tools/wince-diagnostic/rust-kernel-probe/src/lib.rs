@@ -187,8 +187,11 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
                     Access::Read,
                 ),
                 (c.reference as u32, 480 * 272 * 2, Access::Read),
+                (c.loader_start, c.loader_size, Access::Execute),
+                (c.loader_stack_start, c.loader_stack_size, Access::ReadWrite),
+                (c.table_start, c.table_size, Access::Read),
             ] {
-                regs.verify_access(start, length, &mut read, check(access))
+                regs.verify_linear_checked(start, start, length, &mut read, check(access))
                     .map_err(error_code)?;
             }
             if c.image_span_count == 0 {
@@ -202,6 +205,15 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
                 if c.image_spans.is_null() || c.image_span_count > 256 {
                     return Err(BAD_MAPPING);
                 }
+                let span_bytes = c.image_span_count * core::mem::size_of::<PhysicalSpan>() as u32;
+                regs.verify_linear_checked(
+                    c.image_spans as u32,
+                    c.image_spans as u32,
+                    span_bytes,
+                    &mut read,
+                    check(Access::Read),
+                )
+                .map_err(error_code)?;
                 let declared = slice::from_raw_parts(c.image_spans, c.image_span_count as usize);
                 if &resolved[..count] != declared {
                     return Err(BAD_MAPPING);

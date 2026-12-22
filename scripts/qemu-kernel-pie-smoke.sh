@@ -113,6 +113,13 @@ python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
         echo "wrong physical page order returned unexpected QEMU status $status: $output" >&2
         exit 1
     fi
+    build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_NONIDENTITY_FRAME=1
+    status=0
+    output=$(run_test 2>&1) || status=$?
+    if [[ $status -ne 1 || $output != *'AXIA: handoff mapping rejected'* ]]; then
+        echo "non-identity framebuffer returned unexpected QEMU status $status: $output" >&2
+        exit 1
+    fi
     for negative in AXIA_HANDOFF_XN_IMAGE AXIA_HANDOFF_MANAGER_DOMAIN; do
         build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_FRAGMENTED=1 "-D${negative}=1"
         status=0
