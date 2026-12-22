@@ -30,6 +30,7 @@ jobs:
       - run: rustfmt --edition 2021 --check scripts/memory-budget.rs
       - run: rustfmt --edition 2021 --check scripts/b000ff.rs
       - run: rustfmt --edition 2021 --check scripts/wince-xip-inspect.rs
+      - run: rustfmt --edition 2021 --check tools/wince-diagnostic/rust-mmu-state.rs
       - run: cargo check --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -68,6 +69,7 @@ jobs:
       - run: rustc --edition 2021 -D warnings --test scripts/wince-xip-inspect.rs -o /tmp/axia-wince-xip-tests
       - run: /tmp/axia-wince-xip-tests
       - run: python3 -m unittest discover -s tools/wince-diagnostic -p test_pack_kernel_probe.py
+      - run: bash scripts/qemu-mmu-state-smoke.sh
       - run: bash scripts/qemu-kernel-pie-smoke.sh
       - run: rustc --edition 2021 -D warnings scripts/memory-budget.rs -o /tmp/axia-memory-budget
       - run: /tmp/axia-check-reproducible virt
