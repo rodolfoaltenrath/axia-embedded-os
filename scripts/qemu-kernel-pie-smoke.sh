@@ -95,11 +95,30 @@ python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
         echo "wrong execution address returned unexpected QEMU status $status: $output" >&2
         exit 1
     fi
+    build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_FRAGMENTED=1
+    run_test
+    build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_FRAGMENTED=1 -DAXIA_HANDOFF_BAD_FRAGMENT=1
+    status=0
+    output=$(run_test 2>&1) || status=$?
+    if [[ $status -ne 1 || $output != *'AXIA: handoff layout rejected'* ]]; then
+        echo "duplicate physical fragment returned unexpected QEMU status $status: $output" >&2
+        exit 1
+    fi
     ld.lld -m armelf -pie --no-dynamic-linker -e axia_qemu_interactive_entry --gc-sections \
         "$library" -o interactive.elf
     python3 "$root/tools/wince-diagnostic/pack-kernel-probe.py" interactive.elf \
         target/wince-diagnostic/axia-interactive-probe.axkp
     build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_INTERACTIVE=1
     timeout 90s python3 "$root/scripts/qemu-kernel-handoff-interactive.py" test.elf "$work/reference-sequence"
+    status=0
+    output=$(timeout 90s python3 "$root/scripts/qemu-kernel-handoff-interactive.py" \
+        test.elf "$work/reference-sequence" --fragmented-image target/wince-diagnostic/axia-interactive-probe.axkp 2>&1) || status=$?
+    if [[ $status -ne 1 || $output != *'fragment backing mismatch in physical RAM'* ]]; then
+        echo "contiguous backing returned unexpected QEMU status $status: $output" >&2
+        exit 1
+    fi
+    build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_INTERACTIVE=1 -DAXIA_HANDOFF_FRAGMENTED=1
+    timeout 90s python3 "$root/scripts/qemu-kernel-handoff-interactive.py" test.elf "$work/reference-sequence" \
+        --fragmented-image target/wince-diagnostic/axia-interactive-probe.axkp
 )
 echo 'PIE loading and handoff with MMU/cache off and on passed on QEMU Cortex-A7'

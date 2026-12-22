@@ -86,13 +86,16 @@ pub struct QemuHandoff {
     pub loader_stack_size: u32,
     pub table_start: u32,
     pub table_size: u32,
+    pub image_spans: *const axia_image_loader::handoff::PhysicalSpan,
+    pub image_span_count: u32,
 }
 
 /// Validate the QEMU bench's declared mappings before switching stacks.
 ///
 /// # Safety
 /// The context must be readable and its mapping declarations must describe
-/// the actual contiguous, owned QEMU memory regions.
+/// the actual owned QEMU memory regions. Any span list must be readable and
+/// remain unchanged for the duration of this call.
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn axia_qemu_validate_handoff(
@@ -108,7 +111,15 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
     let c = &*context;
     let make = |start: u32, size: u32| Region::new(start, start, size).ok();
     let result = (|| {
-        let image = Region::new(c.image_virtual, c.image_physical, 1048576).ok()?;
+        let image = if c.image_span_count == 0 {
+            Region::new(c.image_virtual, c.image_physical, 1048576).ok()?
+        } else {
+            if c.image_spans.is_null() || c.image_span_count > 256 {
+                return None;
+            }
+            let spans = slice::from_raw_parts(c.image_spans, c.image_span_count as usize);
+            Region::fragmented(c.image_virtual, 1048576, spans).ok()?
+        };
         let stack_start = c.stack_bottom as u32;
         let stack = make(stack_start, c.stack_top.checked_sub(stack_start)?)?;
         let framebuffer = make(c.pixels as u32, 480 * 272 * 2)?;

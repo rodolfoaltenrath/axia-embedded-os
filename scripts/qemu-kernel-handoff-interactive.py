@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -12,11 +13,11 @@ import time
 FRAME_BYTES = 480 * 272 * 2
 
 
-def pixel_address(image):
+def symbol_address(image, name):
     lines = subprocess.run(['nm', '-n', image], check=True, capture_output=True, text=True).stdout.splitlines()
-    matches = [int(parts[0], 16) for line in lines if len(parts := line.split()) == 3 and parts[2] == 'pixels']
+    matches = [int(parts[0], 16) for line in lines if len(parts := line.split()) == 3 and parts[2] == name]
     if len(matches) != 1:
-        raise RuntimeError(f'expected one framebuffer symbol, found {len(matches)}')
+        raise RuntimeError(f'expected one {name} symbol, found {len(matches)}')
     return matches[0]
 
 
@@ -24,8 +25,25 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('image')
     parser.add_argument('references')
+    parser.add_argument('--fragmented-image', help='AXKP image loaded through reordered physical pages')
     args = parser.parse_args()
-    address = pixel_address(args.image)
+    address = symbol_address(args.image, 'pixels')
+    image_address = symbol_address(args.image, 'image') if args.fragmented_image else None
+    physical_pages = None
+    if args.fragmented_image:
+        packed = Path(args.fragmented_image).read_bytes()
+        magic, size, _, count = struct.unpack_from('<4sIII', packed)
+        offset = 16 + count * 4
+        if magic != b'AXKP' or len(packed) != offset + size or size < 8192:
+            raise RuntimeError('invalid fragmented AXKP test image')
+        relocated = bytearray(packed[offset:])
+        for i in range(count):
+            target = struct.unpack_from('<I', packed, 16 + i * 4)[0]
+            value = struct.unpack_from('<I', relocated, target)[0]
+            struct.pack_into('<I', relocated, target, value + 0x80000000)
+        if relocated[:4096] == relocated[4096:8192]:
+            raise RuntimeError('first image pages are indistinguishable')
+        physical_pages = relocated[4096:8192] + relocated[:4096]
     references = {name: (Path(args.references) / f'{name}.raw').read_bytes()
                   for name in ('initial', 'engine', 'trip', 'home', 'telemetry', 'expired',
                                'engine-expired', 'home-expired', 'recovered', 'expired-again')}
@@ -87,13 +105,15 @@ def main():
                         if actual != expected:
                             raise RuntimeError(f'UART response {actual!r}, expected {expected!r}')
 
-                    def compare(name):
+                    def capture(start, length):
                         response = command('human-monitor-command', {'command-line':
-                            f'pmemsave 0x{address:x} {FRAME_BYTES} "{frame_path}"'})
+                            f'pmemsave 0x{start:x} {length} "{frame_path}"'})
                         if response:
                             raise RuntimeError(f'frame capture failed: {response}')
-                        actual = Path(frame_path).read_bytes()
-                        if actual != references[name]:
+                        return Path(frame_path).read_bytes()
+
+                    def compare(name):
+                        if capture(address, FRAME_BYTES) != references[name]:
                             raise AssertionError(f'{name} frame differs from host reference')
 
                     if 'QMP' not in receive():
@@ -102,6 +122,8 @@ def main():
                     command('cont')
                     ack(b'R')
                     compare('initial')
+                    if physical_pages is not None and capture(image_address, 8192) != physical_pages:
+                        raise AssertionError('fragment backing mismatch in physical RAM')
                     for event, expected, frame in [
                         (b'i', b'I', 'initial'),
                         (b'e', b'D', 'engine'),

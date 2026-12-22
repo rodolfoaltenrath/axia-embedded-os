@@ -12,7 +12,9 @@ _start:
     ldr r0, =packed
     ldr r1, =packed_end - packed
     ldr r2, =image
-#ifdef AXIA_HANDOFF_MMU
+#ifdef AXIA_HANDOFF_FRAGMENTED
+    ldr r2, =0x80000000
+#elif defined(AXIA_HANDOFF_MMU)
     add r2, r2, #0x40000000  /* Non-identity virtual alias of image. */
 #endif
     ldr r3, =1048576
@@ -41,7 +43,9 @@ _start:
 #endif
     str r2, [r0, #16]
     ldr r2, =image
-#if defined(AXIA_HANDOFF_MMU) && !defined(AXIA_HANDOFF_WRONG_ADDRESS)
+#if defined(AXIA_HANDOFF_FRAGMENTED) && !defined(AXIA_HANDOFF_WRONG_ADDRESS)
+    ldr r2, =0x80000000
+#elif defined(AXIA_HANDOFF_MMU) && !defined(AXIA_HANDOFF_WRONG_ADDRESS)
     add r2, r2, #0x40000000
 #endif
     str r2, [r0, #20]
@@ -51,7 +55,9 @@ _start:
     /* Declare both the virtual mapping and the physical backing. QEMU owns
        these ranges; a real platform must establish that separately. */
     ldr r2, =image
-#ifdef AXIA_HANDOFF_MMU
+#ifdef AXIA_HANDOFF_FRAGMENTED
+    ldr r2, =0x80000000
+#elif defined(AXIA_HANDOFF_MMU)
     add r2, r2, #0x40000000
 #endif
     str r2, [r0, #28]
@@ -76,12 +82,30 @@ _start:
 #ifdef AXIA_HANDOFF_MMU
     ldr r2, =page_table
     str r2, [r0, #56]
+#ifdef AXIA_HANDOFF_FRAGMENTED
+    ldr r2, =(physical_spans_end - page_table)
+#else
     ldr r2, =16384
+#endif
     str r2, [r0, #60]
 #else
     mov r2, #0
     str r2, [r0, #56]
     str r2, [r0, #60]
+#endif
+#ifdef AXIA_HANDOFF_FRAGMENTED
+    ldr r2, =physical_spans
+#ifdef AXIA_HANDOFF_BAD_FRAGMENT
+    ldr r3, [r2]
+    str r3, [r2, #8]           /* Duplicate one declared physical page. */
+#endif
+    str r2, [r0, #64]
+    mov r2, #256
+    str r2, [r0, #68]
+#else
+    mov r2, #0
+    str r2, [r0, #64]
+    str r2, [r0, #68]
 #endif
     mov r1, r4
     bl axia_qemu_validate_handoff
@@ -126,6 +150,27 @@ setup_qemu_mmu:
     add r1, r1, #0x100000
     cmp r1, r2
     blo 3b
+#ifdef AXIA_HANDOFF_FRAGMENTED
+    /* Map virtual 0x80000000 through 256 reordered 4 KiB physical pages. */
+    ldr r8, =second_level
+    ldr r9, =image
+    ldr r10, =physical_spans
+    mov r7, #0
+5:  eor r5, r7, #1
+    add r5, r9, r5, lsl #12
+    str r5, [r10], #4
+    mov r11, #4096
+    str r11, [r10], #4
+    orr r5, r5, #0x7e           /* Small page, full access, normal WB/WA. */
+    str r5, [r8, r7, lsl #2]
+    add r7, r7, #1
+    cmp r7, #256
+    blo 5b
+    ldr r5, =second_level
+    orr r5, r5, #1             /* Coarse second-level table. */
+    ldr r6, =0x80000000
+    str r5, [r0, r6, lsr #18]
+#endif
 #ifdef AXIA_HANDOFF_INTERACTIVE
     /* QEMU virt PL011: 1 MiB strongly ordered device section. */
     ldr r1, =0x09000000
@@ -155,8 +200,12 @@ setup_qemu_mmu:
 /* Clean written data to PoU using CTR.DminLine, then invalidate I-cache.
    Only this single-core QEMU bench's cache/mapping assumptions apply. */
 sync_qemu_image:
+#ifdef AXIA_HANDOFF_FRAGMENTED
+    ldr r0, =0x80000000
+#else
     ldr r0, =image
     add r0, r0, #0x40000000
+#endif
     ldr r1, =packed
     ldr r1, [r1, #4]
     add r1, r0, r1
@@ -203,7 +252,10 @@ reference_end:
 .endif
 .section .bss,"aw",%nobits
 .align 4
-context: .space 64
+context: .space 72
+#ifdef AXIA_HANDOFF_FRAGMENTED
+.align 12
+#endif
 image: .space 1048576
 pixels: .space 261120
 .align 4
@@ -214,4 +266,10 @@ loader_stack_top:
 #ifdef AXIA_HANDOFF_MMU
 .align 14
 page_table: .space 16384
+#ifdef AXIA_HANDOFF_FRAGMENTED
+.align 10
+second_level: .space 1024
+physical_spans: .space 2048
+physical_spans_end:
+#endif
 #endif
