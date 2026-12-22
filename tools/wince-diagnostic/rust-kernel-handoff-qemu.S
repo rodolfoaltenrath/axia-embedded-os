@@ -6,14 +6,23 @@
 _start:
     cpsid if
     ldr sp, =loader_stack_top
+#ifdef AXIA_HANDOFF_MMU
+    bl setup_qemu_mmu
+#endif
     ldr r0, =packed
     ldr r1, =packed_end - packed
     ldr r2, =image
+#ifdef AXIA_HANDOFF_MMU
+    add r2, r2, #0x40000000  /* Non-identity virtual alias of image. */
+#endif
     ldr r3, =1048576
     bl axia_qemu_load_image
     cmp r0, #0
     beq failed
     mov r4, r0
+#ifdef AXIA_HANDOFF_MMU
+    bl sync_qemu_image
+#endif
 
     ldr r0, =context
     ldr r1, =pixels
@@ -26,9 +35,20 @@ _start:
     str r2, [r1]
     ldr r1, =payload_stack_top
     str r1, [r0, #12]
+    mov r2, #0
+#if defined(AXIA_HANDOFF_MMU) && !defined(AXIA_HANDOFF_WRONG_STATE)
+    ldr r2, =0x1005
+#endif
+    str r2, [r0, #16]
+    ldr r2, =image
+#if defined(AXIA_HANDOFF_MMU) && !defined(AXIA_HANDOFF_WRONG_ADDRESS)
+    add r2, r2, #0x40000000
+#endif
+    str r2, [r0, #20]
+    add r2, r2, #0x100000
+    str r2, [r0, #24]
     mov sp, r1
-    /* This bench starts with translation and caches disabled. It does not
-       attempt to take over a running OS or change those settings. */
+    /* No running OS exists on this QEMU-only test image. */
     dsb sy
     isb sy
 #ifdef AXIA_HANDOFF_IRQ_UNMASKED
@@ -36,6 +56,74 @@ _start:
 #endif
     ldr lr, =failed
     bx r4
+
+#ifdef AXIA_HANDOFF_MMU
+/* QEMU virt RAM is 0x40000000..0x47ffffff. Create 1 MiB sections with
+   identity and 0x80000000 aliases. Never use these mappings on hardware. */
+setup_qemu_mmu:
+    ldr r0, =page_table
+    mov r1, #0
+    mov r2, #4096
+2:  str r1, [r0], #4
+    subs r2, r2, #1
+    bne 2b
+    ldr r0, =page_table
+    ldr r1, =0x40000000
+    ldr r2, =0x48000000
+    ldr r3, =0x1c0e  /* section, full access, normal WB/WA */
+3:  orr r5, r1, r3
+    str r5, [r0, r1, lsr #18]
+    add r6, r1, #0x40000000
+    str r5, [r0, r6, lsr #18]
+    add r1, r1, #0x100000
+    cmp r1, r2
+    blo 3b
+    mov r1, #0
+    dsb sy
+    mcr p15, 0, r1, c2, c0, 2  /* TTBCR: short descriptors, TTBR0 */
+    mcr p15, 0, r0, c2, c0, 0
+    mov r2, #1                   /* Domain 0 client */
+    mcr p15, 0, r2, c3, c0, 0
+    mcr p15, 0, r1, c8, c7, 0  /* Invalidate unified TLB */
+    mcr p15, 0, r1, c7, c5, 0  /* Invalidate instruction cache */
+    mcr p15, 0, r1, c7, c5, 6  /* Invalidate branch predictor */
+    dsb sy
+    isb sy
+    mrc p15, 0, r2, c1, c0, 0
+    bic r2, r2, #(1 << 28)      /* Disable TEX remapping. */
+    bic r2, r2, #(1 << 29)      /* Use full AP permissions. */
+    orr r2, r2, #0x1000
+    orr r2, r2, #5              /* I-cache, D-cache, MMU */
+    mcr p15, 0, r2, c1, c0, 0
+    isb sy
+    bx lr
+
+/* Clean written data to PoU using CTR.DminLine, then invalidate I-cache.
+   Only this single-core QEMU bench's cache/mapping assumptions apply. */
+sync_qemu_image:
+    ldr r0, =image
+    add r0, r0, #0x40000000
+    ldr r1, =packed
+    ldr r1, [r1, #4]
+    add r1, r0, r1
+    mrc p15, 0, r2, c0, c0, 1
+    ubfx r2, r2, #16, #4
+    mov r3, #4
+    lsl r3, r3, r2
+    sub r2, r3, #1
+    bic r0, r0, r2
+4:  mcr p15, 0, r0, c7, c11, 1 /* DCCMVAU */
+    add r0, r0, r3
+    cmp r0, r1
+    blo 4b
+    dsb sy
+    mov r0, #0
+    mcr p15, 0, r0, c7, c5, 0
+    mcr p15, 0, r0, c7, c5, 6
+    dsb sy
+    isb sy
+    bx lr
+#endif
 failed:
     ldr r1, =0x20023
     mov r0, #0x18
@@ -55,7 +143,7 @@ reference_end:
 .endif
 .section .bss,"aw",%nobits
 .align 4
-context: .space 16
+context: .space 28
 image: .space 1048576
 pixels: .space 261120
 .align 4
@@ -63,3 +151,7 @@ payload_stack_bottom: .space 524288
 payload_stack_top:
 .space 16384
 loader_stack_top:
+#ifdef AXIA_HANDOFF_MMU
+.align 14
+page_table: .space 16384
+#endif

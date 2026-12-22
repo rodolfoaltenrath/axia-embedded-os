@@ -74,6 +74,9 @@ pub struct QemuHandoff {
     pub reference: *const u8,
     pub stack_bottom: *const u32,
     pub stack_top: u32,
+    pub expected_sctlr: u32,
+    pub image_start: u32,
+    pub image_end: u32,
 }
 
 /// QEMU-only entry point; semihosting reports success without returning.
@@ -89,20 +92,27 @@ pub unsafe extern "C" fn axia_qemu_handoff_entry(context: *const QemuHandoff) ->
     let cpsr: u32;
     let sctlr: u32;
     let sp: u32;
+    let pc: u32;
     asm!(
         "mrs {cpsr}, cpsr",
         "mrc p15, 0, {sctlr}, c1, c0, 0",
         "mov {sp}, sp",
+        "adr {pc}, .",
         cpsr = out(reg) cpsr,
         sctlr = out(reg) sctlr,
         sp = out(reg) sp,
+        pc = out(reg) pc,
         options(nomem, nostack, preserves_flags),
     );
     let context = &*context;
     let bottom = context.stack_bottom as u32;
+    let observed_sctlr = sctlr & ((1 << 12) | (1 << 2) | 1);
+    let state_matches = observed_sctlr == context.expected_sctlr;
+    let address_matches = (context.image_start..context.image_end).contains(&pc);
     let mut valid = cpsr & 0xc0 == 0xc0 // IRQ and FIQ masked
         && cpsr & 0x1f != 0x10 // privileged mode
-        && sctlr & ((1 << 12) | (1 << 2) | 1) == 0 // I/D caches and MMU off
+        && state_matches
+        && address_matches
         && sp > bottom + 4
         && sp <= context.stack_top
         && context.stack_bottom.read_volatile() == 0x19a2_5c67;
@@ -119,6 +129,10 @@ pub unsafe extern "C" fn axia_qemu_handoff_entry(context: *const QemuHandoff) ->
         b"AXIA: handoff frame and state OK\n\0"
     } else if cpsr & 0x80 == 0 {
         b"AXIA: handoff rejected unmasked IRQ\n\0"
+    } else if !state_matches {
+        b"AXIA: handoff rejected MMU/cache state\n\0"
+    } else if !address_matches {
+        b"AXIA: handoff rejected execution address\n\0"
     } else {
         b"AXIA: handoff validation failed\n\0"
     };
