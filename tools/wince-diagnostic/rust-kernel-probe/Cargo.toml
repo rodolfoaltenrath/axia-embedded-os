@@ -10,6 +10,7 @@ axia-kernel = { path = "../../../axia-kernel" }
 axia-hal = { path = "../../../axia-hal" }
 axia-render = { path = "../../../axia-render" }
 axia-telemetry = { path = "../../../axia-telemetry" }
+axia-image-loader = { path = "../../../axia-boot/loader" }
 [profile.release]
 panic = "abort"
 opt-level = "s"

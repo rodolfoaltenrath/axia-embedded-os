@@ -23,7 +23,7 @@ python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
     cd "$work"
     clang --target=armv7-none-eabi -c "$root/tools/wince-diagnostic/rust-kernel-qemu.S" -o probe.o
     clang --target=armv7-none-eabi -c "$root/tools/wince-diagnostic/privileged-stack-trampoline.S" -o trampoline.o
-    ld.lld -m armelf -T "$root/axia-boot/virt/virt.ld" -e _start probe.o trampoline.o -o test.elf
+    ld.lld -m armelf -T "$root/axia-boot/virt/virt.ld" -e _start probe.o trampoline.o "$library" -o test.elf
     timeout 60s qemu-system-arm -M virt -cpu cortex-a7 -m 128M -smp 1 -nic none \
         -nographic -semihosting-config enable=on,target=native -kernel test.elf
 )

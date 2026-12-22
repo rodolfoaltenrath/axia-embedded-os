@@ -1,5 +1,5 @@
 [workspace]
-members = ["axia-boot", "axia-boot/virt", "axia-boot/armv6", "axia-hal", "axia-render", "axia-telemetry", "axia-ui", "axia-kernel", "axia-simulator"]
+members = ["axia-boot", "axia-boot/loader", "axia-boot/virt", "axia-boot/armv6", "axia-hal", "axia-render", "axia-telemetry", "axia-ui", "axia-kernel", "axia-simulator"]
 resolver = "2"
 
 [workspace.package]

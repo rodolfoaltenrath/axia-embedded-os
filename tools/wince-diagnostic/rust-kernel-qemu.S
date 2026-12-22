@@ -5,10 +5,56 @@
 .global _start
 _start:
     ldr sp, =original_top
+    /* Corrupt the last relocation after a valid first one. The Rust loader
+       must reject it before it writes anything to the destination. */
+    ldr r4, =packed
+    ldr r5, =bad_packed
+    ldr r6, =packed_end - packed
+5:  ldrb r7, [r4], #1
+    strb r7, [r5], #1
+    subs r6, r6, #1
+    bne 5b
+    ldr r4, =bad_packed
+    ldr r5, [r4, #12]
+    cmp r5, #2
+    blo failed
+    add r6, r4, #16
+    ldr r7, [r6]
+    add r6, r6, r5, lsl #2
+    str r7, [r6, #-4]
+    ldr r1, =0x5aa55aa5
+    ldr r2, =image1
+    str r1, [r2]
+    mov r0, r4
+    ldr r1, =packed_end - packed
+    ldr r3, =1048576
+    bl axia_qemu_load_image
+    cmp r0, #0
+    bne failed
     ldr r0, =image1
-    bl load_image
-    ldr r0, =image2
-    bl load_image
+    ldr r0, [r0]
+    ldr r1, =0x5aa55aa5
+    cmp r0, r1
+    bne failed
+
+    ldr r0, =packed
+    ldr r1, =packed_end - packed
+    ldr r2, =image1
+    ldr r3, =1048576
+    bl axia_qemu_load_image
+    cmp r0, #0
+    beq failed
+    ldr r1, =entry1
+    str r0, [r1]
+    ldr r0, =packed
+    ldr r1, =packed_end - packed
+    ldr r2, =image2
+    ldr r3, =1048576
+    bl axia_qemu_load_image
+    cmp r0, #0
+    beq failed
+    ldr r1, =entry2
+    str r0, [r1]
 
     ldr r0, =0x5aa55aa5
     ldr r1, =guard1_before
@@ -20,10 +66,12 @@ _start:
     ldr r1, =guard2_after
     str r0, [r1]
 
-    ldr r0, =image1
+    ldr r0, =entry1
+    ldr r0, [r0]
     ldr r2, =pixels1
     bl run_image
-    ldr r0, =image2
+    ldr r0, =entry2
+    ldr r0, [r0]
     ldr r2, =pixels2
     bl run_image
 
@@ -52,34 +100,8 @@ _start:
     ldr r1, =0x20026
     b done
 
-/* Copy from the immutable packed image and apply relative relocations. */
-load_image:
-    ldr r1, =packed
-    ldr r2, [r1, #12]
-    add r3, r1, #16
-    add r4, r3, r2, lsl #2
-    ldr r5, [r1, #4]
-    mov r6, #0
-2:  cmp r6, r5
-    beq 3f
-    ldrb r7, [r4, r6]
-    strb r7, [r0, r6]
-    add r6, r6, #1
-    b 2b
-3:  cmp r2, #0
-    bxeq lr
-    ldr r4, [r3], #4
-    ldr r5, [r0, r4]
-    add r5, r5, r0
-    str r5, [r0, r4]
-    subs r2, r2, #1
-    b 3b
-
 run_image:
     push {r4, lr}
-    ldr r4, =packed
-    ldr r4, [r4, #8]
-    add r0, r0, r4
     ldr r1, =stack_top
     ldr r3, =261120
     bl axia_call_kernel_with_stack
@@ -104,8 +126,12 @@ done:
 .align 2
 packed:
     .incbin "target/wince-diagnostic/axia-kernel-probe.axkp"
+packed_end:
 .section .bss,"aw",%nobits
 .align 4
+entry1: .space 4
+entry2: .space 4
+bad_packed: .space 1048848
 image1: .space 1048576
 image2: .space 1048576
 guard1_before: .space 4

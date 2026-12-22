@@ -43,6 +43,28 @@ pub unsafe extern "C" fn axia_kernel_probe(pixels: *mut u8, len: u32) -> u32 {
         0
     }
 }
+
+/// QEMU test bridge; it does not establish execution permissions or cache state.
+///
+/// # Safety
+/// The pointers must designate disjoint, valid regions of the given lengths;
+/// destination must be writable and mapped at its current 32-bit address.
+#[no_mangle]
+pub unsafe extern "C" fn axia_qemu_load_image(
+    packed: *const u8,
+    packed_len: u32,
+    destination: *mut u8,
+    destination_len: u32,
+) -> u32 {
+    if packed.is_null() || destination.is_null() {
+        return 0;
+    }
+    let packed = slice::from_raw_parts(packed, packed_len as usize);
+    let buffer = slice::from_raw_parts_mut(destination, destination_len as usize);
+    axia_image_loader::load(packed, buffer, destination as u32)
+        .map(|image| image.entry)
+        .unwrap_or(0)
+}
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {
     loop {
