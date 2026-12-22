@@ -90,46 +90,106 @@ pub struct QemuHandoff {
     pub image_span_count: u32,
 }
 
-/// Validate the QEMU bench's declared mappings before switching stacks.
+/// Read the QEMU bench's tables and validate its layout before switching stacks.
 ///
 /// # Safety
 /// The context must be readable and its mapping declarations must describe
-/// the actual owned QEMU memory regions. Any span list must be readable and
-/// remain unchanged for the duration of this call.
+/// the actual owned QEMU memory regions. Table RAM must be identity mapped;
+/// any span list must remain readable and unchanged throughout this call.
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn axia_qemu_validate_handoff(
     context: *const QemuHandoff,
     entry: u32,
 ) -> u32 {
-    use axia_image_loader::handoff::{HandoffLayout, Region, Rgb565Surface};
+    use axia_image_loader::armv7::Registers;
+    use axia_image_loader::handoff::{HandoffLayout, PhysicalSpan, Region, Rgb565Surface};
     use axia_image_loader::LoadedImage;
+    use core::arch::asm;
 
     if context.is_null() {
         return 0;
     }
     let c = &*context;
     let make = |start: u32, size: u32| Region::new(start, start, size).ok();
-    let result = (|| {
-        let image = if c.image_span_count == 0 {
-            Region::new(c.image_virtual, c.image_physical, 1048576).ok()?
-        } else {
-            if c.image_spans.is_null() || c.image_span_count > 256 {
-                return None;
+    let mut sctlr: u32;
+    let mut ttbcr: u32;
+    let mut ttbr0: u32;
+    let mut ttbr1: u32;
+    asm!(
+        "mrc p15, 0, {sctlr}, c1, c0, 0",
+        "mrc p15, 0, {ttbcr}, c2, c0, 2",
+        "mrc p15, 0, {ttbr0}, c2, c0, 0",
+        "mrc p15, 0, {ttbr1}, c2, c0, 1",
+        sctlr = out(reg) sctlr, ttbcr = out(reg) ttbcr,
+        ttbr0 = out(reg) ttbr0, ttbr1 = out(reg) ttbr1,
+        options(nomem, nostack, preserves_flags),
+    );
+    let mut resolved = [PhysicalSpan::new(0, 1).unwrap(); 256];
+    const BAD_MAPPING: u32 = 2;
+    const BAD_LAYOUT: u32 = 0;
+    let result = (|| -> Result<(), u32> {
+        let image = if sctlr & 1 == 0 {
+            if c.image_span_count != 0 || c.image_virtual != c.image_physical {
+                return Err(BAD_MAPPING);
             }
-            let spans = slice::from_raw_parts(c.image_spans, c.image_span_count as usize);
-            Region::fragmented(c.image_virtual, 1048576, spans).ok()?
+            Region::new(c.image_virtual, c.image_physical, 1048576).map_err(|_| BAD_MAPPING)?
+        } else {
+            let table_end = c.table_start.checked_add(c.table_size).ok_or(BAD_MAPPING)?;
+            let mut read = |physical: u32| {
+                if physical & 3 != 0
+                    || physical < c.table_start
+                    || physical.checked_add(4).is_none_or(|end| end > table_end)
+                {
+                    return None;
+                }
+                // QEMU bench only: the table RAM is identity mapped and owned.
+                Some((physical as *const u32).read_volatile())
+            };
+            let regs = Registers {
+                sctlr,
+                ttbcr,
+                ttbr0,
+                ttbr1: Some(ttbr1),
+                fcseidr: None,
+            };
+            let count = regs
+                .collect(c.image_virtual, 1048576, &mut resolved, &mut read)
+                .map_err(|_| BAD_MAPPING)?;
+            if c.image_span_count == 0 {
+                if count != 1
+                    || resolved[0]
+                        != PhysicalSpan::new(c.image_physical, 1048576).map_err(|_| BAD_MAPPING)?
+                {
+                    return Err(BAD_MAPPING);
+                }
+            } else {
+                if c.image_spans.is_null() || c.image_span_count > 256 {
+                    return Err(BAD_MAPPING);
+                }
+                let declared = slice::from_raw_parts(c.image_spans, c.image_span_count as usize);
+                if &resolved[..count] != declared {
+                    return Err(BAD_MAPPING);
+                }
+            }
+            Region::fragmented(c.image_virtual, 1048576, &resolved[..count])
+                .map_err(|_| BAD_MAPPING)?
         };
         let stack_start = c.stack_bottom as u32;
-        let stack = make(stack_start, c.stack_top.checked_sub(stack_start)?)?;
-        let framebuffer = make(c.pixels as u32, 480 * 272 * 2)?;
-        let info = make(context as u32, core::mem::size_of::<QemuHandoff>() as u32)?;
-        let loader = make(c.loader_start, c.loader_size)?;
-        let loader_stack = make(c.loader_stack_start, c.loader_stack_size)?;
+        let stack = make(
+            stack_start,
+            c.stack_top.checked_sub(stack_start).ok_or(BAD_LAYOUT)?,
+        )
+        .ok_or(BAD_LAYOUT)?;
+        let framebuffer = make(c.pixels as u32, 480 * 272 * 2).ok_or(BAD_LAYOUT)?;
+        let info =
+            make(context as u32, core::mem::size_of::<QemuHandoff>() as u32).ok_or(BAD_LAYOUT)?;
+        let loader = make(c.loader_start, c.loader_size).ok_or(BAD_LAYOUT)?;
+        let loader_stack = make(c.loader_stack_start, c.loader_stack_size).ok_or(BAD_LAYOUT)?;
         let table = if c.table_size == 0 {
             loader // Protected ranges are allowed to overlap one another.
         } else {
-            make(c.table_start, c.table_size)?
+            make(c.table_start, c.table_size).ok_or(BAD_LAYOUT)?
         };
         let protected = [loader, loader_stack, table];
         let plan = HandoffLayout {
@@ -150,9 +210,12 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
             minimum_context: core::mem::size_of::<QemuHandoff>() as u32,
             protected: &protected,
         };
-        plan.validate().ok()
+        plan.validate().map(|_| ()).map_err(|_| BAD_LAYOUT)
     })();
-    u32::from(result.is_some())
+    match result {
+        Ok(()) => 1,
+        Err(code) => code,
+    }
 }
 
 /// QEMU-only entry point; semihosting reports success without returning.

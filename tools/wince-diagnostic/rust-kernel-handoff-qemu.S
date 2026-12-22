@@ -31,7 +31,11 @@ _start:
     str r1, [r0, #0]
     ldr r1, =reference
     str r1, [r0, #4]
+#ifdef AXIA_HANDOFF_BAD_PLAN
+    ldr r1, =pixels             /* Stack conflicts with the framebuffer. */
+#else
     ldr r1, =payload_stack_bottom
+#endif
     str r1, [r0, #8]
     ldr r2, =0x19a25c67
     str r2, [r1]
@@ -61,11 +65,7 @@ _start:
     add r2, r2, #0x40000000
 #endif
     str r2, [r0, #28]
-#ifdef AXIA_HANDOFF_BAD_PLAN
-    ldr r2, =pixels             /* Physical alias with the framebuffer. */
-#else
     ldr r2, =image
-#endif
     str r2, [r0, #32]
     ldr r2, =packed
     ldr r2, [r2, #4]
@@ -82,11 +82,7 @@ _start:
 #ifdef AXIA_HANDOFF_MMU
     ldr r2, =page_table
     str r2, [r0, #56]
-#ifdef AXIA_HANDOFF_FRAGMENTED
-    ldr r2, =(physical_spans_end - page_table)
-#else
-    ldr r2, =16384
-#endif
+    ldr r2, =(page_tables_end - page_table)
     str r2, [r0, #60]
 #else
     mov r2, #0
@@ -99,6 +95,12 @@ _start:
     ldr r3, [r2]
     str r3, [r2, #8]           /* Duplicate one declared physical page. */
 #endif
+#ifdef AXIA_HANDOFF_WRONG_MAPPING
+    ldr r3, [r2]
+    ldr r5, [r2, #8]
+    str r5, [r2]
+    str r3, [r2, #8]           /* Distinct pages, but declared out of order. */
+#endif
     str r2, [r0, #64]
     mov r2, #256
     str r2, [r0, #68]
@@ -109,6 +111,8 @@ _start:
 #endif
     mov r1, r4
     bl axia_qemu_validate_handoff
+    cmp r0, #2
+    beq bad_mapping
     cmp r0, #1
     bne bad_plan
     ldr r0, =context
@@ -125,6 +129,12 @@ _start:
 
 bad_plan:
     ldr r1, =bad_plan_message
+    mov r0, #4
+    svc #0x123456
+    b failed
+
+bad_mapping:
+    ldr r1, =bad_mapping_message
     mov r0, #4
     svc #0x123456
     b failed
@@ -177,10 +187,28 @@ setup_qemu_mmu:
     ldr r2, =0x09000c02
     str r2, [r0, r1, lsr #18]
 #endif
+#ifdef AXIA_HANDOFF_SPLIT
+    /* A separate TTBR1 table makes upper-half translation observable. */
+    ldr r5, =page_table_high
+    mov r6, r0
+    mov r7, #4096
+6:  ldr r8, [r6], #4
+    str r8, [r5], #4
+    subs r7, r7, #1
+    bne 6b
+#endif
     mov r1, #0
     dsb sy
-    mcr p15, 0, r1, c2, c0, 2  /* TTBCR: short descriptors, TTBR0 */
+#ifdef AXIA_HANDOFF_SPLIT
+    mov r1, #1                  /* N=1: low half TTBR0, high half TTBR1. */
+#endif
+    mcr p15, 0, r1, c2, c0, 2  /* TTBCR: short descriptors */
     mcr p15, 0, r0, c2, c0, 0
+#ifdef AXIA_HANDOFF_SPLIT
+    ldr r2, =page_table_high
+    mcr p15, 0, r2, c2, c0, 1
+#endif
+    mov r1, #0
     mov r2, #1                   /* Domain 0 client */
     mcr p15, 0, r2, c3, c0, 0
     mcr p15, 0, r1, c8, c7, 0  /* Invalidate unified TLB */
@@ -235,6 +263,7 @@ failed:
 .section .rodata,"a"
 .align 2
 bad_plan_message: .asciz "AXIA: handoff layout rejected\n"
+bad_mapping_message: .asciz "AXIA: handoff mapping rejected\n"
 .align 2
 packed:
 #ifdef AXIA_HANDOFF_INTERACTIVE
@@ -272,4 +301,9 @@ second_level: .space 1024
 physical_spans: .space 2048
 physical_spans_end:
 #endif
+#ifdef AXIA_HANDOFF_SPLIT
+.align 14
+page_table_high: .space 16384
+#endif
+page_tables_end:
 #endif

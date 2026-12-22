@@ -1,6 +1,7 @@
 //! Loading for the experimental AXKP probe format, not a device bootloader.
 #![no_std]
 
+pub mod armv7;
 pub mod handoff;
 
 #[cfg(test)]

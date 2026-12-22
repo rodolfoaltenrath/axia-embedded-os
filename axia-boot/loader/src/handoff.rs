@@ -34,6 +34,14 @@ impl PhysicalSpan {
         }
         Ok(Self { start, length })
     }
+
+    pub fn start(self) -> u32 {
+        self.start
+    }
+
+    pub fn length(self) -> u32 {
+        self.length
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
