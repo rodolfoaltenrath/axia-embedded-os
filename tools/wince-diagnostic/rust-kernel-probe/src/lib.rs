@@ -128,7 +128,6 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
         dacr = out(reg) dacr,
         options(nomem, nostack, preserves_flags),
     );
-    let mut resolved = [PhysicalSpan::new(0, 1).unwrap(); 256];
     const BAD_MAPPING: u32 = 2;
     const BAD_LAYOUT: u32 = 0;
     const BAD_PERMISSIONS: u32 = 3;
@@ -167,15 +166,6 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
                 context: access_context,
                 access,
             };
-            let count = regs
-                .collect_checked(
-                    c.image_virtual,
-                    1048576,
-                    &mut resolved,
-                    &mut read,
-                    check(Access::Execute),
-                )
-                .map_err(error_code)?;
             let stack_start = c.stack_bottom as u32;
             let stack_size = c.stack_top.checked_sub(stack_start).ok_or(BAD_LAYOUT)?;
             for (start, length, access) in [
@@ -194,15 +184,13 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
                 regs.verify_linear_checked(start, start, length, &mut read, check(access))
                     .map_err(error_code)?;
             }
-            if c.image_span_count == 0 {
-                if count != 1
-                    || resolved[0]
-                        != PhysicalSpan::new(c.image_physical, 1048576).map_err(|_| BAD_MAPPING)?
-                {
-                    return Err(BAD_MAPPING);
-                }
+            let image = if c.image_span_count == 0 {
+                Region::new(c.image_virtual, c.image_physical, 1048576).map_err(|_| BAD_MAPPING)?
             } else {
-                if c.image_spans.is_null() || c.image_span_count > 256 {
+                if c.image_spans.is_null()
+                    || c.image_spans as usize % core::mem::align_of::<PhysicalSpan>() != 0
+                    || c.image_span_count > 256
+                {
                     return Err(BAD_MAPPING);
                 }
                 let span_bytes = c.image_span_count * core::mem::size_of::<PhysicalSpan>() as u32;
@@ -215,12 +203,11 @@ pub unsafe extern "C" fn axia_qemu_validate_handoff(
                 )
                 .map_err(error_code)?;
                 let declared = slice::from_raw_parts(c.image_spans, c.image_span_count as usize);
-                if &resolved[..count] != declared {
-                    return Err(BAD_MAPPING);
-                }
-            }
-            Region::fragmented(c.image_virtual, 1048576, &resolved[..count])
-                .map_err(|_| BAD_MAPPING)?
+                Region::fragmented(c.image_virtual, 1048576, declared).map_err(|_| BAD_MAPPING)?
+            };
+            regs.verify_region_checked(&image, &mut read, check(Access::Execute))
+                .map_err(error_code)?;
+            image
         };
         let stack_start = c.stack_bottom as u32;
         let stack = make(

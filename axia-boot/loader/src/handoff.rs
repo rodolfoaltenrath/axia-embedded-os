@@ -111,11 +111,15 @@ impl<'a> Region<'a> {
         })
     }
 
-    fn spans(&self) -> &[PhysicalSpan] {
+    pub(crate) fn spans(&self) -> &[PhysicalSpan] {
         match &self.backing {
             Backing::Contiguous(span) => core::slice::from_ref(span),
             Backing::Fragmented(spans) => spans,
         }
+    }
+
+    pub(crate) fn virtual_start(&self) -> u32 {
+        self.virtual_start
     }
 
     fn aligned(&self, alignment: u32) -> bool {

@@ -4,7 +4,7 @@
 //! state, inspect cached TLB entries, or freeze page-table modifications.
 //! Only use results from a stable, independently authorized snapshot.
 
-use crate::handoff::PhysicalSpan;
+use crate::handoff::{PhysicalSpan, Region};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WalkError {
@@ -272,6 +272,25 @@ impl Registers {
                 return Err(WalkError::MappingMismatch);
             }
             offset += (u64::from(length) - offset).min(u64::from(entry.bytes_remaining));
+        }
+        Ok(())
+    }
+
+    /// Verify a previously validated region against the page tables without
+    /// allocating an output list. Fragment boundaries need not coincide with
+    /// page boundaries or with the walker's coalescing. Region construction
+    /// rejects missing coverage and physical aliases within the declaration.
+    /// Ownership, stable tables and a consistent TLB remain the caller's duty.
+    pub fn verify_region_checked(
+        self,
+        region: &Region<'_>,
+        read: &mut impl FnMut(u32) -> Option<u32>,
+        check: AccessCheck,
+    ) -> Result<(), WalkError> {
+        let mut position = u64::from(region.virtual_start());
+        for span in region.spans() {
+            self.verify_linear_checked(position as u32, span.start(), span.length(), read, check)?;
+            position += u64::from(span.length());
         }
         Ok(())
     }
@@ -634,6 +653,59 @@ mod tests {
         );
         table.remove(&0x20004);
         assert_eq!(verify(&table, 0x4000_0ff0), Err(WalkError::ReadFailure));
+    }
+
+    #[test]
+    fn verifies_fragmented_region_independent_of_fragment_boundaries() {
+        let mut table = BTreeMap::new();
+        table.insert(0x10000 + 0x800 * 4, 0x20001);
+        for (index, address) in [0x4000_1000, 0x4000_0000, 0x4000_2000]
+            .into_iter()
+            .enumerate()
+        {
+            table.insert(0x20000 + index as u32 * 4, address | 0x7e);
+        }
+        // Start partway through the first page and split it again at an
+        // arbitrary byte. No output buffer is required.
+        let spans = [
+            PhysicalSpan::new(0x4000_1080, 0x400).unwrap(),
+            PhysicalSpan::new(0x4000_1480, 0xb80).unwrap(),
+            PhysicalSpan::new(0x4000_0000, 0x1000).unwrap(),
+            PhysicalSpan::new(0x4000_2000, 0x80).unwrap(),
+        ];
+        let region = Region::fragmented(0x8000_0080, 0x2000, &spans).unwrap();
+        let check = AccessCheck {
+            context: AccessContext { dacr: 1 },
+            access: Access::ReadWrite,
+        };
+        let verify = |table: &BTreeMap<_, _>| {
+            regs().verify_region_checked(&region, &mut |a| read(table, a), check)
+        };
+        assert_eq!(verify(&table), Ok(()));
+        table.insert(0x20004, 0x4000_307e);
+        assert_eq!(verify(&table), Err(WalkError::MappingMismatch));
+        table.insert(0x20004, 0x4000_025e); // AP=101, read-only.
+        assert_eq!(verify(&table), Err(WalkError::PermissionDenied));
+        table.remove(&0x20008);
+        table.insert(0x20004, 0x4000_007e);
+        assert_eq!(verify(&table), Err(WalkError::ReadFailure));
+    }
+
+    #[test]
+    fn verifies_declared_regions_at_the_top_of_address_space() {
+        let check = AccessCheck {
+            context: AccessContext { dacr: 1 },
+            access: Access::Read,
+        };
+        let spans = [
+            PhysicalSpan::new(u32::MAX - 1, 1).unwrap(),
+            PhysicalSpan::new(u32::MAX, 1).unwrap(),
+        ];
+        let region = Region::fragmented(u32::MAX - 1, 2, &spans).unwrap();
+        assert_eq!(
+            regs().verify_region_checked(&region, &mut |_| Some(0xfff0_1c0e), check),
+            Ok(())
+        );
     }
 
     #[test]
