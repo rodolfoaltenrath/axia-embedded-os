@@ -102,6 +102,54 @@ struct MemoryPlatform<'a> {
     pixels: &'a mut [u8],
     input: Option<Input>,
 }
+
+#[cfg(feature = "smoke")]
+fn fault_journal_smoke() {
+    use axia_kernel::fault_record::{journal, FaultRecord};
+    struct Memory([[u8; journal::RECORD_SIZE]; 2]);
+    impl journal::Slots for Memory {
+        type Error = Infallible;
+        fn read(
+            &mut self,
+            slot: usize,
+            out: &mut [u8; journal::RECORD_SIZE],
+        ) -> Result<(), Infallible> {
+            *out = self.0[slot];
+            Ok(())
+        }
+        fn write(
+            &mut self,
+            slot: usize,
+            data: &[u8; journal::RECORD_SIZE],
+        ) -> Result<(), Infallible> {
+            self.0[slot] = *data;
+            Ok(())
+        }
+        fn sync(&mut self) -> Result<(), Infallible> {
+            Ok(())
+        }
+    }
+    let mut storage = Memory([[0xff; journal::RECORD_SIZE]; 2]);
+    let fault = FaultRecord {
+        code: 7,
+        context: [1, 2, 3, 4],
+    };
+    journal::save(&mut storage, Some(fault)).unwrap();
+    journal::save(&mut storage, Some(fault)).unwrap();
+    if journal::load(&mut storage).unwrap().unwrap().record != Some(fault) {
+        panic!("fault journal load");
+    }
+    journal::clear(&mut storage).unwrap();
+    for slot in 0..2 {
+        let mut corrupt = Memory(storage.0);
+        corrupt.0[slot][20] ^= 1;
+        let checkpoint = journal::load(&mut corrupt).unwrap().unwrap();
+        if checkpoint.record.is_some() || !checkpoint.recovered {
+            panic!("fault journal clear");
+        }
+    }
+    write0(b"AXIA: fault journal OK\n\0");
+}
 impl Platform for MemoryPlatform<'_> {
     type PresentError = Infallible;
     fn poll_input(&mut self) -> Option<Input> {
@@ -193,6 +241,7 @@ extern "C" fn rust_main() -> ! {
     }
     #[cfg(feature = "smoke")]
     {
+        fault_journal_smoke();
         use axia_render::pitched::{copy_rgb565, Layout};
         let source = Layout {
             width: 3,

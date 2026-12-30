@@ -4,6 +4,8 @@
 //! format does not establish that memory is retained or that writes are atomic;
 //! callers own the publication order, reset behavior and policy for corruption.
 
+pub mod journal;
+
 pub const RECORD_SIZE: usize = 32;
 const MAGIC: [u8; 4] = *b"AXFD";
 const VERSION: u8 = 1;
