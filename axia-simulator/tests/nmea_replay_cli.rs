@@ -90,6 +90,50 @@ fn replay_interval_is_validated_before_opening_files_or_a_window() {
 }
 
 #[test]
+fn replay_latency_is_validated_before_opening_files_or_a_window() {
+    let directory = TestDirectory::new();
+    let missing = directory.0.join("missing.nmea");
+    let store = directory.0.join("store");
+    for latency in ["-1", "60001", "nan"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+            .arg("--trip-store")
+            .arg(&store)
+            .arg("--nmea-replay")
+            .arg(&missing)
+            .args(["--nmea-latency-ms", latency])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("atraso NMEA"));
+        assert!(!store.exists());
+    }
+    let result = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+        .args(["--nmea-latency-ms", "100"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("exige --nmea-replay"));
+    for latency in ["0", "60000"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+            .arg("--nmea-replay")
+            .arg(&missing)
+            .args(["--nmea-latency-ms", latency])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("atraso NMEA"));
+    }
+    let duplicate = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+        .arg("--nmea-replay")
+        .arg(&missing)
+        .args(["--nmea-latency-ms", "1", "--nmea-latency-ms", "2"])
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("mais de uma vez"));
+}
+
+#[test]
 fn inspect_reports_mixed_stream_without_opening_window_or_exposing_positions() {
     let directory = TestDirectory::new();
     let input = directory.0.join("recording.nmea");

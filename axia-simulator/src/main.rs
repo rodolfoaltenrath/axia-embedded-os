@@ -19,7 +19,7 @@ use axia_kernel::{
 use axia_render::Rect;
 use axia_telemetry::{
     aggregate::Timed,
-    arbitrate::{Selection, Selector},
+    arbitrate::{Error as SelectorError, Selection, Selector},
     trip::{storage, ResumePolicy, Trip, TripMetrics},
     validation::Bounds,
     Quality, Reading, Sample, Status, Telemetry,
@@ -90,6 +90,7 @@ impl ViewportPreview {
 struct Simulation {
     trip: Trip,
     replay: Option<nmea_replay::Replay>,
+    replay_latency_ms: u64,
     speed_sources: Selector<u16, 2>,
     last_speed_sources: [Option<Timed<Reading<u16>>>; 2],
     selected_speed_source: Option<usize>,
@@ -106,6 +107,7 @@ impl Simulation {
         Self {
             trip: Trip::new(3_000),
             replay: None,
+            replay_latency_ms: 0,
             speed_sources: Selector::new([3_000, 3_000]),
             last_speed_sources: [None; 2],
             selected_speed_source: None,
@@ -144,7 +146,9 @@ impl Simulation {
                 value: Reading::valid(speed),
                 captured_at_ms: elapsed_ms,
             }),
-            Some(replay) if advance_replay => replay.next_event().speed_update(elapsed_ms),
+            Some(replay) if advance_replay => replay
+                .next_event()
+                .speed_update(elapsed_ms, self.replay_latency_ms),
             Some(_) => None,
         };
         let primary = if self.speed_offline {
@@ -180,16 +184,18 @@ impl Simulation {
             if self.last_speed_sources[source] == Some(reading) {
                 continue;
             }
-            if self
+            match self
                 .speed_sources
                 .observe(source, reading, Some(elapsed_ms))
-                .is_ok()
             {
-                self.last_speed_sources[source] = Some(reading);
-            } else {
-                // Conflicting captures in the same millisecond, or a clock
-                // regression, must not preserve a previously valid selection.
-                accepted = false;
+                Ok(()) => self.last_speed_sources[source] = Some(reading),
+                // A delayed older capture cannot change the source or hide a
+                // newer backup; it also must not refresh the old reading.
+                Err(SelectorError::OldOrDuplicateCapture) => {}
+                Err(_) => {
+                    // Conflicts and clock failures must invalidate selection.
+                    accepted = false;
+                }
             }
         }
         if !accepted {
@@ -352,6 +358,30 @@ fn take_replay_interval(args: &mut Vec<String>, has_replay: bool) -> Result<u64,
     Ok(value)
 }
 
+fn take_replay_latency(args: &mut Vec<String>, has_replay: bool) -> Result<u64, &'static str> {
+    let Some(index) = args.iter().position(|arg| arg == "--nmea-latency-ms") else {
+        return Ok(0);
+    };
+    if !has_replay {
+        return Err("--nmea-latency-ms exige --nmea-replay");
+    }
+    if index + 1 >= args.len() {
+        return Err("--nmea-latency-ms exige um valor entre 0 e 60000");
+    }
+    args.remove(index);
+    let value: u64 = args
+        .remove(index)
+        .parse()
+        .map_err(|_| "atraso NMEA inválido")?;
+    if value > 60_000 {
+        return Err("atraso NMEA deve estar entre 0 e 60000 ms");
+    }
+    if args.iter().any(|arg| arg == "--nmea-latency-ms") {
+        return Err("--nmea-latency-ms informado mais de uma vez");
+    }
+    Ok(value)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args
@@ -425,6 +455,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let replay_interval = take_replay_interval(&mut args, replay_path.is_some())?;
+    let replay_latency = take_replay_latency(&mut args, replay_path.is_some())?;
     let appearance_path =
         if let Some(index) = args.iter().position(|arg| arg == "--appearance-store") {
             if index + 1 >= args.len() {
@@ -448,7 +479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if args.is_empty() {
         Rect::new(0, 0, 480, 272)
     } else {
-        return Err("uso: axia-simulator [--night] [--high-contrast] [--appearance-store diretório] [--trip-store diretório] [--touch-calibration arquivo] [--nmea-replay arquivo] [--nmea-interval-ms milissegundos] [x y largura altura]".into());
+        return Err("uso: axia-simulator [--night] [--high-contrast] [--appearance-store diretório] [--trip-store diretório] [--touch-calibration arquivo] [--nmea-replay arquivo] [--nmea-interval-ms milissegundos] [--nmea-latency-ms milissegundos] [x y largura altura]".into());
     };
     if viewport.x < 0
         || viewport.y < 0
@@ -472,6 +503,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     };
     let mut simulation = Simulation::new();
+    simulation.replay_latency_ms = replay_latency;
     simulation.replay = replay_path
         .as_deref()
         .map(nmea_replay::Replay::load)
@@ -1098,6 +1130,73 @@ mod tests {
         assert!(trip.elapsed_complete);
         simulation.sample_at(5_000, now);
         assert!(simulation.trip.snapshot().distance_mm > 0);
+    }
+
+    #[test]
+    fn replay_latency_keeps_capture_time_and_cannot_bridge_expiry() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let mut bytes = valid.to_vec();
+        bytes.extend_from_slice(valid);
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        simulation.replay_latency_ms = 2_500;
+        let now = Local::now();
+        let first = simulation.sample_with_capture_and_replay(4_000, now, true);
+        assert_eq!(first.data.speed, Reading::valid(41));
+        assert_eq!(first.captured_at_ms.speed, Some(1_500));
+        let before_expiry = simulation.sample_with_capture_and_replay(4_499, now, false);
+        assert_eq!(before_expiry.captured_at_ms.speed, Some(1_500));
+        let distance = simulation.trip.snapshot().distance_mm;
+        assert!(distance > 0);
+        let expired = simulation.sample_with_capture_and_replay(4_500, now, false);
+        assert_eq!(expired.data.speed.quality, Quality::Unavailable);
+        assert_eq!(expired.data.status, Status::Warning);
+        let recovered = simulation.sample_with_capture_and_replay(6_000, now, true);
+        assert_eq!(recovered.data.speed, Reading::valid(41));
+        assert_eq!(recovered.captured_at_ms.speed, Some(3_500));
+        assert_eq!(recovered.data.distance_tenths.quality, Quality::Stale);
+        assert_eq!(simulation.trip.snapshot().distance_mm, distance);
+    }
+
+    #[test]
+    fn replay_latency_before_epoch_or_at_expiry_never_invents_fresh_speed() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        for (time, latency) in [(0, 1), (4_000, 3_000), (4_000, 3_001)] {
+            let mut simulation = Simulation::new();
+            simulation.replay = Some(nmea_replay::Replay::from_bytes(valid.to_vec()));
+            simulation.replay_latency_ms = latency;
+            let sample = simulation.sample_with_capture_and_replay(time, Local::now(), true);
+            assert_eq!(
+                sample.data.speed.quality,
+                Quality::Unavailable,
+                "{time}, {latency}"
+            );
+            assert_eq!(sample.captured_at_ms.speed, None);
+            assert!(!simulation.trip.snapshot().started);
+        }
+    }
+
+    #[test]
+    fn delayed_primary_cannot_replace_newer_backup_until_a_newer_capture() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let mut bytes = valid.to_vec();
+        bytes.extend_from_slice(valid);
+        bytes.extend_from_slice(valid);
+        let mut simulation = Simulation::new();
+        simulation.replay = Some(nmea_replay::Replay::from_bytes(bytes));
+        simulation.replay_latency_ms = 2_500;
+        simulation.backup_enabled = true;
+        let now = Local::now();
+        let backup = simulation.sample_with_capture_and_replay(1_000, now, true);
+        assert_eq!(simulation.selected_speed_source, Some(1));
+        assert_eq!(backup.captured_at_ms.speed, Some(1_000));
+        let still_backup = simulation.sample_with_capture_and_replay(3_000, now, true);
+        assert_eq!(simulation.selected_speed_source, Some(1));
+        assert_eq!(still_backup.captured_at_ms.speed, Some(3_000));
+        let primary = simulation.sample_with_capture_and_replay(6_000, now, true);
+        assert_eq!(simulation.selected_speed_source, Some(0));
+        assert_eq!(primary.data.speed, Reading::valid(41));
+        assert_eq!(primary.captured_at_ms.speed, Some(3_500));
     }
 
     #[test]

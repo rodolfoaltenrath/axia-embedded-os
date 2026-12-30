@@ -140,7 +140,7 @@ pub enum Event {
 }
 impl Event {
     /// The replay's timestamps describe the simulation, never a GPS fix.
-    pub fn speed_update(self, simulated_ms: u64) -> Option<Timed<Reading<u16>>> {
+    pub fn speed_update(self, simulated_ms: u64, latency_ms: u64) -> Option<Timed<Reading<u16>>> {
         let event = match self {
             Self::Speed(reading) => nmea::ReceiverEvent::Speed {
                 reading,
@@ -151,7 +151,7 @@ impl Event {
             Self::Invalid(error) => nmea::ReceiverEvent::Rejected(error),
             Self::End => nmea::ReceiverEvent::InputLost,
         };
-        event.speed_update(Some(simulated_ms), simulated_ms)
+        event.speed_update(simulated_ms.checked_sub(latency_ms), simulated_ms)
     }
 }
 impl Replay {
