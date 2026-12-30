@@ -688,11 +688,111 @@ impl<'a> Framebuffer<'a> {
             }
         }
     }
+
+    /// Draw an inside circular border using integer pixel centers. Coverage is
+    /// the filled circle of radius `r` minus the circle of radius
+    /// `r - thickness`. Zero thickness or a negative radius draws nothing;
+    /// thickness greater than the radius fills the circle. Work is bounded by
+    /// the visible rows, including for extreme coordinates and radii.
+    pub fn stroke_circle(&mut self, cx: i32, cy: i32, r: i32, thickness: u32, color: Color) {
+        if r < 0 || thickness == 0 || self.clip.w == 0 || self.clip.h == 0 {
+            return;
+        }
+        let radius = i64::from(r);
+        let top = (i64::from(cy) - radius).max(i64::from(self.clip.y));
+        let bottom =
+            (i64::from(cy) + radius).min(i64::from(self.clip.y) + i64::from(self.clip.h) - 1);
+        let clip_left = i64::from(self.clip.x);
+        let clip_right = clip_left + i64::from(self.clip.w) - 1;
+        if i64::from(cx) + radius < clip_left || i64::from(cx) - radius > clip_right || top > bottom
+        {
+            return;
+        }
+        let outer_square = (radius as u64).pow(2);
+        let inner_radius = radius - i64::from(thickness);
+        for y in top..=bottom {
+            let dy = (y - i64::from(cy)).unsigned_abs();
+            let half = (outer_square - dy * dy).isqrt() as i64;
+            let left = (i64::from(cx) - half).max(clip_left);
+            let right = (i64::from(cx) + half).min(clip_right);
+            if left > right {
+                continue;
+            }
+            let inner = if inner_radius >= 0 && dy <= inner_radius as u64 {
+                let half = ((inner_radius as u64).pow(2) - dy * dy).isqrt() as i64;
+                Some((i64::from(cx) - half, i64::from(cx) + half))
+            } else {
+                None
+            };
+            let (cut_left, cut_right) = inner.unwrap_or((right + 1, right));
+            for (start, end) in [
+                (left, right.min(cut_left - 1)),
+                (left.max(cut_right + 1), right),
+            ] {
+                if start <= end {
+                    self.fill(
+                        Rect::new(start as i32, y as i32, (end - start + 1) as u32, 1),
+                        color,
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn circle_stroke_matches_geometry_and_preserves_padding() {
+        let centers = [i32::MIN, -3, 0, 4, 8, i32::MAX];
+        let radii = [-1, 0, 1, 4, 9, i32::MAX];
+        let thicknesses = [0, 1, 3, 9, u32::MAX];
+        for (format, bpp) in [(PixelFormat::Rgb565, 2), (PixelFormat::Xrgb8888, 4)] {
+            let stride = 9 * bpp + 3;
+            for &cx in &centers {
+                for &cy in &centers {
+                    for &r in &radii {
+                        for &thickness in &thicknesses {
+                            for clip in [
+                                Rect::new(0, 0, 9, 7),
+                                Rect::new(2, 1, 4, 5),
+                                Rect::new(20, 20, 1, 1),
+                            ] {
+                                let mut actual = [0xa5; (9 * 4 + 3) * 7];
+                                let mut expected = actual;
+                                let color = Color(217, 81, 23);
+                                let mut fb =
+                                    Framebuffer::new(&mut actual, 9, 7, stride, format).unwrap();
+                                fb.set_clip(clip);
+                                fb.stroke_circle(cx, cy, r, thickness, color);
+                                let mut reference =
+                                    Framebuffer::new(&mut expected, 9, 7, stride, format).unwrap();
+                                reference.set_clip(clip);
+                                for y in 0..7i32 {
+                                    for x in 0..9i32 {
+                                        let dx = i128::from(x) - i128::from(cx);
+                                        let dy = i128::from(y) - i128::from(cy);
+                                        let distance = dx * dx + dy * dy;
+                                        let inner = i128::from(r) - i128::from(thickness);
+                                        if r >= 0
+                                            && thickness > 0
+                                            && distance <= i128::from(r).pow(2)
+                                            && (inner < 0 || distance > inner * inner)
+                                        {
+                                            reference.pixel(x, y, color);
+                                        }
+                                    }
+                                }
+                                assert_eq!(actual, expected, "center ({cx},{cy}), radius {r}, thickness {thickness}, clip {clip:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn image_blit_converts_formats_and_preserves_clipping_and_padding() {
