@@ -35,6 +35,11 @@ AXIA_TEST_ELF="$work/kernel.elf" python3 -m unittest discover -s tools/wince-dia
     "$work/target/wince-diagnostic/axia-kernel-probe.axkp"
 python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" "$work/python-reference.axkp"
 cmp "$work/python-reference.axkp" "$work/target/wince-diagnostic/axia-kernel-probe.axkp"
+cargo run --locked -p axia-tools --bin axia-probe-header -- \
+    "$work/target/wince-diagnostic/axia-kernel-probe.axkp" "$work/rust-probe-info.h"
+python3 tools/wince-diagnostic/kernel-probe-header.py \
+    "$work/target/wince-diagnostic/axia-kernel-probe.axkp" "$work/python-probe-info.h"
+cmp "$work/rust-probe-info.h" "$work/python-probe-info.h"
 (
     cd "$work"
     clang --target=armv7-none-eabi -c "$root/tools/wince-diagnostic/privileged-stack-trampoline.S" -o trampoline.o

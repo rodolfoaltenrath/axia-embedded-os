@@ -33,14 +33,32 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
-/// Validate the entire image before copying it and applying its relocations.
-///
-/// `base` is the 32-bit address where `destination` will be mapped at
-/// execution, not necessarily its address in the current address space.
-/// On error the destination remains unchanged. AXKP supplies no authentication
-/// or executable-segment metadata; only trusted, independently checked probe
-/// images should be used. Nothing here transfers control to the image.
-pub fn load(packed: &[u8], destination: &mut [u8], base: u32) -> Result<LoadedImage, LoadError> {
+/// Structurally validated AXKP metadata and image bytes, borrowed from input.
+/// This does not authenticate the image or establish that it is executable.
+pub struct Image<'a> {
+    packed: &'a [u8],
+    image_offset: usize,
+    size: usize,
+    entry: u32,
+    count: usize,
+}
+
+impl<'a> Image<'a> {
+    pub fn entry(&self) -> u32 {
+        self.entry
+    }
+    pub fn bytes(&self) -> &'a [u8] {
+        &self.packed[self.image_offset..]
+    }
+    pub fn relocation_count(&self) -> usize {
+        self.count
+    }
+    pub fn relocation(&self, index: usize) -> Option<u32> {
+        (index < self.count).then(|| word(self.packed, HEADER_SIZE + index * 4))
+    }
+}
+
+fn parse(packed: &[u8], destination_size: Option<usize>) -> Result<Image<'_>, LoadError> {
     if packed.len() < HEADER_SIZE || &packed[..4] != b"AXKP" {
         return Err(LoadError::Header);
     }
@@ -51,7 +69,7 @@ pub fn load(packed: &[u8], destination: &mut [u8], base: u32) -> Result<LoadedIm
         return Err(LoadError::Size);
     }
     let image_offset = HEADER_SIZE + count * 4;
-    if packed.len() != image_offset + size || destination.len() < size {
+    if packed.len() != image_offset + size || destination_size.is_some_and(|n| n < size) {
         return Err(LoadError::Size);
     }
     let code = (entry & !1) as usize;
@@ -63,26 +81,60 @@ pub fn load(packed: &[u8], destination: &mut [u8], base: u32) -> Result<LoadedIm
     {
         return Err(LoadError::Entry);
     }
-    if base & 3 != 0 || base.checked_add((size - 1) as u32).is_none() {
-        return Err(LoadError::Address);
-    }
-    let entry_address = base.checked_add(entry).ok_or(LoadError::Address)?;
-    let image = &packed[image_offset..];
-    for i in 0..count {
-        let offset = word(packed, HEADER_SIZE + i * 4) as usize;
-        if offset & 3 != 0 || offset > size - 4 || word(image, offset) as usize >= size {
+    Ok(Image {
+        packed,
+        image_offset,
+        size,
+        entry,
+        count,
+    })
+}
+
+fn check_relocations(image: &Image<'_>) -> Result<(), LoadError> {
+    for i in 0..image.count {
+        let offset = word(image.packed, HEADER_SIZE + i * 4) as usize;
+        if offset & 3 != 0
+            || offset > image.size - 4
+            || word(image.bytes(), offset) as usize >= image.size
+        {
             return Err(LoadError::Relocation);
         }
         for previous in 0..i {
-            if word(packed, HEADER_SIZE + previous * 4) as usize == offset {
+            if word(image.packed, HEADER_SIZE + previous * 4) as usize == offset {
                 return Err(LoadError::Relocation);
             }
         }
     }
-    destination[..size].copy_from_slice(image);
-    for i in 0..count {
+    Ok(())
+}
+
+/// Validate a packed image without loading or relocating it.
+pub fn inspect(packed: &[u8]) -> Result<Image<'_>, LoadError> {
+    let image = parse(packed, None)?;
+    check_relocations(&image)?;
+    Ok(image)
+}
+
+/// Validate the entire image before copying it and applying its relocations.
+///
+/// `base` is the 32-bit address where `destination` will be mapped at
+/// execution, not necessarily its address in the current address space.
+/// On error the destination remains unchanged. AXKP supplies no authentication
+/// or executable-segment metadata; only trusted, independently checked probe
+/// images should be used. Nothing here transfers control to the image.
+pub fn load(packed: &[u8], destination: &mut [u8], base: u32) -> Result<LoadedImage, LoadError> {
+    let image = parse(packed, Some(destination.len()))?;
+    let size = image.size;
+    let entry = image.entry;
+    if base & 3 != 0 || base.checked_add((size - 1) as u32).is_none() {
+        return Err(LoadError::Address);
+    }
+    let entry_address = base.checked_add(entry).ok_or(LoadError::Address)?;
+    check_relocations(&image)?;
+    destination[..size].copy_from_slice(image.bytes());
+    for i in 0..image.count {
         let offset = word(packed, HEADER_SIZE + i * 4) as usize;
-        let value = base + word(image, offset);
+        let value = base + word(image.bytes(), offset);
         destination[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
     Ok(LoadedImage {
@@ -135,6 +187,31 @@ mod tests {
             assert_eq!(word(&destination, 8), base + 12);
             assert_eq!(word(&destination, 16), base + 28);
             assert_eq!(&destination[32..], &[0xa5; 8]);
+        }
+    }
+
+    #[test]
+    fn inspection_and_loading_agree_on_structure_and_relocations() {
+        let valid = fixture();
+        let inspected = inspect(&valid).unwrap();
+        assert_eq!(inspected.entry(), 4);
+        assert_eq!(inspected.bytes(), &valid[24..]);
+        assert_eq!(inspected.relocation_count(), 2);
+        assert_eq!(inspected.relocation(0), Some(8));
+        assert_eq!(inspected.relocation(1), Some(16));
+        assert_eq!(inspected.relocation(usize::MAX), None);
+        for offset in 0..valid.len() {
+            for byte in 0..=255u8 {
+                let mut modified = valid.clone();
+                modified[offset] = byte;
+                let inspected = inspect(&modified).map(|_| ());
+                let mut output = [0xa5; 32];
+                let loaded = load(&modified, &mut output, 0).map(|_| ());
+                assert_eq!(inspected, loaded, "offset {offset}, byte {byte}");
+                if loaded.is_err() {
+                    assert_eq!(output, [0xa5; 32]);
+                }
+            }
         }
     }
 

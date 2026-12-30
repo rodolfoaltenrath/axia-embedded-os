@@ -105,6 +105,13 @@ name = "axia-telemetry"
 version = "0.1.0"
 
 [[package]]
+name = "axia-tools"
+version = "0.1.0"
+dependencies = [
+ "axia-image-loader",
+]
+
+[[package]]
 name = "axia-ui"
 version = "0.1.0"
 dependencies = [
