@@ -234,6 +234,15 @@ impl Framer {
         self.len = 0;
     }
 
+    /// End a finite input stream. A partial sentence is rejected and discarded;
+    /// bytes received after this call start a new stream. This is not a
+    /// substitute for reporting transport loss to a live receiver.
+    pub fn finish(&mut self) -> Option<Error> {
+        let incomplete = self.len != 0;
+        self.reset();
+        incomplete.then_some(Error::Framing)
+    }
+
     /// Compatibility form for RMC-only consumers; other messages are reported
     /// as unsupported. Use `push_sentence` for a mixed stream.
     pub fn push(&mut self, byte: u8) -> Option<Result<Reading<u16>, Error>> {
@@ -490,6 +499,24 @@ mod tests {
         Quality,
     };
     use std::{format, string::String, vec::Vec};
+
+    #[test]
+    fn finish_reports_partial_frames_once_and_allows_a_new_stream() {
+        let mut framer = Framer::new();
+        assert_eq!(framer.finish(), None);
+        for &byte in b"$GPRMC,partial" {
+            assert_eq!(framer.push_sentence(byte), None);
+        }
+        assert_eq!(framer.finish(), Some(Error::Framing));
+        assert_eq!(framer.finish(), None);
+        let sentence = frame("GPGGA,123519");
+        let mut event = None;
+        for byte in sentence.bytes() {
+            event = framer.push_sentence(byte).or(event);
+        }
+        assert_eq!(event, Some(Ok(Sentence::Other)));
+        assert_eq!(framer.finish(), None);
+    }
 
     fn frame(payload: &str) -> String {
         let checksum = payload.bytes().fold(0, |sum, byte| sum ^ byte);

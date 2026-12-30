@@ -12,7 +12,8 @@ pub struct Replay {
 }
 
 /// Aggregate only; source sentences, positions and fix times are not retained
-/// in the report. Each entry is one file line, not necessarily a GPS sample.
+/// in the report. Each entry is a line or framing event, depending on the
+/// inspection mode, and is not necessarily a GPS sample.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Inspection {
     pub lines: u32,
@@ -32,56 +33,91 @@ impl Inspection {
     pub fn from_replay(mut replay: Replay) -> Self {
         let mut report = Self::default();
         loop {
-            match replay.next_event() {
-                Event::End => break,
-                Event::Speed(reading) => {
-                    report.lines += 1;
-                    if reading.quality == axia_telemetry::Quality::Valid {
-                        report.valid_speed += 1;
-                        report.min_speed_kmh = Some(
-                            report
-                                .min_speed_kmh
-                                .map_or(reading.value, |n| n.min(reading.value)),
-                        );
-                        report.max_speed_kmh = Some(
-                            report
-                                .max_speed_kmh
-                                .map_or(reading.value, |n| n.max(reading.value)),
-                        );
-                    } else {
-                        report.unavailable_speed += 1;
-                    }
-                }
-                Event::Other => {
-                    report.lines += 1;
-                    report.other += 1;
-                }
-                Event::Invalid(error) => {
-                    report.lines += 1;
-                    report.invalid += 1;
-                    match error {
-                        nmea::Error::Checksum => report.checksum_errors += 1,
-                        nmea::Error::Framing | nmea::Error::TooLong | nmea::Error::Interrupted => {
-                            report.framing_errors += 1
-                        }
-                        nmea::Error::Unsupported => report.unsupported += 1,
-                        nmea::Error::InvalidStatus
-                        | nmea::Error::InvalidFix
-                        | nmea::Error::InvalidSpeed => report.invalid_content += 1,
-                    }
-                }
+            let event = replay.next_event();
+            if event == Event::End {
+                break;
             }
+            report.record(event);
         }
         report
     }
 
+    /// Inspect the byte stream with the same bounded framer used by the
+    /// receiver. Noise outside a sentence is ignored; no byte timestamps or
+    /// transport-loss information can be inferred from a file.
+    pub fn from_stream(replay: Replay) -> Self {
+        let mut report = Self::default();
+        let mut framer = nmea::Framer::new();
+        for byte in replay.bytes {
+            if let Some(result) = framer.push_sentence(byte) {
+                report.record(match result {
+                    Ok(nmea::Sentence::Speed(reading)) => Event::Speed(reading),
+                    Ok(nmea::Sentence::Other) => Event::Other,
+                    Err(error) => Event::Invalid(error),
+                });
+            }
+        }
+        if let Some(error) = framer.finish() {
+            report.record(Event::Invalid(error));
+        }
+        report
+    }
+
+    fn record(&mut self, event: Event) {
+        match event {
+            Event::End => {}
+            Event::Speed(reading) => {
+                self.lines += 1;
+                if reading.quality == axia_telemetry::Quality::Valid {
+                    self.valid_speed += 1;
+                    self.min_speed_kmh = Some(
+                        self.min_speed_kmh
+                            .map_or(reading.value, |n| n.min(reading.value)),
+                    );
+                    self.max_speed_kmh = Some(
+                        self.max_speed_kmh
+                            .map_or(reading.value, |n| n.max(reading.value)),
+                    );
+                } else {
+                    self.unavailable_speed += 1;
+                }
+            }
+            Event::Other => {
+                self.lines += 1;
+                self.other += 1;
+            }
+            Event::Invalid(error) => {
+                self.lines += 1;
+                self.invalid += 1;
+                match error {
+                    nmea::Error::Checksum => self.checksum_errors += 1,
+                    nmea::Error::Framing | nmea::Error::TooLong | nmea::Error::Interrupted => {
+                        self.framing_errors += 1
+                    }
+                    nmea::Error::Unsupported => self.unsupported += 1,
+                    nmea::Error::InvalidStatus
+                    | nmea::Error::InvalidFix
+                    | nmea::Error::InvalidSpeed => self.invalid_content += 1,
+                }
+            }
+        }
+    }
+
     pub fn print(&self) {
-        println!("Linhas: {}", self.lines);
+        self.print_with_label("Linhas", "Linhas rejeitadas");
+    }
+
+    pub fn print_stream(&self) {
+        self.print_with_label("Eventos", "Ocorrencias rejeitadas");
+    }
+
+    fn print_with_label(&self, label: &str, rejected_label: &str) {
+        println!("{label}: {}", self.lines);
         println!("Velocidade valida: {}", self.valid_speed);
         println!("Velocidade indisponivel: {}", self.unavailable_speed);
         println!("Outras sentencas verificadas: {}", self.other);
         println!(
-            "Linhas rejeitadas: {} (checksum: {}, formato: {}, nao suportadas: {}, conteudo: {})",
+            "{rejected_label}: {} (checksum: {}, formato: {}, nao suportadas: {}, conteudo: {})",
             self.invalid,
             self.checksum_errors,
             self.framing_errors,

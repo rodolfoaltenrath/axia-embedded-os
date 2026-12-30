@@ -127,17 +127,57 @@ fn inspect_empty_and_invalid_inputs_are_explicit() {
     let directory = TestDirectory::new();
     let input = directory.0.join("empty.nmea");
     fs::write(&input, []).unwrap();
-    let run = |path: &std::path::Path| {
+    let run = |option: &str, path: &std::path::Path| {
         Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
-            .arg("--inspect-nmea")
+            .arg(option)
             .arg(path)
             .output()
             .unwrap()
     };
-    let empty = run(&input);
-    assert!(empty.status.success());
-    assert!(String::from_utf8_lossy(&empty.stdout).contains("Velocidade observada: indisponivel"));
-    assert!(!run(&directory.0).status.success());
+    for option in ["--inspect-nmea", "--inspect-nmea-stream"] {
+        let empty = run(option, &input);
+        assert!(empty.status.success());
+        assert!(
+            String::from_utf8_lossy(&empty.stdout).contains("Velocidade observada: indisponivel")
+        );
+        assert!(!run(option, &directory.0).status.success());
+    }
     fs::write(&input, vec![b'x'; 65_537]).unwrap();
-    assert!(!run(&input).status.success());
+    for option in ["--inspect-nmea", "--inspect-nmea-stream"] {
+        assert!(!run(option, &input).status.success());
+    }
+}
+
+#[test]
+fn inspect_raw_stream_resynchronizes_and_reports_incomplete_tail() {
+    let directory = TestDirectory::new();
+    let input = directory.0.join("serial.bin");
+    let mut content = b"noise\0$incomplete$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n$GPRMC,broken*00\r\n$".to_vec();
+    content.extend_from_slice(&[b'X'; 83]);
+    content.extend_from_slice(b"$GPRMC,partial");
+    fs::write(&input, &content).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+        .arg("--inspect-nmea-stream")
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = String::from_utf8(result.stdout).unwrap();
+    for text in [
+        "Eventos: 6",
+        "Velocidade valida: 1",
+        "Outras sentencas verificadas: 1",
+        "Ocorrencias rejeitadas: 4",
+        "checksum: 1, formato: 3",
+        "Velocidade observada: 41 a 41 km/h",
+    ] {
+        assert!(output.contains(text), "missing {text:?} in {output:?}");
+    }
+    assert!(!output.contains("4807.038"));
+    assert!(!output.contains("01131.000"));
+    assert_eq!(fs::read(&input).unwrap(), content);
 }
