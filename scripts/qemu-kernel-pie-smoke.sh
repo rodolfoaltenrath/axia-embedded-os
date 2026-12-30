@@ -13,6 +13,7 @@ else
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+rustc --edition 2021 -D warnings scripts/pack-kernel-probe.rs -o "$work/pack-kernel-probe"
 mkdir -p "$work/target/wince-diagnostic"
 reference=$work/target/wince-diagnostic/kernel-reference.rgb565
 if [[ -n ${AXIA_KERNEL_REFERENCE:-} ]]; then
@@ -27,9 +28,13 @@ else
 fi
 ld.lld -m armelf -pie --no-dynamic-linker -e axia_kernel_probe --gc-sections \
     "$library" -o "$work/kernel.elf"
+rustc --edition 2021 -D warnings --test scripts/pack-kernel-probe.rs -o "$work/pack-kernel-tests"
+AXIA_TEST_ELF="$work/kernel.elf" "$work/pack-kernel-tests"
 AXIA_TEST_ELF="$work/kernel.elf" python3 -m unittest discover -s tools/wince-diagnostic -p test_pack_kernel_probe.py
-python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
+"$work/pack-kernel-probe" "$work/kernel.elf" \
     "$work/target/wince-diagnostic/axia-kernel-probe.axkp"
+python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" "$work/python-reference.axkp"
+cmp "$work/python-reference.axkp" "$work/target/wince-diagnostic/axia-kernel-probe.axkp"
 (
     cd "$work"
     clang --target=armv7-none-eabi -c "$root/tools/wince-diagnostic/privileged-stack-trampoline.S" -o trampoline.o
@@ -57,7 +62,7 @@ python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
     python3 -c 'from pathlib import Path; p = Path("target/wince-diagnostic/kernel-reference.rgb565"); b = bytearray(p.read_bytes()); b[0] ^= 1; p.write_bytes(b)'
     ld.lld -m armelf -pie --no-dynamic-linker -e axia_qemu_handoff_entry --gc-sections \
         "$library" -o handoff.elf
-    python3 "$root/tools/wince-diagnostic/pack-kernel-probe.py" handoff.elf \
+    "$work/pack-kernel-probe" handoff.elf \
         target/wince-diagnostic/axia-handoff-probe.axkp
     build_handoff() {
         clang --target=armv7-none-eabi "$@" -c "$root/tools/wince-diagnostic/rust-kernel-handoff-qemu.S" -o handoff.o
@@ -139,7 +144,7 @@ python3 tools/wince-diagnostic/pack-kernel-probe.py "$work/kernel.elf" \
     fi
     ld.lld -m armelf -pie --no-dynamic-linker -e axia_qemu_interactive_entry --gc-sections \
         "$library" -o interactive.elf
-    python3 "$root/tools/wince-diagnostic/pack-kernel-probe.py" interactive.elf \
+    "$work/pack-kernel-probe" interactive.elf \
         target/wince-diagnostic/axia-interactive-probe.axkp
     build_handoff -DAXIA_HANDOFF_MMU=1 -DAXIA_HANDOFF_INTERACTIVE=1
     timeout 90s python3 "$root/scripts/qemu-kernel-handoff-interactive.py" test.elf "$work/reference-sequence"
