@@ -223,15 +223,29 @@ pub fn clear<S: Slots>(slots: &mut S) -> Result<Checkpoint, Error<S::Error>> {
 /// modifies or acknowledges the source. The platform must provide a stable
 /// snapshot, establish that it is the appropriate event to import, and only
 /// acknowledge the same retained record after success and while excluding
-/// concurrent publishers. There is no event identity or deduplication; retry
-/// can create additional generations. On I/O error, restore a known durable
-/// view before retrying, as for `save`. This synchronous function is for a
-/// safe service context, not an unbounded-I/O exception handler.
+/// concurrent publishers. If the newest checkpoint already matches, only
+/// missing or different copies are repaired. Identical payloads do not provide
+/// event identity: distinct events with identical data cannot be distinguished
+/// and do not advance the generation. Callers requiring an event history need
+/// a separate identity and journal. On I/O error, restore a known durable view
+/// before retrying, as for `save`. This synchronous function is for a safe
+/// service context, not an unbounded-I/O exception handler.
 pub fn import_retained<S: Slots>(
     slots: &mut S,
     retained: &[u8; super::RECORD_SIZE],
 ) -> Result<Checkpoint, ImportError<S::Error>> {
     let record = FaultRecord::decode(retained).map_err(ImportError::Retained)?;
+    let entries = read_slots(slots).map_err(ImportError::Journal)?;
+    let selected = select(entries).map_err(ImportError::Journal)?;
+    if let Some((slot, checkpoint)) = selected {
+        if checkpoint.record == Some(record) {
+            if matches!(entries[1 - slot], Decoded::Valid { record: Some(other), .. } if other == record)
+            {
+                return Ok(checkpoint);
+            }
+            return save(slots, Some(record)).map_err(ImportError::Journal);
+        }
+    }
     save(slots, Some(record)).map_err(ImportError::Journal)?;
     save(slots, Some(record)).map_err(ImportError::Journal)
 }
@@ -444,6 +458,115 @@ mod tests {
         );
         assert_eq!(retained, unchanged);
         assert_eq!(slots.pending, [[0xff; RECORD_SIZE]; 2]);
+    }
+
+    #[test]
+    fn repeated_retained_import_repairs_only_missing_or_different_copies() {
+        struct Counted {
+            memory: Memory,
+            writes: usize,
+            syncs: usize,
+        }
+        impl Slots for Counted {
+            type Error = ();
+            fn read(&mut self, slot: usize, data: &mut [u8; RECORD_SIZE]) -> Result<(), ()> {
+                self.memory.read(slot, data)
+            }
+            fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> Result<(), ()> {
+                self.writes += 1;
+                self.memory.write(slot, data)
+            }
+            fn sync(&mut self) -> Result<(), ()> {
+                self.syncs += 1;
+                self.memory.sync()
+            }
+        }
+        let mut slots = Counted {
+            memory: Memory::new(),
+            writes: 0,
+            syncs: 0,
+        };
+        let retained = fault(99).encode();
+        let first = import_retained(&mut slots, &retained).unwrap();
+        assert_eq!((slots.writes, slots.syncs, first.generation), (2, 2, 2));
+        assert_eq!(import_retained(&mut slots, &retained), Ok(first));
+        assert_eq!((slots.writes, slots.syncs), (2, 2));
+
+        slots.memory.durable[0][20] ^= 1;
+        slots.memory.crash();
+        let repaired = import_retained(&mut slots, &retained).unwrap();
+        assert_eq!((slots.writes, slots.syncs, repaired.generation), (3, 3, 3));
+        assert!(repaired.redundant);
+        for slot in 0..2 {
+            let mut copy = Memory {
+                durable: slots.memory.durable,
+                pending: slots.memory.durable,
+                failure: Failure::None,
+            };
+            copy.durable[slot][20] ^= 1;
+            copy.crash();
+            assert_eq!(load(&mut copy).unwrap().unwrap().record, Some(fault(99)));
+        }
+
+        // A matching older slot must not conceal a different newest record.
+        save(&mut slots, Some(fault(8))).unwrap();
+        let before = slots.writes;
+        let result = import_retained(&mut slots, &retained).unwrap();
+        assert_eq!(slots.writes - before, 2);
+        assert_eq!(result.record, Some(fault(99)));
+        assert_eq!(import_retained(&mut slots, &retained).unwrap(), result);
+    }
+
+    #[test]
+    fn complete_retained_import_does_not_require_a_new_generation() {
+        let mut slots = Memory::new();
+        slots.durable[0] = encode(u64::MAX - 1, Some(fault(99)));
+        slots.durable[1] = encode(u64::MAX, Some(fault(99)));
+        slots.crash();
+        let checkpoint = import_retained(&mut slots, &fault(99).encode()).unwrap();
+        assert_eq!(checkpoint.generation, u64::MAX);
+        assert!(checkpoint.redundant);
+        slots.durable[0] = encode(u64::MAX - 1, Some(fault(1)));
+        slots.crash();
+        assert_eq!(
+            import_retained(&mut slots, &fault(99).encode()),
+            Err(ImportError::Journal(Error::GenerationExhausted))
+        );
+    }
+
+    #[test]
+    fn interrupted_repair_preserves_the_latest_record_and_can_retry() {
+        for failure in [
+            Failure::PartialWrite,
+            Failure::SyncBeforeCommit,
+            Failure::SyncAfterCommit,
+        ] {
+            let mut slots = Memory::new();
+            save(&mut slots, Some(fault(1))).unwrap();
+            save(&mut slots, Some(fault(99))).unwrap();
+            slots.failure = failure;
+            assert_eq!(
+                import_retained(&mut slots, &fault(99).encode()),
+                Err(ImportError::Journal(Error::Io(())))
+            );
+            slots.crash();
+            assert_eq!(load(&mut slots).unwrap().unwrap().record, Some(fault(99)));
+            assert!(
+                import_retained(&mut slots, &fault(99).encode())
+                    .unwrap()
+                    .redundant
+            );
+            for slot in 0..2 {
+                let mut copy = Memory {
+                    durable: slots.durable,
+                    pending: slots.durable,
+                    failure: Failure::None,
+                };
+                copy.durable[slot][20] ^= 1;
+                copy.crash();
+                assert_eq!(load(&mut copy).unwrap().unwrap().record, Some(fault(99)));
+            }
+        }
     }
 
     #[test]

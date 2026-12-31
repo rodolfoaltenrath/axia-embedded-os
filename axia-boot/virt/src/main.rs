@@ -201,7 +201,10 @@ fn fault_journal_smoke() {
         context: [1, 2, 3, 4],
     };
     let retained = fault.encode();
-    journal::import_retained(&mut storage, &retained).unwrap();
+    let imported = journal::import_retained(&mut storage, &retained).unwrap();
+    if journal::import_retained(&mut storage, &retained) != Ok(imported) {
+        panic!("fault journal duplicate import");
+    }
     if journal::load(&mut storage).unwrap().unwrap().record != Some(fault) {
         panic!("fault journal load");
     }

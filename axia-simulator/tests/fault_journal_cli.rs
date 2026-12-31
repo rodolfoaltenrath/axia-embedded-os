@@ -100,6 +100,14 @@ fn imports_valid_retained_fault_without_modifying_source() {
     assert!(output.contains("redundante: true"));
     assert_eq!(fs::read(&source).unwrap(), data);
     assert!(success(&run(&store, &["inspect"])).contains("código 23"));
+    let copies = ["fault-0.axfj", "fault-1.axfj"].map(|name| fs::read(store.join(name)).unwrap());
+    assert_eq!(
+        success(&run(&store, &["import", source.to_str().unwrap()])),
+        output
+    );
+    for (slot, original) in ["fault-0.axfj", "fault-1.axfj"].into_iter().zip(copies) {
+        assert_eq!(fs::read(store.join(slot)).unwrap(), original);
+    }
     for slot in ["fault-0.axfj", "fault-1.axfj"] {
         let path = store.join(slot);
         let saved = fs::read(&path).unwrap();
