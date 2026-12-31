@@ -104,6 +104,18 @@ struct MemoryPlatform<'a> {
 }
 
 #[cfg(feature = "smoke")]
+fn rgba_image_smoke() {
+    use axia_render::Color;
+    let source = [255, 0, 0, 128, 3, 5, 7, 255];
+    let mut pixels = [0u8; 8];
+    let mut fb = Framebuffer::new(&mut pixels, 2, 1, 8, PixelFormat::Xrgb8888).unwrap();
+    fb.fill(Rect::new(0, 0, 2, 1), Color(0, 0, 255));
+    fb.blit_rgba(0, 0, (2, 1), 8, &source).unwrap();
+    assert_eq!(pixels, [127, 0, 128, 0, 7, 5, 3, 0]);
+    write0(b"AXIA: RGBA image composition OK\n\0");
+}
+
+#[cfg(feature = "smoke")]
 fn nmea_speed_smoke() {
     use axia_telemetry::{
         aggregate::Update,
@@ -351,6 +363,7 @@ extern "C" fn rust_main() -> ! {
         }
         write0(b"AXIA: trip integration OK\n\0");
         nmea_speed_smoke();
+        rgba_image_smoke();
         // SAFETY: this test painted the dedicated stack before Rust and left
         // IRQ/FIQ masked for the whole single-core execution.
         unsafe { stack_probe::report(low, high, b"AXIA: ARMv7-A observed stack: \0") };

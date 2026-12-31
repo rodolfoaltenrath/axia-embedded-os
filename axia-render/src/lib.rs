@@ -512,6 +512,59 @@ impl<'a> Framebuffer<'a> {
         Ok(())
     }
 
+    /// Composite straight-alpha RGBA8888 bytes over the framebuffer. Source
+    /// pixels are in R, G, B, A byte order and `stride` is measured in bytes.
+    /// The complete source layout is validated before any destination write,
+    /// including when the image lies outside the clip. An empty image is a
+    /// no-op. File decoding and premultiplied-alpha input are not supported.
+    pub fn blit_rgba(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: (u32, u32),
+        stride: usize,
+        source: &[u8],
+    ) -> Result<(), BlitError> {
+        let (width, height) = size;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let row_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(4))
+            .ok_or(BlitError::DimensionsOverflow)?;
+        if stride < row_bytes {
+            return Err(BlitError::InvalidStride);
+        }
+        let rows = usize::try_from(height - 1).map_err(|_| BlitError::DimensionsOverflow)?;
+        let needed = rows
+            .checked_mul(stride)
+            .and_then(|bytes| bytes.checked_add(row_bytes))
+            .ok_or(BlitError::DimensionsOverflow)?;
+        if source.len() < needed {
+            return Err(BlitError::BufferTooSmall);
+        }
+        let region = self.clip.intersect(Rect::new(x, y, width, height));
+        if region.w == 0 || region.h == 0 {
+            return Ok(());
+        }
+        let source_x = (i64::from(region.x) - i64::from(x)) as usize;
+        let source_y = (i64::from(region.y) - i64::from(y)) as usize;
+        for row in 0..region.h as usize {
+            let start = (source_y + row) * stride + source_x * 4;
+            let pixels = &source[start..start + region.w as usize * 4];
+            for (column, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                self.blend_pixel(
+                    region.x + column as i32,
+                    region.y + row as i32,
+                    Color(pixel[0], pixel[1], pixel[2]),
+                    pixel[3],
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Composite an 8-bit alpha mask (for example, an icon) at `(x, y)`.
     /// `stride` is measured in bytes. Validates the entire mask before any
     /// pixel is changed, including when the destination is clipped away.
@@ -743,6 +796,125 @@ impl<'a> Framebuffer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgba_image_composites_all_alpha_values_with_clipping_and_padding() {
+        extern crate std;
+        const WIDTH: usize = 256;
+        const HEIGHT: usize = 3;
+        const SOURCE_STRIDE: usize = WIDTH * 4 + 7;
+        let mut source = [0x93; SOURCE_STRIDE * (HEIGHT - 1) + WIDTH * 4];
+        for row in 0..HEIGHT {
+            for column in 0..WIDTH {
+                let offset = row * SOURCE_STRIDE + column * 4;
+                source[offset..offset + 4].copy_from_slice(&[
+                    column as u8,
+                    (row as u8).wrapping_mul(87),
+                    255 - column as u8,
+                    column as u8,
+                ]);
+            }
+        }
+        for format in [PixelFormat::Rgb565, PixelFormat::Xrgb8888] {
+            let bpp = match format {
+                PixelFormat::Rgb565 => 2,
+                PixelFormat::Xrgb8888 => 4,
+            };
+            let stride = WIDTH * bpp + 9;
+            for (x, y, clip) in [
+                (0, 0, Rect::new(0, 0, WIDTH as u32, HEIGHT as u32)),
+                (-10, -1, Rect::new(3, 0, 220, 2)),
+                (30, 1, Rect::new(20, 1, 190, 2)),
+                (
+                    i32::MAX,
+                    i32::MIN,
+                    Rect::new(0, 0, WIDTH as u32, HEIGHT as u32),
+                ),
+            ] {
+                let mut actual = std::vec![0xa5; stride * HEIGHT];
+                let mut reference = actual.clone();
+                {
+                    let mut fb =
+                        Framebuffer::new(&mut actual, WIDTH as u32, HEIGHT as u32, stride, format)
+                            .unwrap();
+                    fb.set_clip(clip);
+                    fb.blit_rgba(x, y, (WIDTH as u32, HEIGHT as u32), SOURCE_STRIDE, &source)
+                        .unwrap();
+                }
+                {
+                    let mut fb = Framebuffer::new(
+                        &mut reference,
+                        WIDTH as u32,
+                        HEIGHT as u32,
+                        stride,
+                        format,
+                    )
+                    .unwrap();
+                    fb.set_clip(clip);
+                    for row in 0..HEIGHT {
+                        for column in 0..WIDTH {
+                            let px = i64::from(x) + column as i64;
+                            let py = i64::from(y) + row as i64;
+                            if let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) {
+                                let offset = row * SOURCE_STRIDE + column * 4;
+                                fb.blend_pixel(
+                                    px,
+                                    py,
+                                    Color(source[offset], source[offset + 1], source[offset + 2]),
+                                    source[offset + 3],
+                                );
+                            }
+                        }
+                    }
+                }
+                assert_eq!(actual, reference);
+            }
+        }
+    }
+
+    #[test]
+    fn rgba_image_blends_known_colors_in_both_formats() {
+        let source = [255, 0, 0, 128, 70, 60, 50, 0, 3, 5, 7, 255];
+        for format in [PixelFormat::Rgb565, PixelFormat::Xrgb8888] {
+            let bpp = match format {
+                PixelFormat::Rgb565 => 2,
+                PixelFormat::Xrgb8888 => 4,
+            };
+            let mut data = [0u8; 12];
+            let mut fb = Framebuffer::new(&mut data, 3, 1, 3 * bpp, format).unwrap();
+            fb.fill(Rect::new(0, 0, 3, 1), Color(0, 0, 255));
+            fb.blit_rgba(0, 0, (3, 1), 12, &source).unwrap();
+            match format {
+                PixelFormat::Rgb565 => {
+                    assert_eq!(&data[..6], &[0x0f, 0x80, 0x1f, 0x00, 0x20, 0x00])
+                }
+                PixelFormat::Xrgb8888 => {
+                    assert_eq!(&data, &[127, 0, 128, 0, 255, 0, 0, 0, 7, 5, 3, 0])
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgba_image_rejects_invalid_layout_without_drawing() {
+        let mut data = [0x79; 24];
+        let before = data;
+        let mut fb = Framebuffer::new(&mut data, 3, 2, 12, PixelFormat::Xrgb8888).unwrap();
+        assert_eq!(
+            fb.blit_rgba(0, 0, (2, 2), 7, &[0; 16]),
+            Err(BlitError::InvalidStride)
+        );
+        assert_eq!(
+            fb.blit_rgba(0, 0, (2, 2), 8, &[0; 15]),
+            Err(BlitError::BufferTooSmall)
+        );
+        assert_eq!(
+            fb.blit_rgba(i32::MAX, i32::MAX, (1, 2), usize::MAX, &[0; 4]),
+            Err(BlitError::DimensionsOverflow)
+        );
+        assert_eq!(fb.blit_rgba(0, 0, (0, u32::MAX), 0, &[]), Ok(()));
+        assert_eq!(data, before);
+    }
 
     #[test]
     fn circle_stroke_matches_geometry_and_preserves_padding() {
