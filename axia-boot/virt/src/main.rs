@@ -104,6 +104,60 @@ struct MemoryPlatform<'a> {
 }
 
 #[cfg(feature = "smoke")]
+fn nmea_speed_smoke() {
+    use axia_telemetry::{
+        aggregate::Update,
+        nmea::speed_stream::SpeedStream,
+        sources::{SourceTimeouts, Sources},
+        trip::Trip,
+        Quality, Reading,
+    };
+
+    let mut stream = SpeedStream::new(100).unwrap();
+    let mut sources = Sources::new(SourceTimeouts::uniform([1_000]));
+    let mut trip = Trip::new(1_000);
+    let mut output = None;
+    for &byte in b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n" {
+        if let Some(event) = stream.push(byte, Some(100), Some(110), Some(90)).unwrap() {
+            output = Some(event);
+        }
+    }
+    sources
+        .observe(
+            0,
+            Update {
+                speed: output.unwrap().update,
+                ..Update::default()
+            },
+            Some(110),
+        )
+        .unwrap();
+    let snapshot = sources.evaluate(Some(110));
+    assert_eq!(snapshot.sample.data.speed, Reading::valid(41));
+    assert_eq!(snapshot.sample.captured_at_ms.speed, Some(90));
+    trip.observe_until(110, snapshot.sample.data.speed, snapshot.speed_deadline_ms)
+        .unwrap();
+    stream.push(b'$', Some(120), Some(120), None).unwrap();
+    let timeout = stream.expire(Some(220)).unwrap().unwrap();
+    sources
+        .observe(
+            0,
+            Update {
+                speed: timeout.update,
+                ..Update::default()
+            },
+            Some(220),
+        )
+        .unwrap();
+    let snapshot = sources.evaluate(Some(220));
+    trip.observe_until(220, snapshot.sample.data.speed, snapshot.speed_deadline_ms)
+        .unwrap();
+    assert_eq!(snapshot.sample.data.speed.quality, Quality::Unavailable);
+    assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+    write0(b"AXIA: NMEA speed stream OK\n\0");
+}
+
+#[cfg(feature = "smoke")]
 fn fault_journal_smoke() {
     use axia_kernel::fault_record::{journal, FaultRecord};
     struct Memory([[u8; journal::RECORD_SIZE]; 2]);
@@ -296,6 +350,7 @@ extern "C" fn rust_main() -> ! {
             panic!("trip integration");
         }
         write0(b"AXIA: trip integration OK\n\0");
+        nmea_speed_smoke();
         // SAFETY: this test painted the dedicated stack before Rust and left
         // IRQ/FIQ masked for the whole single-core execution.
         unsafe { stack_probe::report(low, high, b"AXIA: ARMv7-A observed stack: \0") };

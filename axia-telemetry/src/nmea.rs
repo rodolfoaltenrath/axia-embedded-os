@@ -8,6 +8,8 @@
 //! reporting and trustworthy acquisition timestamps.
 use crate::{aggregate::Timed, Quality, Reading};
 
+pub mod speed_stream;
+
 /// Maximum sentence length, including `$`, checksum and CRLF.
 pub const MAX_SENTENCE: usize = 82;
 
