@@ -852,7 +852,7 @@ fn wait_past(platform: &mut MemoryPlatform<'_>, instant_ms: u64) {
 fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
     use axia_telemetry::{
         aggregate::Update,
-        nmea::{Receiver, ReceiverEvent},
+        nmea::{speed_stream::SpeedStream, ReceiverEvent},
         sources::{SourceTimeouts, Sources},
         trip::Trip,
         Quality, Reading,
@@ -862,7 +862,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
     const NVIC_ENABLE: *mut u32 = 0xe000_e100 as *mut u32;
     const NVIC_DISABLE: *mut u32 = 0xe000_e180 as *mut u32;
     const NVIC_CLEAR: *mut u32 = 0xe000_e280 as *mut u32;
-    let mut receiver = Receiver::new(3_000).unwrap();
+    let mut receiver = SpeedStream::new(3_000).unwrap();
     let mut sources = Sources::new(SourceTimeouts::uniform([5_000]));
     let mut trip = Trip::new(5_000);
     let mut loop_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
@@ -881,6 +881,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
     let end = start.checked_add(20_000).expect("serial probe deadline");
     let mut stage = 0;
     let mut speed_captured = None;
+    let mut synthetic_measurement = None;
     NMEA_FORCE_PENDING.store(true, Ordering::Release);
     loop_kernel.drive_once_until(platform, None).unwrap();
     if !NMEA_FORCED_WAKE.load(Ordering::Acquire) {
@@ -888,16 +889,23 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
     }
     hprintln!("AXIA: NMEA serial ready");
     loop {
-        let now = platform.monotonic_ms().expect("serial probe clock");
+        // Sample the clock and queue under the same interrupt mask. In
+        // particular, an empty queue establishes a receipt watermark without
+        // racing an earlier byte still waiting in the interrupt handler.
+        let (now, queued) = cortex_m::interrupt::free(|cs| {
+            let now = platform.monotonic_ms().expect("serial probe clock");
+            let queued = NMEA_BYTES.borrow(cs).borrow_mut().pop();
+            (now, queued)
+        });
         if now >= end {
             panic!("NMEA serial probe timed out");
         }
-        let queued = cortex_m::interrupt::free(|cs| NMEA_BYTES.borrow(cs).borrow_mut().pop());
         if let Err(loss_report) = queued {
             if loss_report.discarded != 128 {
                 panic!("unexpected NMEA loss report");
             }
-            let loss = receiver.input_lost();
+            let loss = receiver.input_lost(Some(now)).expect("NMEA loss clock");
+            synthetic_measurement = None;
             if stage != 1 {
                 panic!("unexpected NMEA serial overrun");
             }
@@ -905,7 +913,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                 .observe(
                     0,
                     Update {
-                        speed: loss.speed_update(None, now),
+                        speed: loss.update,
                         ..Update::default()
                     },
                     Some(now),
@@ -934,29 +942,25 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
             let received = start
                 .checked_add(u64::from(offset))
                 .expect("NMEA receipt time");
+            if byte == b'$' {
+                // This test defines a synthetic fix time at the first byte;
+                // a real platform must establish the measurement separately.
+                synthetic_measurement = Some(received);
+            }
             receiver
-                .push(byte, Some(received))
+                .push(byte, Some(received), Some(now), synthetic_measurement)
                 .expect("NMEA receipt clock")
         } else {
             receiver.expire(Some(now)).expect("NMEA receipt clock")
         };
-        if let Some(event) = event {
-            match (stage, event) {
-                (
-                    0,
-                    ReceiverEvent::Speed {
-                        reading,
-                        first_byte_ms,
-                        ..
-                    },
-                ) if reading == Reading::valid(41) => {
-                    // Synthetic capture coincides with first-byte receipt; this
-                    // is not evidence of a real receiver's measurement age.
+        if let Some(output) = event {
+            match (stage, output.event) {
+                (0, ReceiverEvent::Speed { reading, .. }) if reading == Reading::valid(41) => {
                     sources
                         .observe(
                             0,
                             Update {
-                                speed: event.speed_update(Some(first_byte_ms), now),
+                                speed: output.update,
                                 ..Update::default()
                             },
                             Some(now),
@@ -999,19 +1003,14 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                     }
                     continue;
                 }
-                (
-                    2 | 5 | 7,
-                    ReceiverEvent::Speed {
-                        reading,
-                        first_byte_ms,
-                        ..
-                    },
-                ) if reading == Reading::valid(41) => {
+                (2 | 5 | 7, ReceiverEvent::Speed { reading, .. })
+                    if reading == Reading::valid(41) =>
+                {
                     sources
                         .observe(
                             0,
                             Update {
-                                speed: event.speed_update(Some(first_byte_ms), now),
+                                speed: output.update,
                                 ..Update::default()
                             },
                             Some(now),
@@ -1064,7 +1063,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         .observe(
                             0,
                             Update {
-                                speed: event.speed_update(None, now),
+                                speed: output.update,
                                 ..Update::default()
                             },
                             Some(now),
@@ -1090,7 +1089,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         .observe(
                             0,
                             Update {
-                                speed: event.speed_update(None, now),
+                                speed: output.update,
                                 ..Update::default()
                             },
                             Some(now),
@@ -1115,7 +1114,7 @@ fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
                         .observe(
                             0,
                             Update {
-                                speed: event.speed_update(None, now),
+                                speed: output.update,
                                 ..Update::default()
                             },
                             Some(now),
