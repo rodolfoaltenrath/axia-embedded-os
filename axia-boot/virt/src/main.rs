@@ -208,7 +208,10 @@ fn fault_journal_smoke() {
     if journal::load(&mut storage).unwrap().unwrap().record != Some(fault) {
         panic!("fault journal load");
     }
-    journal::clear(&mut storage).unwrap();
+    let cleared = journal::clear(&mut storage).unwrap();
+    if journal::clear(&mut storage) != Ok(cleared) {
+        panic!("fault journal duplicate clear");
+    }
     for slot in 0..2 {
         let mut corrupt = Memory(storage.0);
         corrupt.0[slot][20] ^= 1;

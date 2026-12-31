@@ -212,11 +212,41 @@ pub fn save<S: Slots>(
 
 /// Confirm a clear only after both slots have received synchronized clear
 /// markers. A failure leaves the result uncertain; restore a known durable
-/// view and re-read before retrying.
-/// Exclusive access is required through both commits.
+/// view and re-read before retrying. An already replicated clear is unchanged;
+/// a partially replicated clear needs only one further commit. Exclusive
+/// access and a known durable view are required throughout the operation.
 pub fn clear<S: Slots>(slots: &mut S) -> Result<Checkpoint, Error<S::Error>> {
-    save(slots, None)?;
-    save(slots, None)
+    ensure_replicated(slots, None)
+}
+
+// Establish the requested state in both slots, without confusing an older
+// matching slot with the newest state. Check generation capacity before the
+// first write so a known exhaustion cannot cause a partial change. I/O errors
+// may still leave uncertain writes and require recovery as documented by save.
+fn ensure_replicated<S: Slots>(
+    slots: &mut S,
+    record: Option<FaultRecord>,
+) -> Result<Checkpoint, Error<S::Error>> {
+    let entries = read_slots(slots)?;
+    let selected = select(entries)?;
+    let needed = match selected {
+        Some((slot, checkpoint)) if checkpoint.record == record => {
+            if matches!(entries[1 - slot], Decoded::Valid { record: other, .. } if other == record)
+            {
+                return Ok(checkpoint);
+            }
+            1
+        }
+        _ => 2,
+    };
+    let generation = selected.map_or(0, |(_, checkpoint)| checkpoint.generation);
+    generation
+        .checked_add(needed)
+        .ok_or(Error::GenerationExhausted)?;
+    if needed == 2 {
+        save(slots, record)?;
+    }
+    save(slots, record)
 }
 
 /// Copy a validated retained fatal record to both journal slots. This never
@@ -235,19 +265,7 @@ pub fn import_retained<S: Slots>(
     retained: &[u8; super::RECORD_SIZE],
 ) -> Result<Checkpoint, ImportError<S::Error>> {
     let record = FaultRecord::decode(retained).map_err(ImportError::Retained)?;
-    let entries = read_slots(slots).map_err(ImportError::Journal)?;
-    let selected = select(entries).map_err(ImportError::Journal)?;
-    if let Some((slot, checkpoint)) = selected {
-        if checkpoint.record == Some(record) {
-            if matches!(entries[1 - slot], Decoded::Valid { record: Some(other), .. } if other == record)
-            {
-                return Ok(checkpoint);
-            }
-            return save(slots, Some(record)).map_err(ImportError::Journal);
-        }
-    }
-    save(slots, Some(record)).map_err(ImportError::Journal)?;
-    save(slots, Some(record)).map_err(ImportError::Journal)
+    ensure_replicated(slots, Some(record)).map_err(ImportError::Journal)
 }
 
 #[cfg(test)]
@@ -406,6 +424,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clear_retries_only_the_missing_copy_and_preflights_generation_capacity() {
+        let mut slots = Memory::new();
+        save(&mut slots, Some(fault(1))).unwrap();
+        save(&mut slots, Some(fault(2))).unwrap();
+        let first_clear = save(&mut slots, None).unwrap();
+        let complete = clear(&mut slots).unwrap();
+        assert_eq!(complete.generation, first_clear.generation + 1);
+        assert!(complete.redundant);
+        let original = slots.durable;
+        assert_eq!(clear(&mut slots), Ok(complete));
+        assert_eq!(slots.durable, original);
+
+        slots.durable[0][20] ^= 1;
+        slots.crash();
+        let repaired = clear(&mut slots).unwrap();
+        assert_eq!(repaired.generation, complete.generation + 1);
+        for index in 0..2 {
+            let mut copy = Memory {
+                durable: slots.durable,
+                pending: slots.durable,
+                failure: Failure::None,
+            };
+            copy.durable[index][20] ^= 1;
+            copy.crash();
+            assert_eq!(load(&mut copy).unwrap().unwrap().record, None);
+        }
+
+        slots.durable[0] = encode(u64::MAX - 1, Some(fault(1)));
+        slots.durable[1] = encode(u64::MAX - 2, Some(fault(2)));
+        slots.crash();
+        let before = slots.durable;
+        assert_eq!(clear(&mut slots), Err(Error::GenerationExhausted));
+        assert_eq!(slots.durable, before);
+        assert_eq!(slots.pending, before);
+        slots.durable[0] = encode(u64::MAX - 1, None);
+        slots.crash();
+        assert_eq!(clear(&mut slots).unwrap().generation, u64::MAX);
+        assert_eq!(clear(&mut slots).unwrap().generation, u64::MAX);
     }
 
     #[test]
@@ -575,12 +634,15 @@ mod tests {
         slots.durable[0] = encode(u64::MAX - 1, Some(fault(1)));
         slots.crash();
         let source = fault(99).encode();
+        let before = slots.durable;
         assert_eq!(
             import_retained(&mut slots, &source),
             Err(ImportError::Journal(Error::GenerationExhausted))
         );
         assert_eq!(source, fault(99).encode());
-        assert_eq!(load(&mut slots).unwrap().unwrap().record, Some(fault(99)));
+        assert_eq!(slots.durable, before);
+        assert_eq!(slots.pending, before);
+        assert_eq!(load(&mut slots).unwrap().unwrap().record, Some(fault(1)));
     }
 
     #[test]

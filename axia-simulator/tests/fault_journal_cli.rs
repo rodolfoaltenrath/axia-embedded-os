@@ -52,8 +52,14 @@ fn persists_recovers_and_replicates_clear_across_processes() {
     let recovered = success(&run(&dir.0, &["inspect"]));
     assert!(recovered.contains("código 17"));
     assert!(recovered.contains("recuperado: true"));
-    assert!(success(&run(&dir.0, &["clear"])).contains("limpo"));
+    let cleared = success(&run(&dir.0, &["clear"]));
+    assert!(cleared.contains("limpo"));
     let paths = [dir.0.join("fault-0.axfj"), second];
+    let copies = paths.each_ref().map(|path| fs::read(path).unwrap());
+    assert_eq!(success(&run(&dir.0, &["clear"])), cleared);
+    for (path, expected) in paths.iter().zip(copies) {
+        assert_eq!(fs::read(path).unwrap(), expected);
+    }
     for path in &paths {
         let saved = fs::read(path).unwrap();
         let mut corrupt = saved.clone();
