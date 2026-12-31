@@ -27,6 +27,7 @@ jobs:
       - run: rustfmt --edition 2021 --check scripts/qemu-legacy-boot-smoke.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-mps2-nmea-smoke.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-raspi-supervisor-smoke.rs
+      - run: rustfmt --edition 2021 --check scripts/qemu-raspi-soak.rs
       - run: rustfmt --edition 2021 --check scripts/qemu-clock-fault-storage.rs
       - run: rustfmt --edition 2021 --check scripts/memory-budget.rs
       - run: rustfmt --edition 2021 --check scripts/b000ff.rs
@@ -144,7 +145,9 @@ jobs:
       - run: timeout 90s /tmp/axia-supervisor-smoke target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: timeout 90s python3 scripts/qemu-raspi-recovery-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
       - run: timeout 90s python3 scripts/qemu-raspi-recovery-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display --stall
-      - run: timeout 90s python3 scripts/qemu-raspi-soak.py target/armv6-none-eabi/release/axia-qemu-raspi-display --duration 20
+      - run: rustc --edition 2021 -D warnings scripts/qemu-raspi-soak.rs -o /tmp/axia-soak
+      - run: rustc --edition 2021 -D warnings --test scripts/qemu-raspi-soak.rs -o /tmp/axia-soak-tests && /tmp/axia-soak-tests
+      - run: timeout 90s /tmp/axia-soak target/armv6-none-eabi/release/axia-qemu-raspi-display --duration 20
       - run: cargo build --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi --release
       - run: cargo clippy --locked -Z build-std=core -p axia-boot-armv6 --features qemu-display-storage --bin axia-qemu-raspi-display --target armv6-none-eabi -- -D warnings
       - run: timeout 120s python3 scripts/qemu-raspi-persistent-smoke.py target/armv6-none-eabi/release/axia-qemu-raspi-display
