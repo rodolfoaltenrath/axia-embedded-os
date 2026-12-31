@@ -7,7 +7,7 @@ use axia_telemetry::trip::storage::{Slots, RECORD_SIZE};
 
 pub struct FileSlots {
     directory: PathBuf,
-    appearance: bool,
+    kind: StoreKind,
     // Keep the OS lock alive until the backend is dropped. The lock file is
     // deliberately retained on disk so it cannot be replaced between users.
     lock: File,
@@ -20,26 +20,52 @@ pub struct FileSlots {
     dirty_files: [Option<File>; 2],
 }
 
+#[derive(Clone, Copy)]
+enum StoreKind {
+    Trip,
+    Appearance,
+    Fault,
+}
+
 impl FileSlots {
     pub fn open(directory: &Path) -> io::Result<Self> {
-        Self::open_kind(directory, false)
+        Self::open_kind(directory, StoreKind::Trip)
     }
 
     pub fn open_appearance(directory: &Path) -> io::Result<Self> {
-        Self::open_kind(directory, true)
+        Self::open_kind(directory, StoreKind::Appearance)
     }
 
-    fn open_kind(directory: &Path, appearance: bool) -> io::Result<Self> {
+    /// Flush existing files before the journal is read. A previous process may
+    /// have failed after writing but before confirming its sync; reopening and
+    /// merely reading page cache would not establish a durable view.
+    pub fn open_fault(directory: &Path) -> io::Result<Self> {
+        let slots = Self::open_kind(directory, StoreKind::Fault)?;
+        for slot in 0..2 {
+            let path = slots.path(slot)?;
+            Self::validate_slot(&path)?;
+            match Self::open_checked(&path, true, false) {
+                Ok(file) => file.sync_all()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        #[cfg(unix)]
+        File::open(directory)?.sync_all()?;
+        Ok(slots)
+    }
+
+    fn open_kind(directory: &Path, kind: StoreKind) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(directory.join(if appearance {
-                "appearance.lock"
-            } else {
-                "trip.lock"
+            .open(directory.join(match kind {
+                StoreKind::Trip => "trip.lock",
+                StoreKind::Appearance => "appearance.lock",
+                StoreKind::Fault => "fault.lock",
             }))?;
         lock.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => io::Error::new(
@@ -50,7 +76,7 @@ impl FileSlots {
         })?;
         Ok(Self {
             directory: directory.to_owned(),
-            appearance,
+            kind,
             lock,
             pending: None,
             dirty: [false; 2],
@@ -59,11 +85,13 @@ impl FileSlots {
     }
 
     fn path(&self, slot: usize) -> io::Result<PathBuf> {
-        match (self.appearance, slot) {
-            (false, 0) => Ok(self.directory.join("trip-0.axtr")),
-            (false, 1) => Ok(self.directory.join("trip-1.axtr")),
-            (true, 0) => Ok(self.directory.join("appearance-0.axap")),
-            (true, 1) => Ok(self.directory.join("appearance-1.axap")),
+        match (self.kind, slot) {
+            (StoreKind::Trip, 0) => Ok(self.directory.join("trip-0.axtr")),
+            (StoreKind::Trip, 1) => Ok(self.directory.join("trip-1.axtr")),
+            (StoreKind::Appearance, 0) => Ok(self.directory.join("appearance-0.axap")),
+            (StoreKind::Appearance, 1) => Ok(self.directory.join("appearance-1.axap")),
+            (StoreKind::Fault, 0) => Ok(self.directory.join("fault-0.axfj")),
+            (StoreKind::Fault, 1) => Ok(self.directory.join("fault-1.axfj")),
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid slot")),
         }
     }
@@ -266,22 +294,20 @@ impl Drop for FileSlots {
     }
 }
 
-impl Slots for FileSlots {
-    type Error = io::Error;
-
-    fn read(&mut self, slot: usize, data: &mut [u8; RECORD_SIZE]) -> io::Result<()> {
+impl FileSlots {
+    fn read_slot(&mut self, slot: usize, data: &mut [u8]) -> io::Result<()> {
         let path = self.path(slot)?;
         Self::validate_slot(&path)?;
         let mut file = match Self::open_checked(&path, false, false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                *data = [0xff; RECORD_SIZE];
+                data.fill(0xff);
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
         // A present but truncated file is corrupt, not a new empty slot.
-        let mut bytes = [0; RECORD_SIZE + 1];
+        let mut bytes = vec![0; data.len() + 1];
         let mut count = 0;
         while count < bytes.len() {
             let n = file.read(&mut bytes[count..])?;
@@ -290,17 +316,17 @@ impl Slots for FileSlots {
             }
             count += n;
         }
-        if count == RECORD_SIZE && !bytes[..RECORD_SIZE].iter().all(|&byte| byte == 0xff) {
-            data.copy_from_slice(&bytes[..RECORD_SIZE]);
+        if count == data.len() && !bytes[..data.len()].iter().all(|&byte| byte == 0xff) {
+            data.copy_from_slice(&bytes[..data.len()]);
         } else {
             // Only a missing file represents an empty slot on this backend.
             // A present erased-looking file is damaged evidence, not absence.
-            *data = [0; RECORD_SIZE];
+            data.fill(0);
         }
         Ok(())
     }
 
-    fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> io::Result<()> {
+    fn write_slot(&mut self, slot: usize, data: &[u8]) -> io::Result<()> {
         self.pending = None;
         let path = self.path(slot)?;
         // Check both slots before truncation: aliases break the isolation
@@ -323,7 +349,7 @@ impl Slots for FileSlots {
         Ok(())
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync_slots(&mut self) -> io::Result<()> {
         let file = self
             .pending
             .take()
@@ -345,6 +371,40 @@ impl Slots for FileSlots {
         self.dirty = [false; 2];
         self.dirty_files = [None, None];
         Ok(())
+    }
+}
+
+impl Slots for FileSlots {
+    type Error = io::Error;
+    fn read(&mut self, slot: usize, data: &mut [u8; RECORD_SIZE]) -> io::Result<()> {
+        self.read_slot(slot, data)
+    }
+    fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> io::Result<()> {
+        self.write_slot(slot, data)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_slots()
+    }
+}
+
+impl axia_kernel::fault_record::journal::Slots for FileSlots {
+    type Error = io::Error;
+    fn read(
+        &mut self,
+        slot: usize,
+        data: &mut [u8; axia_kernel::fault_record::journal::RECORD_SIZE],
+    ) -> io::Result<()> {
+        self.read_slot(slot, data)
+    }
+    fn write(
+        &mut self,
+        slot: usize,
+        data: &[u8; axia_kernel::fault_record::journal::RECORD_SIZE],
+    ) -> io::Result<()> {
+        self.write_slot(slot, data)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_slots()
     }
 }
 
@@ -385,6 +445,40 @@ mod tests {
         assert_eq!(recovered.appearance, preference);
     }
 
+    #[test]
+    fn fault_store_is_locked_and_independent_from_other_stores() {
+        use axia_kernel::fault_record::{journal, FaultRecord};
+        let directory = TestDirectory::new();
+        {
+            let mut trip = FileSlots::open(&directory.0).unwrap();
+            let mut appearance = FileSlots::open_appearance(&directory.0).unwrap();
+            let mut fault = FileSlots::open_fault(&directory.0).unwrap();
+            assert!(FileSlots::open_fault(&directory.0).is_err());
+            let record = FaultRecord {
+                code: 7,
+                context: [1, 2, 3, 4],
+            };
+            journal::save(&mut fault, Some(record)).unwrap();
+            journal::save(&mut fault, Some(record)).unwrap();
+            assert!(storage::load(&mut trip).unwrap().is_none());
+            assert!(axia_ui::appearance_store::load(&mut appearance)
+                .unwrap()
+                .is_none());
+        }
+        {
+            let mut fault = FileSlots::open_fault(&directory.0).unwrap();
+            assert_eq!(
+                journal::load(&mut fault)
+                    .unwrap()
+                    .unwrap()
+                    .record
+                    .unwrap()
+                    .code,
+                7
+            );
+        }
+    }
+
     struct TestDirectory(PathBuf);
     impl TestDirectory {
         fn new() -> Self {
@@ -399,7 +493,17 @@ mod tests {
     }
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            for name in ["trip-0.axtr", "trip-1.axtr", "trip.lock"] {
+            for name in [
+                "trip-0.axtr",
+                "trip-1.axtr",
+                "trip.lock",
+                "appearance-0.axap",
+                "appearance-1.axap",
+                "appearance.lock",
+                "fault-0.axfj",
+                "fault-1.axfj",
+                "fault.lock",
+            ] {
                 let _ = fs::remove_file(self.0.join(name));
             }
             let _ = fs::remove_dir(&self.0);

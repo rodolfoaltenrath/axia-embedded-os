@@ -382,8 +382,77 @@ fn take_replay_latency(args: &mut Vec<String>, has_replay: bool) -> Result<u64, 
     Ok(value)
 }
 
+/// Explicit host-only journal operations; no fatal handler or device driver.
+fn fault_journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use axia_kernel::fault_record::{journal, FaultRecord};
+    let usage = "uso: axia-simulator --fault-journal diretório inspect|clear|record [código contexto0 contexto1 contexto2 contexto3]";
+    if args.len() < 3 {
+        return Err(usage.into());
+    }
+    let record = match args[2].as_str() {
+        "inspect" | "clear" if args.len() == 3 => None,
+        "record" if args.len() == 8 => {
+            let mut values = [0u32; 5];
+            for (value, input) in values.iter_mut().zip(&args[3..]) {
+                *value = input
+                    .parse()
+                    .map_err(|_| "código e contexto devem ser inteiros u32 decimais")?;
+            }
+            Some(FaultRecord {
+                code: values[0],
+                context: [values[1], values[2], values[3], values[4]],
+            })
+        }
+        _ => return Err(usage.into()),
+    };
+    let mut store = FileSlots::open_fault(std::path::Path::new(&args[1]))?;
+    let checkpoint = match args[2].as_str() {
+        "inspect" => {
+            journal::load(&mut store).map_err(|error| format!("falha no diagnóstico: {error:?}"))?
+        }
+        "clear" => Some(
+            journal::clear(&mut store)
+                .map_err(|error| format!("limpeza não confirmada: {error:?}"))?,
+        ),
+        "record" => {
+            // Confirm redundancy before reporting success; failure is uncertain.
+            journal::save(&mut store, record)
+                .map_err(|error| format!("gravação não confirmada: {error:?}"))?;
+            Some(
+                journal::save(&mut store, record)
+                    .map_err(|error| format!("gravação não confirmada: {error:?}"))?,
+            )
+        }
+        _ => unreachable!(),
+    };
+    match checkpoint {
+        None => println!("Diagnóstico: vazio"),
+        Some(value) => {
+            match value.record {
+                None => println!("Diagnóstico: limpo"),
+                Some(fault) => println!(
+                    "Diagnóstico: código {}, contexto {} {} {} {}",
+                    fault.code,
+                    fault.context[0],
+                    fault.context[1],
+                    fault.context[2],
+                    fault.context[3]
+                ),
+            }
+            println!(
+                "Geração: {}; redundante: {}; recuperado: {}",
+                value.generation, value.redundant, value.recovered
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--fault-journal") {
+        return fault_journal_command(&args);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "--inspect-nmea-stream")
