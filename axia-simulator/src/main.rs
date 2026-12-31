@@ -385,12 +385,27 @@ fn take_replay_latency(args: &mut Vec<String>, has_replay: bool) -> Result<u64, 
 /// Explicit host-only journal operations; no fatal handler or device driver.
 fn fault_journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use axia_kernel::fault_record::{journal, FaultRecord};
-    let usage = "uso: axia-simulator --fault-journal diretório inspect|clear|record [código contexto0 contexto1 contexto2 contexto3]";
+    let usage = "uso: axia-simulator --fault-journal diretório inspect|clear|import arquivo|record código contexto0 contexto1 contexto2 contexto3";
     if args.len() < 3 {
         return Err(usage.into());
     }
+    let mut retained = None;
     let record = match args[2].as_str() {
         "inspect" | "clear" if args.len() == 3 => None,
+        "import" if args.len() == 4 => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            input_file::open(std::path::Path::new(&args[3]))?
+                .take((axia_kernel::fault_record::RECORD_SIZE + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            let bytes: [u8; axia_kernel::fault_record::RECORD_SIZE] = bytes
+                .try_into()
+                .map_err(|_| "diagnóstico retido deve conter exatamente 32 bytes")?;
+            FaultRecord::decode(&bytes)
+                .map_err(|error| format!("diagnóstico retido inválido: {error:?}"))?;
+            retained = Some(bytes);
+            None
+        }
         "record" if args.len() == 8 => {
             let mut values = [0u32; 5];
             for (value, input) in values.iter_mut().zip(&args[3..]) {
@@ -413,6 +428,10 @@ fn fault_journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         "clear" => Some(
             journal::clear(&mut store)
                 .map_err(|error| format!("limpeza não confirmada: {error:?}"))?,
+        ),
+        "import" => Some(
+            journal::import_retained(&mut store, retained.as_ref().expect("validated import"))
+                .map_err(|error| format!("importação não confirmada: {error:?}"))?,
         ),
         "record" => {
             // Confirm redundancy before reporting success; failure is uncertain.

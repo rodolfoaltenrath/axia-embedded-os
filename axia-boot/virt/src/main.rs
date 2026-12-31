@@ -134,8 +134,8 @@ fn fault_journal_smoke() {
         code: 7,
         context: [1, 2, 3, 4],
     };
-    journal::save(&mut storage, Some(fault)).unwrap();
-    journal::save(&mut storage, Some(fault)).unwrap();
+    let retained = fault.encode();
+    journal::import_retained(&mut storage, &retained).unwrap();
     if journal::load(&mut storage).unwrap().unwrap().record != Some(fault) {
         panic!("fault journal load");
     }

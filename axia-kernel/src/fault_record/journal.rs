@@ -35,6 +35,12 @@ pub enum Error<E> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportError<E> {
+    Retained(super::Error),
+    Journal(Error<E>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
     /// `None` is an explicit clear, not an empty or unreadable store.
     pub record: Option<FaultRecord>,
@@ -211,6 +217,23 @@ pub fn save<S: Slots>(
 pub fn clear<S: Slots>(slots: &mut S) -> Result<Checkpoint, Error<S::Error>> {
     save(slots, None)?;
     save(slots, None)
+}
+
+/// Copy a validated retained fatal record to both journal slots. This never
+/// modifies or acknowledges the source. The platform must provide a stable
+/// snapshot, establish that it is the appropriate event to import, and only
+/// acknowledge the same retained record after success and while excluding
+/// concurrent publishers. There is no event identity or deduplication; retry
+/// can create additional generations. On I/O error, restore a known durable
+/// view before retrying, as for `save`. This synchronous function is for a
+/// safe service context, not an unbounded-I/O exception handler.
+pub fn import_retained<S: Slots>(
+    slots: &mut S,
+    retained: &[u8; super::RECORD_SIZE],
+) -> Result<Checkpoint, ImportError<S::Error>> {
+    let record = FaultRecord::decode(retained).map_err(ImportError::Retained)?;
+    save(slots, Some(record)).map_err(ImportError::Journal)?;
+    save(slots, Some(record)).map_err(ImportError::Journal)
 }
 
 #[cfg(test)]
@@ -406,6 +429,115 @@ mod tests {
             assert_eq!(slots.pending, original);
             assert_eq!(slots.durable, original);
         }
+    }
+
+    #[test]
+    fn import_requires_a_valid_retained_record_before_any_storage_io() {
+        let mut slots = Memory::new();
+        slots.failure = Failure::Read(0);
+        let mut retained = fault(7).encode();
+        retained[12] ^= 1;
+        let unchanged = retained;
+        assert_eq!(
+            import_retained(&mut slots, &retained),
+            Err(ImportError::Retained(super::super::Error::Corrupt))
+        );
+        assert_eq!(retained, unchanged);
+        assert_eq!(slots.pending, [[0xff; RECORD_SIZE]; 2]);
+    }
+
+    #[test]
+    fn import_cannot_confirm_when_second_generation_is_exhausted() {
+        let mut slots = Memory::new();
+        slots.durable[0] = encode(u64::MAX - 1, Some(fault(1)));
+        slots.crash();
+        let source = fault(99).encode();
+        assert_eq!(
+            import_retained(&mut slots, &source),
+            Err(ImportError::Journal(Error::GenerationExhausted))
+        );
+        assert_eq!(source, fault(99).encode());
+        assert_eq!(load(&mut slots).unwrap().unwrap().record, Some(fault(99)));
+    }
+
+    #[test]
+    fn retained_import_is_replicated_and_failure_never_acknowledges_source() {
+        struct FailSecondSync {
+            slots: Memory,
+            syncs: usize,
+            commit: bool,
+        }
+        impl Slots for FailSecondSync {
+            type Error = ();
+            fn read(&mut self, slot: usize, out: &mut [u8; RECORD_SIZE]) -> Result<(), ()> {
+                self.slots.read(slot, out)
+            }
+            fn write(&mut self, slot: usize, data: &[u8; RECORD_SIZE]) -> Result<(), ()> {
+                self.slots.write(slot, data)
+            }
+            fn sync(&mut self) -> Result<(), ()> {
+                self.syncs += 1;
+                if self.syncs == 2 {
+                    if self.commit {
+                        self.slots.sync()?;
+                    }
+                    Err(())
+                } else {
+                    self.slots.sync()
+                }
+            }
+        }
+        let retained = fault(99).encode();
+        for commit in [false, true] {
+            let mut slots = Memory::new();
+            save(&mut slots, Some(fault(1))).unwrap();
+            save(&mut slots, Some(fault(2))).unwrap();
+            let mut backend = FailSecondSync {
+                slots,
+                syncs: 0,
+                commit,
+            };
+            assert_eq!(
+                import_retained(&mut backend, &retained),
+                Err(ImportError::Journal(Error::Io(())))
+            );
+            assert_eq!(retained, fault(99).encode());
+            backend.slots.crash();
+            assert_eq!(
+                load(&mut backend.slots).unwrap().unwrap().record,
+                Some(fault(99))
+            );
+            assert_eq!(
+                import_retained(&mut backend.slots, &retained)
+                    .unwrap()
+                    .record,
+                Some(fault(99))
+            );
+            for slot in 0..2 {
+                let mut copy = Memory {
+                    durable: backend.slots.durable,
+                    pending: backend.slots.durable,
+                    failure: Failure::None,
+                };
+                copy.durable[slot][20] ^= 1;
+                copy.crash();
+                assert_eq!(load(&mut copy).unwrap().unwrap().record, Some(fault(99)));
+            }
+        }
+        let mut first_fails = Memory::new();
+        save(&mut first_fails, Some(fault(1))).unwrap();
+        save(&mut first_fails, Some(fault(2))).unwrap();
+        first_fails.failure = Failure::PartialWrite;
+        assert_eq!(
+            import_retained(&mut first_fails, &retained),
+            Err(ImportError::Journal(Error::Io(())))
+        );
+        assert_eq!(retained, fault(99).encode());
+        first_fails.crash();
+        assert_eq!(
+            load(&mut first_fails).unwrap().unwrap().record,
+            Some(fault(2))
+        );
     }
 
     #[test]

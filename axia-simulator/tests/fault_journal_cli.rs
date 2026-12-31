@@ -81,3 +81,53 @@ fn refuses_invalid_arguments_and_does_not_overwrite_corrupt_evidence() {
         .success());
     assert_eq!(fs::read(first).unwrap(), b"damaged evidence");
 }
+
+#[test]
+fn imports_valid_retained_fault_without_modifying_source() {
+    use axia_kernel::fault_record::FaultRecord;
+    let dir = Directory::new();
+    let source = dir.0.join("retained.bin");
+    let store = dir.0.join("journal");
+    let data = FaultRecord {
+        code: 23,
+        context: [9, 8, 7, 6],
+    }
+    .encode();
+    fs::write(&source, data).unwrap();
+    let imported = run(&store, &["import", source.to_str().unwrap()]);
+    let output = success(&imported);
+    assert!(output.contains("código 23, contexto 9 8 7 6"));
+    assert!(output.contains("redundante: true"));
+    assert_eq!(fs::read(&source).unwrap(), data);
+    assert!(success(&run(&store, &["inspect"])).contains("código 23"));
+    for slot in ["fault-0.axfj", "fault-1.axfj"] {
+        let path = store.join(slot);
+        let saved = fs::read(&path).unwrap();
+        let mut damaged = saved.clone();
+        damaged[20] ^= 1;
+        fs::write(&path, damaged).unwrap();
+        assert!(success(&run(&store, &["inspect"])).contains("código 23"));
+        fs::write(path, saved).unwrap();
+    }
+    assert_eq!(fs::read(source).unwrap(), data);
+}
+
+#[test]
+fn rejects_invalid_import_before_opening_or_creating_the_store() {
+    use axia_kernel::fault_record::FaultRecord;
+    let dir = Directory::new();
+    let source = dir.0.join("retained.bin");
+    let store = dir.0.join("never-created");
+    let data = FaultRecord {
+        code: 23,
+        context: [9, 8, 7, 6],
+    }
+    .encode();
+    for invalid in [&data[..31], &[0; 32][..], &[0xff; 33][..]] {
+        fs::write(&source, invalid).unwrap();
+        let output = run(&store, &["import", source.to_str().unwrap()]);
+        assert!(!output.status.success());
+        assert!(!store.exists());
+        assert_eq!(fs::read(&source).unwrap(), invalid);
+    }
+}
