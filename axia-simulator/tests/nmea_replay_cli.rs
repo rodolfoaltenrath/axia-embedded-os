@@ -82,6 +82,90 @@ fn timed_replay_rejects_invalid_schedule_and_conflicting_options_before_opening_
 }
 
 #[test]
+fn timed_replay_runs_without_a_window_and_reports_expiry_and_trip_gap() {
+    let directory = TestDirectory::new();
+    let input = directory.0.join("timed.nmea");
+    let sentence = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+    let mut bytes = b"0 ".to_vec();
+    bytes.extend_from_slice(sentence);
+    bytes.extend_from_slice(b"1000 !loss\r\n2000 ");
+    bytes.extend_from_slice(sentence);
+    fs::write(&input, &bytes).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+        .arg("--run-timed-nmea")
+        .arg(&input)
+        .args(["--duration-ms", "5000", "--frame-ms", "1000"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("Quadros: 6; amostras: 6; entradas processadas: 3"));
+    assert!(report.contains("Velocidade válida em 4 amostras; indisponível em 2"));
+    assert!(report.contains("Última amostra: 5000 ms; velocidade: indisponível"));
+    assert!(
+        report.contains("Viagem iniciada: true; distância: 22777 mm; distância completa: false")
+    );
+    assert!(report.contains("Entradas pendentes: false"));
+    assert!(!report.contains("4807.038"));
+    assert_eq!(fs::read(&input).unwrap(), bytes);
+}
+
+#[test]
+fn headless_timed_replay_bounds_work_and_rejects_stale_buffered_recovery() {
+    let directory = TestDirectory::new();
+    let input = directory.0.join("timed.nmea");
+    let sentence = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+    let mut bytes = b"0 ".to_vec();
+    bytes.extend_from_slice(sentence);
+    bytes.extend_from_slice(b"0 !loss\r\n1 ");
+    bytes.extend_from_slice(sentence);
+    fs::write(&input, bytes).unwrap();
+    let run = |duration, frame| {
+        Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+            .arg("--run-timed-nmea")
+            .arg(&input)
+            .args(["--duration-ms", duration, "--frame-ms", frame])
+            .output()
+            .unwrap()
+    };
+    let output = run("3000", "1000");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("entradas processadas: 3"));
+    assert!(report.contains("Última amostra: 3000 ms; velocidade: indisponível"));
+    assert!(!run("100000", "1").status.success());
+    assert!(!run("1000", "0").status.success());
+}
+
+#[test]
+fn headless_report_identifies_the_time_of_the_last_sample() {
+    let directory = TestDirectory::new();
+    let input = directory.0.join("timed.nmea");
+    fs::write(
+        &input,
+        b"500 $GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+        .arg("--run-timed-nmea")
+        .arg(&input)
+        .args(["--duration-ms", "3600", "--frame-ms", "100"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("Última amostra: 3000 ms; velocidade: 41 km/h"));
+}
+
+#[test]
 fn replay_interval_is_validated_before_opening_files_or_a_window() {
     let directory = TestDirectory::new();
     let missing = directory.0.join("missing.nmea");

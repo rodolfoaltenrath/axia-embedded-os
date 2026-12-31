@@ -131,6 +131,12 @@ impl Simulation {
     fn has_replay(&self) -> bool {
         self.replay.is_some() || self.timed_replay.is_some()
     }
+    fn timed_replay_due(&self, now_ms: u64) -> bool {
+        self.timed_replay
+            .as_ref()
+            .and_then(|replay| replay.next_deadline())
+            .is_some_and(|deadline| deadline <= now_ms)
+    }
     #[cfg(test)]
     fn sample_at(&mut self, elapsed_ms: u64, now: chrono::DateTime<Local>) -> Telemetry {
         self.sample_at_with_replay(elapsed_ms, now, true)
@@ -482,8 +488,116 @@ fn fault_journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// Exercise the same replay and source-selection path with bounded virtual
+/// frames. This does not open a window, sleep, or represent real-time timing.
+fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let usage = "uso: axia-simulator --run-timed-nmea arquivo --duration-ms duração [--frame-ms período] [--nmea-latency-ms idade]";
+    if args.len() < 2 {
+        return Err(usage.into());
+    }
+    let mut options = args[2..].to_vec();
+    let duration_index = options
+        .iter()
+        .position(|arg| arg == "--duration-ms")
+        .ok_or(usage)?;
+    if duration_index + 1 >= options.len() {
+        return Err(usage.into());
+    }
+    options.remove(duration_index);
+    let duration: u64 = options
+        .remove(duration_index)
+        .parse()
+        .map_err(|_| "duração inválida")?;
+    let frame_ms = if let Some(index) = options.iter().position(|arg| arg == "--frame-ms") {
+        if index + 1 >= options.len() {
+            return Err(usage.into());
+        }
+        options.remove(index);
+        options
+            .remove(index)
+            .parse::<u64>()
+            .map_err(|_| "período de quadro inválido")?
+    } else {
+        34
+    };
+    if !(1..=1_000).contains(&frame_ms) {
+        return Err("período de quadro deve estar entre 1 e 1000 ms".into());
+    }
+    let frames = duration
+        .checked_div(frame_ms)
+        .and_then(|n| n.checked_add(1))
+        .filter(|&n| n <= 100_000)
+        .ok_or("cenário excede 100000 quadros")?;
+    let latency = take_replay_latency(&mut options, true)?;
+    if !options.is_empty() {
+        return Err(usage.into());
+    }
+    let replay = nmea_replay::TimedReplay::load(std::path::Path::new(&args[1]))?;
+    let mut simulation = Simulation::new();
+    simulation.timed_replay = Some(replay);
+    simulation.replay_latency_ms = latency;
+    let mut timers = Timers::<1>::new();
+    timers
+        .arm(0, 0, Some(1_000))
+        .map_err(|_| "temporizador inválido")?;
+    let clock = Local::now();
+    let mut events = 0u64;
+    let mut samples = 0u64;
+    let mut valid = 0u64;
+    let mut last_sample_ms = 0;
+    let mut last_speed = None;
+    for frame in 0..frames {
+        let now = frame * frame_ms;
+        let sample_due = timers
+            .poll(now)
+            .map_err(|_| "falha no temporizador virtual")?
+            .is_some();
+        let replay_due = simulation.timed_replay_due(now);
+        if replay_due {
+            events += 1;
+        }
+        if sample_due || replay_due {
+            let sample = simulation.sample_with_capture_and_replay(now, clock, replay_due);
+            samples += 1;
+            last_sample_ms = now;
+            if sample.data.speed.quality == Quality::Valid {
+                valid += 1;
+                last_speed = Some(sample.data.speed.value);
+            } else {
+                last_speed = None;
+            }
+        }
+    }
+    let trip = simulation.trip.snapshot();
+    println!("Quadros: {frames}; amostras: {samples}; entradas processadas: {events}");
+    println!(
+        "Velocidade válida em {valid} amostras; indisponível em {}",
+        samples - valid
+    );
+    match last_speed {
+        Some(speed) => println!("Última amostra: {last_sample_ms} ms; velocidade: {speed} km/h"),
+        None => println!("Última amostra: {last_sample_ms} ms; velocidade: indisponível"),
+    }
+    println!(
+        "Viagem iniciada: {}; distância: {} mm; distância completa: {}; tempo completo: {}",
+        trip.started, trip.distance_mm, trip.complete, trip.elapsed_complete
+    );
+    println!(
+        "Entradas pendentes: {}",
+        simulation
+            .timed_replay
+            .as_ref()
+            .and_then(|replay| replay.next_deadline())
+            .is_some()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--run-timed-nmea") {
+        return run_timed_nmea(&args);
+    }
     if args.first().is_some_and(|arg| arg == "--fault-journal") {
         return fault_journal_command(&args);
     }
@@ -847,11 +961,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => unreachable!(),
             }
         }
-        let timed_due = simulation
-            .timed_replay
-            .as_ref()
-            .and_then(|replay| replay.next_deadline())
-            .is_some_and(|deadline| deadline <= platform.now_ms());
+        let timed_due = simulation.timed_replay_due(platform.now_ms());
         if sample_due || replay_due || timed_due || refresh_requested {
             let captured_at = platform.now_ms();
             let sample = simulation.sample_with_capture_and_replay(
