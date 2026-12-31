@@ -834,6 +834,12 @@ extern "C" fn rust_main() -> ! {
     {
         panic!("watchdog did not latch");
     }
+    let mut delayed = Supervisor::new(0, [20, 5]).unwrap();
+    if delayed.take_permit(Some(25)) != Err(Fault::Expired { participant: 1 })
+        || delayed.next_deadline() != Err(Fault::Expired { participant: 1 })
+    {
+        panic!("watchdog earliest missed deadline");
+    }
     write0(b"AXIA: ARMv6 watchdog policy OK\n\0");
     let mut retry = axia_kernel::presentation::RetryDelay::new(100).unwrap();
     let mut retry_kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));

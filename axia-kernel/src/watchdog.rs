@@ -45,6 +45,9 @@ pub enum Status {
 /// Deadlines are exclusive: a report at the deadline is already too late.
 /// The initial timeout starts at `now_ms`; initialization does not count as
 /// progress. No permission can be obtained without a report from every task.
+/// If evaluation is delayed past multiple deadlines, the earliest deadline is
+/// reported; equal deadlines use the lowest participant index. This identifies
+/// the first missed deadline, not necessarily the underlying cause of failure.
 pub struct Supervisor<const N: usize> {
     timeout_ms: [u64; N],
     deadline_ms: [u64; N],
@@ -102,9 +105,11 @@ impl<const N: usize> Supervisor<N> {
                 match self
                     .deadline_ms
                     .iter()
-                    .position(|&deadline| now >= deadline)
+                    .enumerate()
+                    .filter(|&(_, &deadline)| now >= deadline)
+                    .min_by_key(|&(_, &deadline)| deadline)
                 {
-                    Some(participant) => Err(Fault::Expired { participant }),
+                    Some((participant, _)) => Err(Fault::Expired { participant }),
                     None => Ok(now),
                 }
             }
@@ -190,6 +195,39 @@ mod tests {
         );
         assert_eq!(s.fault(), Some(Fault::Expired { participant: 0 }));
         assert_eq!(s.next_deadline(), Err(Fault::Expired { participant: 0 }));
+    }
+
+    #[test]
+    fn delayed_evaluation_reports_the_earliest_missed_deadline() {
+        for (timeouts, expected) in [
+            ([30, 5, 20], 1),
+            ([5, 30, 20], 0),
+            ([20, 30, 5], 2),
+            ([8, 5, 5], 1),
+        ] {
+            let mut s = Supervisor::new(100, timeouts).unwrap();
+            assert_eq!(
+                s.status(Some(140)),
+                Err(Fault::Expired {
+                    participant: expected
+                })
+            );
+            assert_eq!(
+                s.report(0, Some(141)),
+                Err(Error::Fault(Fault::Expired {
+                    participant: expected
+                }))
+            );
+            assert_eq!(
+                s.next_deadline(),
+                Err(Fault::Expired {
+                    participant: expected
+                })
+            );
+        }
+        let mut s = Supervisor::new(0, [10, 15]).unwrap();
+        s.report(0, Some(9)).unwrap();
+        assert_eq!(s.status(Some(20)), Err(Fault::Expired { participant: 1 }));
     }
 
     #[test]
