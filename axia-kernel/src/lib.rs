@@ -517,6 +517,12 @@ impl Kernel {
     pub fn diagnostics(&self) -> Diagnostics {
         self.diagnostics
     }
+    /// Last telemetry processed by the dashboard, including local warning and
+    /// freshness changes. A failed presentation can leave the physical display
+    /// showing older content; this is not a presentation acknowledgement.
+    pub fn telemetry(&self) -> Telemetry {
+        self.dashboard.telemetry()
+    }
     /// Inspect a clock fault retained after an iteration failed to present.
     /// Reading it does not acknowledge it; a later successful iteration still
     /// reports the fault. `begin_clock_epoch` explicitly discards it as part
@@ -710,7 +716,9 @@ mod tests {
             fail: false,
         };
         let mut kernel = Kernel::new(Rect::new(10, 20, 400, 180));
+        assert_eq!(kernel.telemetry(), Telemetry::default());
         assert!(kernel.run_once(&mut platform).unwrap().presented);
+        assert_eq!(kernel.telemetry().speed, Reading::valid(10));
         assert_eq!(platform.last, Some(Rect::new(0, 0, 480, 272)));
         assert!(platform.display == platform.pixels);
 
@@ -719,6 +727,7 @@ mod tests {
         platform.sample = Some(Sample::uniform(data, Some(101)));
         platform.fail = true;
         assert_eq!(kernel.run_once(&mut platform), Err(()));
+        assert_eq!(kernel.telemetry().speed, Reading::valid(99));
         let failed = platform.last.unwrap();
         assert!(failed.w < 480 && failed.h < 272);
         assert!(platform.display != platform.pixels);

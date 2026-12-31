@@ -166,6 +166,44 @@ fn headless_report_identifies_the_time_of_the_last_sample() {
 }
 
 #[test]
+fn virtual_render_reports_kernel_expiry_between_samples() {
+    let directory = TestDirectory::new();
+    let input = directory.0.join("timed.nmea");
+    fs::write(
+        &input,
+        b"500 $GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n",
+    )
+    .unwrap();
+    let run = |duration: &str| {
+        Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+            .arg("--run-timed-nmea")
+            .arg(&input)
+            .args([
+                "--duration-ms",
+                duration,
+                "--frame-ms",
+                "100",
+                "--sample-ms",
+                "10000",
+                "--render",
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = run("5600");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("Última amostra: 500 ms; velocidade: 41 km/h"));
+    assert!(report.contains("Qualidade da velocidade no painel: desatualizada"));
+    assert!(report.contains("renderizações:"));
+    assert!(!run("500000").status.success());
+}
+
+#[test]
 fn replay_interval_is_validated_before_opening_files_or_a_window() {
     let directory = TestDirectory::new();
     let missing = directory.0.join("missing.nmea");

@@ -304,6 +304,11 @@ impl Dashboard {
     pub fn screen(&self) -> Screen {
         self.screen
     }
+    /// Last telemetry applied to the dashboard, including its quality flags.
+    /// This is UI state and does not prove the framebuffer was presented.
+    pub fn telemetry(&self) -> Telemetry {
+        self.data
+    }
     pub fn appearance(&self) -> Appearance {
         Appearance {
             theme: self.theme,

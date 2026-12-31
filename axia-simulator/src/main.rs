@@ -6,6 +6,7 @@ mod nmea_replay;
 mod persistence;
 mod platform;
 mod trip_store;
+mod virtual_platform;
 
 use appearance_persistence::AppearancePersistence;
 use axia_hal::{
@@ -31,6 +32,7 @@ use persistence::Persistence;
 use platform::{gesture_input, DesktopPlatform, FaultInjectingPresenter};
 use std::path::PathBuf;
 use trip_store::FileSlots;
+use virtual_platform::VirtualPlatform;
 
 enum PointerMap {
     Linear(TouchMapper),
@@ -491,7 +493,7 @@ fn fault_journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
 /// Exercise the same replay and source-selection path with bounded virtual
 /// frames. This does not open a window, sleep, or represent real-time timing.
 fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let usage = "uso: axia-simulator --run-timed-nmea arquivo --duration-ms duração [--frame-ms período] [--nmea-latency-ms idade]";
+    let usage = "uso: axia-simulator --run-timed-nmea arquivo --duration-ms duração [--frame-ms período] [--sample-ms período] [--nmea-latency-ms idade] [--render]";
     if args.len() < 2 {
         return Err(usage.into());
     }
@@ -523,11 +525,35 @@ fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if !(1..=1_000).contains(&frame_ms) {
         return Err("período de quadro deve estar entre 1 e 1000 ms".into());
     }
+    let sample_ms = if let Some(index) = options.iter().position(|arg| arg == "--sample-ms") {
+        if index + 1 >= options.len() {
+            return Err(usage.into());
+        }
+        options.remove(index);
+        options
+            .remove(index)
+            .parse::<u64>()
+            .map_err(|_| "período de amostra inválido")?
+    } else {
+        1_000
+    };
+    if !(1..=60_000).contains(&sample_ms) {
+        return Err("período de amostra deve estar entre 1 e 60000 ms".into());
+    }
+    let render = if let Some(index) = options.iter().position(|arg| arg == "--render") {
+        options.remove(index);
+        true
+    } else {
+        false
+    };
     let frames = duration
         .checked_div(frame_ms)
         .and_then(|n| n.checked_add(1))
         .filter(|&n| n <= 100_000)
         .ok_or("cenário excede 100000 quadros")?;
+    if render && frames > 5_000 {
+        return Err("renderização excede 5000 quadros".into());
+    }
     let latency = take_replay_latency(&mut options, true)?;
     if !options.is_empty() {
         return Err(usage.into());
@@ -538,7 +564,7 @@ fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     simulation.replay_latency_ms = latency;
     let mut timers = Timers::<1>::new();
     timers
-        .arm(0, 0, Some(1_000))
+        .arm(0, 0, Some(sample_ms))
         .map_err(|_| "temporizador inválido")?;
     let clock = Local::now();
     let mut events = 0u64;
@@ -546,6 +572,17 @@ fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut valid = 0u64;
     let mut last_sample_ms = 0;
     let mut last_speed = None;
+    let mut virtual_display = render.then(|| {
+        (
+            Kernel::new(Rect::new(
+                0,
+                0,
+                platform::WIDTH as u32,
+                platform::HEIGHT as u32,
+            )),
+            VirtualPlatform::new(),
+        )
+    });
     for frame in 0..frames {
         let now = frame * frame_ms;
         let sample_due = timers
@@ -558,6 +595,9 @@ fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         if sample_due || replay_due {
             let sample = simulation.sample_with_capture_and_replay(now, clock, replay_due);
+            if let Some((_, platform)) = &mut virtual_display {
+                platform.sample = Some(sample);
+            }
             samples += 1;
             last_sample_ms = now;
             if sample.data.speed.quality == Quality::Valid {
@@ -566,6 +606,12 @@ fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 last_speed = None;
             }
+        }
+        if let Some((kernel, platform)) = &mut virtual_display {
+            platform.now_ms = now;
+            kernel
+                .run_once(platform)
+                .expect("virtual presentation cannot fail");
         }
     }
     let trip = simulation.trip.snapshot();
@@ -590,6 +636,16 @@ fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|replay| replay.next_deadline())
             .is_some()
     );
+    if let Some((kernel, _)) = virtual_display {
+        let quality = match kernel.telemetry().speed.quality {
+            Quality::Valid => "válida",
+            Quality::Stale => "desatualizada",
+            Quality::Invalid => "inválida",
+            Quality::Unavailable => "indisponível",
+        };
+        let diagnostics = kernel.diagnostics();
+        println!("Qualidade da velocidade no painel: {quality}; renderizações: {}; apresentações em memória: {}", diagnostics.renders, diagnostics.presentations);
+    }
     Ok(())
 }
 
@@ -1780,6 +1836,43 @@ mod tests {
         let recovered = simulation.sample_with_capture_and_replay(2_000, now, true);
         assert_eq!(recovered.data.speed, Reading::valid(41));
         assert_eq!(recovered.data.distance_tenths.quality, Quality::Stale);
+    }
+
+    #[test]
+    fn virtual_framebuffer_renders_speed_expiry_without_another_sample() {
+        let mut simulation = Simulation::new();
+        simulation.timed_replay = Some(
+            nmea_replay::TimedReplay::parse(
+                b"500 $GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n"
+                    .to_vec(),
+            )
+            .unwrap(),
+        );
+        let mut platform = VirtualPlatform::new();
+        let mut kernel = Kernel::new(Rect::new(0, 0, 480, 272));
+        platform.now_ms = 500;
+        platform.sample = Some(simulation.sample_with_capture_and_replay(500, Local::now(), true));
+        assert!(kernel.run_once(&mut platform).unwrap().rendered);
+        assert_eq!(kernel.telemetry().speed, Reading::valid(41));
+        let speed_pixels = |pixels: &[u8]| -> Vec<u8> {
+            (102..185)
+                .flat_map(|y| {
+                    pixels[(y * 480 + 14) * 4..(y * 480 + 192) * 4]
+                        .iter()
+                        .copied()
+                })
+                .collect()
+        };
+        let before = speed_pixels(&platform.pixels);
+        platform.now_ms = 5_499;
+        assert!(!kernel.run_once(&mut platform).unwrap().received_telemetry);
+        assert_eq!(kernel.telemetry().speed.quality, Quality::Valid);
+        platform.now_ms = 5_500;
+        let iteration = kernel.run_once(&mut platform).unwrap();
+        assert!(!iteration.received_telemetry);
+        assert!(iteration.rendered);
+        assert_eq!(kernel.telemetry().speed.quality, Quality::Stale);
+        assert_ne!(speed_pixels(&platform.pixels), before);
     }
 
     #[test]
