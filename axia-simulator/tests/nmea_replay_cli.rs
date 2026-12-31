@@ -53,6 +53,35 @@ fn replay_requires_a_regular_file() {
 }
 
 #[test]
+fn timed_replay_rejects_invalid_schedule_and_conflicting_options_before_opening_store() {
+    let directory = TestDirectory::new();
+    let input = directory.0.join("timed.nmea");
+    let store = directory.0.join("store");
+    fs::write(&input, b"100 $x\r\n99 $y\r\n").unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+            .arg("--trip-store")
+            .arg(&store)
+            .arg("--nmea-timed-replay")
+            .arg(&input)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let invalid = run(&[]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("agenda NMEA inválida"));
+    assert!(!store.exists());
+    let interval = run(&["--nmea-interval-ms", "250"]);
+    assert!(!interval.status.success());
+    assert!(String::from_utf8_lossy(&interval.stderr).contains("exige --nmea-replay"));
+    let conflict = run(&["--nmea-replay", "missing"]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("apenas um modo"));
+    assert!(!store.exists());
+}
+
+#[test]
 fn replay_interval_is_validated_before_opening_files_or_a_window() {
     let directory = TestDirectory::new();
     let missing = directory.0.join("missing.nmea");

@@ -11,6 +11,93 @@ pub struct Replay {
     cursor: usize,
 }
 
+struct TimedLine {
+    at_ms: u64,
+    start: usize,
+    end: usize,
+}
+
+/// Prevalidated, bounded schedule. Times are milliseconds in the simulator's
+/// epoch, not proof of when any physical measurement occurred.
+pub struct TimedReplay {
+    bytes: Vec<u8>,
+    lines: Vec<TimedLine>,
+    cursor: usize,
+}
+
+impl TimedReplay {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        Self::parse(Replay::load(path)?.bytes)
+    }
+
+    pub(crate) fn parse(bytes: Vec<u8>) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "agenda NMEA inválida");
+        let mut lines: Vec<TimedLine> = Vec::new();
+        let mut start = 0;
+        while start < bytes.len() {
+            let end = start
+                + bytes[start..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .ok_or_else(invalid)?
+                + 1;
+            let line = &bytes[start..end];
+            if !line.ends_with(b"\r\n") {
+                return Err(invalid());
+            }
+            let separator = line.iter().position(|&b| b == b' ').ok_or_else(invalid)?;
+            let time = &line[..separator];
+            if time.is_empty() || !time.iter().all(u8::is_ascii_digit) || separator + 3 > line.len()
+            {
+                return Err(invalid());
+            }
+            let at_ms = std::str::from_utf8(time)
+                .map_err(|_| invalid())?
+                .parse::<u64>()
+                .map_err(|_| invalid())?;
+            if lines.last().is_some_and(|previous| at_ms < previous.at_ms) {
+                return Err(invalid());
+            }
+            lines.push(TimedLine {
+                at_ms,
+                start: start + separator + 1,
+                end,
+            });
+            start = end;
+        }
+        Ok(Self {
+            bytes,
+            lines,
+            cursor: 0,
+        })
+    }
+
+    /// At EOF no event is invented; the existing source deadline still applies.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.lines.get(self.cursor).map(|line| line.at_ms)
+    }
+
+    /// Consume at most one due item so a delayed host cannot block a frame.
+    pub fn next_due(&mut self, now: u64) -> Option<(Event, u64)> {
+        if self.next_deadline()? > now {
+            return None;
+        }
+        let line = self.lines.get(self.cursor)?;
+        self.cursor += 1;
+        let content = &self.bytes[line.start..line.end];
+        let event = if content == b"!loss\r\n" {
+            Event::End
+        } else {
+            match nmea::decode(content) {
+                Ok(nmea::Sentence::Speed(speed)) => Event::Speed(speed),
+                Ok(nmea::Sentence::Other) => Event::Other,
+                Err(error) => Event::Invalid(error),
+            }
+        };
+        Some((event, line.at_ms))
+    }
+}
+
 /// Aggregate only; source sentences, positions and fix times are not retained
 /// in the report. Each entry is a line or framing event, depending on the
 /// inspection mode, and is not necessarily a GPS sample.
@@ -141,17 +228,26 @@ pub enum Event {
 impl Event {
     /// The replay's timestamps describe the simulation, never a GPS fix.
     pub fn speed_update(self, simulated_ms: u64, latency_ms: u64) -> Option<Timed<Reading<u16>>> {
+        self.speed_update_at(simulated_ms, simulated_ms, latency_ms)
+    }
+    /// Preserve a scheduled receipt time even if processing occurs later.
+    pub fn speed_update_at(
+        self,
+        received_ms: u64,
+        observed_ms: u64,
+        latency_ms: u64,
+    ) -> Option<Timed<Reading<u16>>> {
         let event = match self {
             Self::Speed(reading) => nmea::ReceiverEvent::Speed {
                 reading,
-                first_byte_ms: simulated_ms,
-                last_byte_ms: simulated_ms,
+                first_byte_ms: received_ms,
+                last_byte_ms: received_ms,
             },
             Self::Other => nmea::ReceiverEvent::Other,
             Self::Invalid(error) => nmea::ReceiverEvent::Rejected(error),
             Self::End => nmea::ReceiverEvent::InputLost,
         };
-        event.speed_update(simulated_ms.checked_sub(latency_ms), simulated_ms)
+        event.speed_update(received_ms.checked_sub(latency_ms), observed_ms)
     }
 }
 impl Replay {
@@ -202,6 +298,54 @@ mod tests {
     fn frame(payload: &str) -> String {
         let checksum = payload.bytes().fold(0, |sum, byte| sum ^ byte);
         format!("${payload}*{checksum:02X}\r\n")
+    }
+
+    #[test]
+    fn timed_schedule_preserves_order_receipt_and_explicit_loss() {
+        let valid = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
+        let mut input = b"100 ".to_vec();
+        input.extend_from_slice(valid);
+        input.extend_from_slice(b"250 $GPRMC,broken*00\r\n300 !loss\r\n");
+        let mut replay = TimedReplay::parse(input).unwrap();
+        assert_eq!(replay.next_deadline(), Some(100));
+        assert_eq!(replay.next_due(99), None);
+        let (first, received) = replay.next_due(200).unwrap();
+        assert_eq!(received, 100);
+        assert_eq!(
+            first.speed_update_at(received, 200, 25),
+            Some(Timed {
+                value: Reading::valid(41),
+                captured_at_ms: 75
+            })
+        );
+        assert!(matches!(
+            replay.next_due(250),
+            Some((Event::Invalid(nmea::Error::Checksum), 250))
+        ));
+        assert_eq!(replay.next_due(300), Some((Event::End, 300)));
+        assert_eq!(replay.next_deadline(), None);
+        assert_eq!(replay.next_due(999), None);
+    }
+
+    #[test]
+    fn timed_schedule_rejects_bad_times_before_playback() {
+        for bytes in [
+            &b"x $broken\r\n"[..],
+            &b"-1 $broken\r\n"[..],
+            &b"18446744073709551616 $broken\r\n"[..],
+            &b"2 $x\r\n1 $y\r\n"[..],
+            &b"1 $x\n"[..],
+            &b"1 $x"[..],
+            &b"1$x\r\n"[..],
+        ] {
+            assert!(TimedReplay::parse(bytes.to_vec()).is_err(), "{bytes:?}");
+        }
+        let mut equal = TimedReplay::parse(b"5 $x\r\n5 $y\r\n".to_vec()).unwrap();
+        assert!(equal.next_due(5).is_some());
+        assert!(equal.next_due(5).is_some());
+        let mut empty = TimedReplay::parse(Vec::new()).unwrap();
+        assert_eq!(empty.next_deadline(), None);
+        assert_eq!(empty.next_due(0), None);
     }
 
     #[test]

@@ -24,7 +24,11 @@ impl Drop for TestDirectory {
 }
 
 fn rejects_before_opening_store(directory: &TestDirectory, input: &std::path::Path) {
-    for option in ["--touch-calibration", "--nmea-replay"] {
+    for option in [
+        "--touch-calibration",
+        "--nmea-replay",
+        "--nmea-timed-replay",
+    ] {
         let store = directory.0.join("store");
         let mut child = Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
             .arg("--trip-store")
