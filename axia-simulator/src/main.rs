@@ -20,7 +20,7 @@ use axia_kernel::{
 use axia_render::Rect;
 use axia_telemetry::{
     aggregate::Timed,
-    arbitrate::{Error as SelectorError, Selection, Selector},
+    arbitrate::{Error as SelectorError, Selection, Selector, SourceState},
     trip::{storage, ResumePolicy, Trip, TripMetrics},
     validation::Bounds,
     Quality, Reading, Sample, Status, Telemetry,
@@ -490,6 +490,21 @@ fn fault_journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+fn source_state_label(state: SourceState) -> &'static str {
+    match state {
+        SourceState::NeverObserved => "sem captura",
+        SourceState::InvalidatedByClock => "invalidada pelo relógio",
+        SourceState::NonValid(Quality::Stale) => "qualidade desatualizada",
+        SourceState::NonValid(Quality::Invalid) => "qualidade inválida",
+        SourceState::NonValid(Quality::Unavailable) => "qualidade indisponível",
+        SourceState::NonValid(Quality::Valid) => "qualidade válida",
+        SourceState::Expired => "expirada",
+        SourceState::BlockedByPublishedCapture => "captura antiga ou repetida",
+        SourceState::Eligible => "elegível",
+        SourceState::Selected => "selecionada",
+    }
+}
+
 /// Exercise the same replay and source-selection path with bounded virtual
 /// frames. This does not open a window, sleep, or represent real-time timing.
 fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -624,6 +639,19 @@ fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some(speed) => println!("Última amostra: {last_sample_ms} ms; velocidade: {speed} km/h"),
         None => println!("Última amostra: {last_sample_ms} ms; velocidade: indisponível"),
     }
+    let primary_state = simulation
+        .speed_sources
+        .source_state(0)
+        .expect("primary source exists");
+    let backup_state = simulation
+        .speed_sources
+        .source_state(1)
+        .expect("backup source exists");
+    println!(
+        "Fontes na última amostra ({last_sample_ms} ms): principal {}; reserva {}",
+        source_state_label(primary_state),
+        source_state_label(backup_state)
+    );
     println!(
         "Viagem iniciada: {}; distância: {} mm; distância completa: {}; tempo completo: {}",
         trip.started, trip.distance_mm, trip.complete, trip.elapsed_complete

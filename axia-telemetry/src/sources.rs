@@ -4,7 +4,7 @@
 //! synchronize access externally and wake the consumer on every update.
 use crate::{
     aggregate::{Clock, MergeResult, Timed, Update},
-    arbitrate::{Error, Selection, Selector},
+    arbitrate::{Error, Selection, Selector, SourceState},
     CaptureTimes, Quality, Reading, Sample, Status, Telemetry,
 };
 
@@ -67,6 +67,25 @@ pub struct SourceIndices {
     pub average_tenths: Option<usize>,
     pub clock: Option<usize>,
     pub status: Option<usize>,
+}
+
+/// Diagnostic state for every field from one source. These are cached
+/// observations, not evidence of a physical sensor or its accuracy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceStates {
+    pub speed: SourceState,
+    pub rpm: SourceState,
+    pub engine_temp: SourceState,
+    pub voltage_tenths: SourceState,
+    pub outside_temp: SourceState,
+    pub distance_tenths: SourceState,
+    pub elapsed_seconds: SourceState,
+    pub average_tenths: SourceState,
+    pub clock: SourceState,
+    pub status: SourceState,
+    /// An observed clock failure still has to be reported by `evaluate`.
+    /// Per-field eligibility cannot override that pending invalid snapshot.
+    pub pending_clock_error: bool,
 }
 
 /// Fields an application requires for its own health policy. These flags do
@@ -156,6 +175,25 @@ impl<const N: usize> Sources<N> {
             status: Selector::new(t.status),
             pending_clock_error: false,
         }
+    }
+
+    /// Inspect one source at the last observed time without changing state.
+    /// Evaluate after each update and at deadlines before using the result;
+    /// the states do not advance the clock or prove the age of a measurement.
+    pub fn source_states(&self, source: usize) -> Result<SourceStates, Error> {
+        Ok(SourceStates {
+            speed: self.speed.source_state(source)?,
+            rpm: self.rpm.source_state(source)?,
+            engine_temp: self.engine_temp.source_state(source)?,
+            voltage_tenths: self.voltage_tenths.source_state(source)?,
+            outside_temp: self.outside_temp.source_state(source)?,
+            distance_tenths: self.distance_tenths.source_state(source)?,
+            elapsed_seconds: self.elapsed_seconds.source_state(source)?,
+            average_tenths: self.average_tenths.source_state(source)?,
+            clock: self.clock.source_state(source)?,
+            status: self.status.source_state(source)?,
+            pending_clock_error: self.pending_clock_error,
+        })
     }
 
     /// Adopt a separately established clock epoch. All field captures,
@@ -405,6 +443,65 @@ mod tests {
             }),
             ..Update::default()
         }
+    }
+
+    #[test]
+    fn diagnostics_track_each_field_and_pending_clock_failure() {
+        let mut sources = Sources::new(SourceTimeouts::uniform([10, 100]));
+        assert_eq!(sources.source_states(2), Err(Error::InvalidSource));
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: speed(40, 10).speed,
+                    rpm: Some(Timed {
+                        value: Reading::valid(1000),
+                        captured_at_ms: 10,
+                    }),
+                    ..Update::default()
+                },
+                Some(10),
+            )
+            .unwrap();
+        sources.observe(1, speed(30, 11), Some(11)).unwrap();
+        sources.evaluate(Some(11));
+        let primary = sources.source_states(0).unwrap();
+        assert_eq!(primary.speed, SourceState::Selected);
+        assert_eq!(primary.rpm, SourceState::Selected);
+        assert_eq!(primary.clock, SourceState::NeverObserved);
+        assert_eq!(
+            sources.source_states(1).unwrap().speed,
+            SourceState::Eligible
+        );
+        sources.evaluate(Some(20));
+        assert_eq!(
+            sources.source_states(0).unwrap().speed,
+            SourceState::Expired
+        );
+        assert_eq!(
+            sources.source_states(1).unwrap().speed,
+            SourceState::Selected
+        );
+        sources.observe(0, Update::default(), None).unwrap();
+        assert!(sources.source_states(0).unwrap().pending_clock_error);
+        assert_eq!(
+            sources.source_states(1).unwrap().speed,
+            SourceState::InvalidatedByClock
+        );
+        sources.observe(1, speed(31, 21), Some(21)).unwrap();
+        let before_evaluation = sources.source_states(1).unwrap();
+        assert!(before_evaluation.pending_clock_error);
+        assert_eq!(before_evaluation.speed, SourceState::Eligible);
+        let unavailable = sources.evaluate(Some(21));
+        assert_eq!(unavailable.sample.data.speed.quality, Quality::Unavailable);
+        let after_evaluation = sources.source_states(1).unwrap();
+        assert!(!after_evaluation.pending_clock_error);
+        assert_eq!(after_evaluation.speed, SourceState::InvalidatedByClock);
+        sources.begin_clock_epoch();
+        assert_eq!(
+            sources.source_states(1).unwrap().speed,
+            SourceState::NeverObserved
+        );
     }
 
     #[test]

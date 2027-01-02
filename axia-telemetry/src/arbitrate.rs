@@ -28,6 +28,20 @@ pub enum Selection<T: Copy> {
     Unavailable,
 }
 
+/// Why a source is or is not eligible at the selector's last observed time.
+/// `Eligible` means the source meets the selection rules, but a higher-priority
+/// source may win. This does not establish sensor accuracy or actual freshness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceState {
+    NeverObserved,
+    InvalidatedByClock,
+    NonValid(Quality),
+    Expired,
+    BlockedByPublishedCapture,
+    Eligible,
+    Selected,
+}
+
 /// Bounded selector for a single field. Lower slot numbers have priority.
 /// A fallback must have a strictly newer capture than the last published value;
 /// otherwise it waits for another sample instead of moving time backwards.
@@ -116,6 +130,38 @@ impl<T: Copy + PartialEq, const N: usize> Selector<T, N> {
         Ok(())
     }
 
+    /// Inspect one slot without changing selection or advancing the clock.
+    /// Age uses the last clock observation, not the current wall time. Call
+    /// `select` after updates and at deadlines before relying on this state.
+    /// A clock failure invalidates retained captures until a newer update.
+    pub fn source_state(&self, source: usize) -> Result<SourceState, Error> {
+        let item = self.sources.get(source).ok_or(Error::InvalidSource)?;
+        let Some(reading) = *item else {
+            return Ok(SourceState::NeverObserved);
+        };
+        if !self.usable[source] {
+            return Ok(SourceState::InvalidatedByClock);
+        }
+        if reading.value.quality != Quality::Valid {
+            return Ok(SourceState::NonValid(reading.value.quality));
+        }
+        let now = self.last_now_ms.expect("accepted captures require a clock");
+        if now - reading.captured_at_ms >= self.max_age_ms[source] {
+            return Ok(SourceState::Expired);
+        }
+        let unchanged = self.selected == Some((source, reading));
+        if self.published_at_ms.is_some_and(|old| {
+            reading.captured_at_ms < old || (reading.captured_at_ms == old && !unchanged)
+        }) {
+            return Ok(SourceState::BlockedByPublishedCapture);
+        }
+        Ok(if unchanged {
+            SourceState::Selected
+        } else {
+            SourceState::Eligible
+        })
+    }
+
     /// Select the highest-priority valid, unexpired, publishable capture.
     /// An unchanged selection may be returned again with its original time.
     /// Call on every source update and by the returned deadline. On an error,
@@ -158,6 +204,50 @@ mod tests {
             value: Reading::valid(value),
             captured_at_ms: time,
         }
+    }
+
+    #[test]
+    fn source_diagnostics_follow_priority_expiry_conflict_and_clock_recovery() {
+        let mut selector = Selector::<u16, 2>::new([10, 100]);
+        assert_eq!(selector.source_state(2), Err(Error::InvalidSource));
+        assert_eq!(selector.source_state(0), Ok(SourceState::NeverObserved));
+        selector.observe(0, reading(40, 10), Some(10)).unwrap();
+        selector.observe(1, reading(30, 10), Some(10)).unwrap();
+        assert_eq!(selector.source_state(0), Ok(SourceState::Eligible));
+        selector.select(Some(10)).unwrap();
+        assert_eq!(selector.source_state(0), Ok(SourceState::Selected));
+        assert_eq!(
+            selector.source_state(1),
+            Ok(SourceState::BlockedByPublishedCapture)
+        );
+        selector.observe(1, reading(31, 11), Some(11)).unwrap();
+        selector.select(Some(11)).unwrap();
+        assert_eq!(selector.source_state(1), Ok(SourceState::Eligible));
+        selector.select(Some(20)).unwrap();
+        assert_eq!(selector.source_state(0), Ok(SourceState::Expired));
+        assert_eq!(selector.source_state(1), Ok(SourceState::Selected));
+        assert_eq!(
+            selector.observe(1, reading(32, 11), Some(20)),
+            Err(Error::ConflictingCapture)
+        );
+        assert_eq!(
+            selector.source_state(1),
+            Ok(SourceState::NonValid(Quality::Invalid))
+        );
+        assert_eq!(selector.select(None), Err(Error::ClockUnavailable));
+        assert_eq!(
+            selector.source_state(0),
+            Ok(SourceState::InvalidatedByClock)
+        );
+        assert_eq!(
+            selector.source_state(1),
+            Ok(SourceState::InvalidatedByClock)
+        );
+        selector.observe(1, reading(33, 21), Some(21)).unwrap();
+        selector.select(Some(21)).unwrap();
+        assert_eq!(selector.source_state(1), Ok(SourceState::Selected));
+        selector.begin_clock_epoch();
+        assert_eq!(selector.source_state(1), Ok(SourceState::NeverObserved));
     }
 
     #[test]

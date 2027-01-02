@@ -106,6 +106,9 @@ fn timed_replay_runs_without_a_window_and_reports_expiry_and_trip_gap() {
     assert!(report.contains("Quadros: 6; amostras: 6; entradas processadas: 3"));
     assert!(report.contains("Velocidade válida em 4 amostras; indisponível em 2"));
     assert!(report.contains("Última amostra: 5000 ms; velocidade: indisponível"));
+    assert!(report.contains(
+        "Fontes na última amostra (5000 ms): principal expirada; reserva qualidade indisponível"
+    ));
     assert!(
         report.contains("Viagem iniciada: true; distância: 22777 mm; distância completa: false")
     );
@@ -198,6 +201,9 @@ fn virtual_render_reports_kernel_expiry_between_samples() {
     );
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(report.contains("Última amostra: 500 ms; velocidade: 41 km/h"));
+    assert!(report.contains(
+        "Fontes na última amostra (500 ms): principal selecionada; reserva qualidade indisponível"
+    ));
     assert!(report.contains("Qualidade da velocidade no painel: desatualizada"));
     assert!(report.contains("renderizações:"));
     assert!(!run("500000").status.success());
