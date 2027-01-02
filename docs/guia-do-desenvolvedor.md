@@ -113,7 +113,7 @@ Para comparar a composição alfa de uma área grande com a referência por pixe
 
 Para comparar a composição de uma máscara alfa mista com a referência por pixel, execute `cargo run --locked --release -p axia-render --example bench_mask`. A medição é feita no computador de desenvolvimento e confere os quadros nos dois formatos.
 
-Para comparar no computador o redesenho parcial e o completo nas três telas, execute `cargo run --locked --release -p axia-ui --example bench_dashboard`. A medição informa os tempos e a área média de redesenho, e compara os quadros finais. Os números dependem do host e não medem desempenho ou consumo no dispositivo físico.
+Para comparar no computador o redesenho parcial e o completo nas três telas, execute `cargo run --locked --release -p axia-ui --example bench_dashboard`. A bancada executa 151 atualizações por cenário, em RGB565 e XRGB8888, com viewport inteiro ou recuado e padding entre linhas. Antes da medição, compara cada quadro parcial com o redesenho completo e verifica a preservação do padding; essa conferência não integra os tempos informados. A saída mostra os tempos totais e a área média de redesenho. Os números dependem do host e não medem desempenho ou consumo no dispositivo físico.
 
 Há também uma [bancada experimental ARMv6](../axia-boot/armv6/README.md), compilada com nightly e executada no QEMU ARM11. Ela não identifica nem valida o processador do aparelho.
 
