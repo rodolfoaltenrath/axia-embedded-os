@@ -848,30 +848,33 @@ fn wait_past(platform: &mut MemoryPlatform<'_>, instant_ms: u64) {
     }
 }
 
-/// Synthetic interrupt-driven NMEA input over the emulated MPS2 UART0.
-/// This is a QEMU test, not a target device implementation.
-// QEMU MPS2 only: exercise a full-period down counter, not the GPS timer.
+// QEMU MPS2 only: exercise down counters, not the GPS timer.
 #[cfg(feature = "smoke")]
 fn decreasing_counter_smoke(syst: &mut cortex_m::peripheral::SYST) {
     use axia_hal::clock::{CounterClock, CounterDirection};
     use cortex_m::peripheral::syst::SystClkSource;
     // Interrupts are disabled, and the previous test has stopped SysTick.
     syst.set_clock_source(SystClkSource::Core);
-    syst.set_reload(0x00ff_ffff);
+    let reload = 0x00ff_ff00u32;
+    syst.set_reload(reload);
     syst.clear_current();
     syst.enable_counter();
     let first = cortex_m::peripheral::SYST::get_current();
     // The 1000 Hz conversion here makes one emulated tick equal one logical
     // millisecond. It is not a measurement of QEMU's real SysTick frequency.
     let mut clock =
-        CounterClock::with_direction(24, 1000, 0x007f_ffff, CounterDirection::Decreasing).unwrap();
+        CounterClock::with_reload(reload, 1000, reload / 2, CounterDirection::Decreasing).unwrap();
     assert_eq!(clock.sample(first), Ok(0));
     let mut progressed = false;
     for _ in 0..100_000 {
         let current = cortex_m::peripheral::SYST::get_current();
-        let ticks = first.wrapping_sub(current) & 0x00ff_ffff;
+        let ticks = if first >= current {
+            first - current
+        } else {
+            first + (reload - current) + 1
+        };
         if ticks != 0 {
-            assert!(ticks <= 0x007f_ffff);
+            assert!(ticks <= reload / 2);
             assert_eq!(clock.sample(current), Ok(u64::from(ticks)));
             progressed = true;
             break;
@@ -885,6 +888,11 @@ fn decreasing_counter_smoke(syst: &mut cortex_m::peripheral::SYST) {
     assert_eq!(wrapped.sample(2), Ok(0));
     assert_eq!(wrapped.sample(253), Ok(1));
     assert_eq!(wrapped.sample(250), Ok(2));
+    let mut short =
+        CounterClock::with_reload(24_999, 1_000, 12_000, CounterDirection::Decreasing).unwrap();
+    assert_eq!(short.sample(2), Ok(0));
+    assert_eq!(short.sample(24_998), Ok(4));
+    assert_eq!(short.sample(24_000), Ok(1_002));
     hprintln!("AXIA: decreasing counter and wrap OK");
 }
 
@@ -970,6 +978,8 @@ fn speed_rate_smoke(platform: &mut MemoryPlatform<'_>) {
     hprintln!("AXIA: speed rate validation and fallback OK");
 }
 
+/// Synthetic interrupt-driven NMEA input over the emulated MPS2 UART0.
+/// This is a QEMU test, not a target device implementation.
 #[cfg(feature = "nmea-serial-smoke")]
 fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
     use axia_telemetry::{

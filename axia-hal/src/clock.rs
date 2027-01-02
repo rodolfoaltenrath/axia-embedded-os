@@ -4,7 +4,7 @@
 //! ticks elapsed between reads. A complete missed wrap can look like a small
 //! or zero delta and cannot be detected by this type. Counter frequency and
 //! uninterrupted operation must also be established by the platform. The
-//! counter must wrap at exactly 2^bits, including when counting down.
+//! counter must wrap at the configured reload value, without changing period.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockError {
@@ -14,7 +14,7 @@ pub enum ClockError {
     Faulted,
 }
 
-/// Direction of the hardware counter within its full power-of-two period.
+/// Direction of the hardware counter within its configured period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CounterDirection {
     Increasing,
@@ -34,7 +34,7 @@ pub enum ScheduleError {
 /// After an error, the clock remains faulted. Creating a replacement starts a
 /// new epoch; consumers must be reset or otherwise explicitly resynchronized.
 pub struct CounterClock {
-    mask: u32,
+    reload: u32,
     frequency_hz: u32,
     max_step: u32,
     direction: CounterDirection,
@@ -51,24 +51,36 @@ impl CounterClock {
         Self::with_direction(bits, frequency_hz, max_step, CounterDirection::Increasing)
     }
 
-    /// Select increasing or decreasing counting. The down counter must wrap
-    /// from zero to 2^bits - 1; programmable shorter reloads need a different
-    /// adapter. All sampling and continuity obligations apply in both modes.
+    /// Select increasing or decreasing counting over the full 2^bits period.
+    /// Use `with_reload` when the hardware wraps at a different value.
     pub fn with_direction(
         bits: u8,
         frequency_hz: u32,
         max_step: u32,
         direction: CounterDirection,
     ) -> Option<Self> {
-        if !(2..=32).contains(&bits)
-            || frequency_hz == 0
-            || max_step == 0
-            || u64::from(max_step) >= (1u64 << (bits - 1))
-        {
+        if !(2..=32).contains(&bits) {
+            return None;
+        }
+        Self::with_reload(u32::MAX >> (32 - bits), frequency_hz, max_step, direction)
+    }
+
+    /// Use a counter that traverses exactly `0..=reload` in either direction.
+    /// `reload` must remain fixed throughout the epoch; the period is
+    /// `reload + 1`, including when reload is `u32::MAX`. The maximum sample
+    /// step must be positive and strictly less than half that period.
+    pub fn with_reload(
+        reload: u32,
+        frequency_hz: u32,
+        max_step: u32,
+        direction: CounterDirection,
+    ) -> Option<Self> {
+        let period = u64::from(reload) + 1;
+        if period < 3 || frequency_hz == 0 || max_step == 0 || u64::from(max_step) * 2 >= period {
             return None;
         }
         Some(Self {
-            mask: u32::MAX >> (32 - bits),
+            reload,
             frequency_hz,
             max_step,
             direction,
@@ -123,7 +135,7 @@ impl CounterClock {
         if self.faulted {
             return Err(ClockError::Faulted);
         }
-        if raw & !self.mask != 0 {
+        if raw > self.reload {
             self.faulted = true;
             return Err(ClockError::InvalidCounter);
         }
@@ -131,10 +143,17 @@ impl CounterClock {
             self.previous = Some(raw);
             return Ok(0);
         };
-        let delta = match self.direction {
-            CounterDirection::Increasing => raw.wrapping_sub(previous),
-            CounterDirection::Decreasing => previous.wrapping_sub(raw),
-        } & self.mask;
+        let (newer, older) = match self.direction {
+            CounterDirection::Increasing => (raw, previous),
+            CounterDirection::Decreasing => (previous, raw),
+        };
+        let delta = if newer >= older {
+            newer - older
+        } else {
+            // older > newer, so the sum cannot exceed reload even when the
+            // period is 2^32 and cannot itself be represented by u32.
+            (self.reload - older) + 1 + newer
+        };
         if delta > self.max_step {
             self.faulted = true;
             return Err(ClockError::StepTooLarge);
@@ -220,6 +239,77 @@ mod tests {
                     assert_eq!(down.sample(mask ^ raw), Ok(expected), "down {bits} bits");
                 }
                 assert_eq!(up.max_sample_interval_ms(), down.max_sample_interval_ms());
+            }
+        }
+    }
+
+    #[test]
+    fn configurable_reload_handles_odd_periods_wrap_and_faults() {
+        assert!(CounterClock::with_reload(1, 1000, 1, CounterDirection::Increasing).is_none());
+        assert!(CounterClock::with_reload(2, 1000, 1, CounterDirection::Increasing).is_some());
+        assert!(CounterClock::with_reload(3, 1000, 2, CounterDirection::Increasing).is_none());
+        assert!(CounterClock::with_reload(4, 1000, 2, CounterDirection::Increasing).is_some());
+        assert!(CounterClock::with_reload(
+            u32::MAX,
+            1000,
+            2_147_483_647,
+            CounterDirection::Decreasing
+        )
+        .is_some());
+        assert!(CounterClock::with_reload(
+            u32::MAX,
+            1000,
+            2_147_483_648,
+            CounterDirection::Decreasing
+        )
+        .is_none());
+        let mut clock =
+            CounterClock::with_reload(24_999, 1000, 12_000, CounterDirection::Decreasing).unwrap();
+        assert_eq!(clock.sample(2), Ok(0));
+        assert_eq!(clock.sample(24_998), Ok(4));
+        assert_eq!(clock.sample(24_000), Ok(1002));
+        assert_eq!(clock.sample(25_000), Err(ClockError::InvalidCounter));
+        assert_eq!(clock.sample(23_999), Err(ClockError::Faulted));
+    }
+
+    #[test]
+    fn configured_period_matches_exact_model_for_both_directions() {
+        let mut rng = 0x98ba_dcfeu32;
+        for reload in [2, 3, 4, 5, 7, 8, 254, 255, 256, 999, 24_999, u32::MAX] {
+            let period = u64::from(reload) + 1;
+            let max_step = (((period - 1) / 2).min(50_000_000)) as u32;
+            for frequency in [1, 3_000, u32::MAX] {
+                let mut up = CounterClock::with_reload(
+                    reload,
+                    frequency,
+                    max_step,
+                    CounterDirection::Increasing,
+                )
+                .unwrap();
+                let mut down = CounterClock::with_reload(
+                    reload,
+                    frequency,
+                    max_step,
+                    CounterDirection::Decreasing,
+                )
+                .unwrap();
+                let mut raw = u64::from(reload);
+                up.sample(raw as u32).unwrap();
+                down.sample(reload - raw as u32).unwrap();
+                let mut ticks = 0u64;
+                for _ in 0..500 {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let delta = rng % (max_step + 1);
+                    ticks += u64::from(delta);
+                    raw = (raw + u64::from(delta)) % period;
+                    let expected = ticks * 1000 / u64::from(frequency);
+                    assert_eq!(up.sample(raw as u32), Ok(expected), "up reload {reload}");
+                    assert_eq!(
+                        down.sample(reload - raw as u32),
+                        Ok(expected),
+                        "down reload {reload}"
+                    );
+                }
             }
         }
     }
