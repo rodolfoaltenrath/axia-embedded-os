@@ -126,3 +126,5 @@ magick CAMINHO/dia-normal-inicio.bmp -crop 480x208+0+32 +repage -filter Mitchell
   \( +clone -alpha extract -fill black -colorize 100 -fill white -draw "roundrectangle 0,0 959,415 24,24" \) \
   -alpha off -compose CopyOpacity -composite -strip PNG32:docs/screenshots/painel-inicio.png
 ```
+
+Para verificar no Linux o reset por watchdog da bancada MPS2, compile a imagem com `cargo build --locked -p axia-boot --features watchdog-smoke --bin axia-qemu-mps2-watchdog --target thumbv7m-none-eabi --release` e execute `cargo run --locked -p axia-tools --bin axia-mps2-watchdog -- target/thumbv7m-none-eabi/release/axia-qemu-mps2-watchdog`. Para o cenário de CPU travada, compile com `--features watchdog-hang` e acrescente `--hang` ao comando da ferramenta. Ela usa sockets Unix e `qemu-system-arm` (ou `--qemu CAMINHO`), confirma a ordem dos eventos e o histórico antes do reinício; requer QEMU instalado e não testa o watchdog físico do GPS.
