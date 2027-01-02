@@ -210,6 +210,52 @@ fn virtual_render_reports_kernel_expiry_between_samples() {
 }
 
 #[test]
+fn configured_speed_rate_rejects_a_jump_and_keeps_the_trip_gap() {
+    let directory = TestDirectory::new();
+    let input = directory.0.join("rate.nmea");
+    fn sentence(speed: &str) -> String {
+        let payload = format!("GPRMC,123519,A,4807.038,N,01131.000,E,{speed},084.4,230394,003.1,W");
+        let checksum = payload.bytes().fold(0, |sum, byte| sum ^ byte);
+        format!("${payload}*{checksum:02X}\r\n")
+    }
+    let normal = sentence("022.4");
+    let jump = sentence("100.0");
+    fs::write(&input, format!("0 {normal}1000 {jump}2000 {normal}")).unwrap();
+    let run = |duration: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_axia-simulator"))
+            .arg("--run-timed-nmea")
+            .arg(&input)
+            .args(["--duration-ms", duration, "--frame-ms", "1000"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let rejected = run("1000", &["--speed-rate-limit", "10"]);
+    assert!(
+        rejected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    let report = String::from_utf8(rejected.stdout).unwrap();
+    assert!(report.contains("Última amostra: 1000 ms; velocidade: indisponível"));
+    assert!(report.contains("principal qualidade inválida"));
+    let recovered = run("2000", &["--speed-rate-limit", "10"]);
+    assert!(recovered.status.success());
+    let report = String::from_utf8(recovered.stdout).unwrap();
+    assert!(report.contains("Última amostra: 2000 ms; velocidade: 41 km/h"));
+    assert!(report.contains("distância completa: false"));
+    let unfiltered = run("1000", &[]);
+    assert!(String::from_utf8_lossy(&unfiltered.stdout).contains("velocidade: 185 km/h"));
+    assert!(!run("1000", &["--speed-rate-limit", "x"]).status.success());
+    assert!(!run(
+        "1000",
+        &["--speed-rate-limit", "1", "--speed-rate-limit", "2"]
+    )
+    .status
+    .success());
+}
+
+#[test]
 fn replay_interval_is_validated_before_opening_files_or_a_window() {
     let directory = TestDirectory::new();
     let missing = directory.0.join("missing.nmea");

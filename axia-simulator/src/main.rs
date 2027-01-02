@@ -22,7 +22,7 @@ use axia_telemetry::{
     aggregate::Timed,
     arbitrate::{Error as SelectorError, Selection, Selector, SourceState},
     trip::{storage, ResumePolicy, Trip, TripMetrics},
-    validation::Bounds,
+    validation::{Bounds, RateError, SpeedRateLimit},
     Quality, Reading, Sample, Status, Telemetry,
 };
 use axia_ui::{Appearance, PointerGesture, Theme};
@@ -95,6 +95,7 @@ struct Simulation {
     timed_replay: Option<nmea_replay::TimedReplay>,
     replay_latency_ms: u64,
     speed_sources: Selector<u16, 2>,
+    primary_speed_rate: Option<SpeedRateLimit>,
     last_speed_sources: [Option<Timed<Reading<u16>>>; 2],
     selected_speed_source: Option<usize>,
     selected_speed_at_ms: Option<u64>,
@@ -113,6 +114,7 @@ impl Simulation {
             timed_replay: None,
             replay_latency_ms: 0,
             speed_sources: Selector::new([3_000, 3_000]),
+            primary_speed_rate: None,
             last_speed_sources: [None; 2],
             selected_speed_source: None,
             selected_speed_at_ms: None,
@@ -191,11 +193,32 @@ impl Simulation {
         } else {
             primary
         };
-        let source_values = [
-            primary.map(|reading| Timed {
+        let primary = primary
+            .map(|reading| Timed {
                 value: simulated_bounds.check(reading.value),
                 ..reading
-            }),
+            })
+            .map(|reading| {
+                if let Some(limit) = &mut self.primary_speed_rate {
+                    match limit.apply(reading, elapsed_ms) {
+                        Ok(filtered) => filtered,
+                        // The selector rejects the older capture without replacing
+                        // a newer value; the filter has not changed its baseline.
+                        Err(RateError::OldCapture) => reading,
+                        Err(_) => Timed {
+                            value: Reading {
+                                value: reading.value.value,
+                                quality: Quality::Invalid,
+                            },
+                            captured_at_ms: elapsed_ms,
+                        },
+                    }
+                } else {
+                    reading
+                }
+            });
+        let source_values = [
+            primary,
             Some(Timed {
                 value: simulated_bounds.check(simulated_reading(speed, !self.backup_enabled)),
                 captured_at_ms: elapsed_ms,
@@ -508,7 +531,7 @@ fn source_state_label(state: SourceState) -> &'static str {
 /// Exercise the same replay and source-selection path with bounded virtual
 /// frames. This does not open a window, sleep, or represent real-time timing.
 fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let usage = "uso: axia-simulator --run-timed-nmea arquivo --duration-ms duração [--frame-ms período] [--sample-ms período] [--nmea-latency-ms idade] [--render]";
+    let usage = "uso: axia-simulator --run-timed-nmea arquivo --duration-ms duração [--frame-ms período] [--sample-ms período] [--nmea-latency-ms idade] [--speed-rate-limit N] [--render]";
     if args.len() < 2 {
         return Err(usage.into());
     }
@@ -555,6 +578,21 @@ fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if !(1..=60_000).contains(&sample_ms) {
         return Err("período de amostra deve estar entre 1 e 60000 ms".into());
     }
+    let speed_rate = if let Some(index) = options.iter().position(|arg| arg == "--speed-rate-limit")
+    {
+        if index + 1 >= options.len() {
+            return Err(usage.into());
+        }
+        options.remove(index);
+        Some(
+            options
+                .remove(index)
+                .parse::<u32>()
+                .map_err(|_| "limite de variação de velocidade inválido")?,
+        )
+    } else {
+        None
+    };
     let render = if let Some(index) = options.iter().position(|arg| arg == "--render") {
         options.remove(index);
         true
@@ -577,6 +615,7 @@ fn run_timed_nmea(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut simulation = Simulation::new();
     simulation.timed_replay = Some(replay);
     simulation.replay_latency_ms = latency;
+    simulation.primary_speed_rate = speed_rate.map(SpeedRateLimit::new);
     let mut timers = Timers::<1>::new();
     timers
         .arm(0, 0, Some(sample_ms))
@@ -1864,6 +1903,52 @@ mod tests {
         let recovered = simulation.sample_with_capture_and_replay(2_000, now, true);
         assert_eq!(recovered.data.speed, Reading::valid(41));
         assert_eq!(recovered.data.distance_tenths.quality, Quality::Stale);
+    }
+
+    #[test]
+    fn rate_limited_primary_uses_backup_and_recovers_on_a_new_capture() {
+        let sentence = |speed: &str| {
+            let payload =
+                format!("GPRMC,123519,A,4807.038,N,01131.000,E,{speed},084.4,230394,003.1,W");
+            let checksum = payload.bytes().fold(0, |sum, byte| sum ^ byte);
+            format!("${payload}*{checksum:02X}\r\n")
+        };
+        let normal = sentence("022.4");
+        let jump = sentence("100.0");
+        let bytes = format!("0 {normal}1000 {jump}2000 {normal}").into_bytes();
+        let mut simulation = Simulation::new();
+        simulation.timed_replay = Some(nmea_replay::TimedReplay::parse(bytes).unwrap());
+        simulation.primary_speed_rate = Some(SpeedRateLimit::new(10));
+        simulation.backup_enabled = true;
+        let now = Local::now();
+        assert_eq!(
+            simulation
+                .sample_with_capture_and_replay(0, now, true)
+                .data
+                .speed,
+            Reading::valid(41)
+        );
+        assert_eq!(simulation.selected_speed_source, Some(0));
+        assert_eq!(
+            simulation
+                .sample_with_capture_and_replay(1000, now, true)
+                .data
+                .speed,
+            Reading::valid(61)
+        );
+        assert_eq!(simulation.selected_speed_source, Some(1));
+        assert_eq!(
+            simulation.speed_sources.source_state(0),
+            Ok(SourceState::NonValid(Quality::Invalid))
+        );
+        assert_eq!(
+            simulation
+                .sample_with_capture_and_replay(2000, now, true)
+                .data
+                .speed,
+            Reading::valid(41)
+        );
+        assert_eq!(simulation.selected_speed_source, Some(0));
     }
 
     #[test]

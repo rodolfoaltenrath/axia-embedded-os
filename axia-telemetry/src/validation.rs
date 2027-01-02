@@ -1,6 +1,9 @@
 //! Explicit per-field bounds, applied before aggregation or source selection.
 //! No limits are inferred from a vehicle, sensor, or integer representation.
-use crate::{aggregate::Update, Quality, Reading};
+use crate::{
+    aggregate::{Timed, Update},
+    Quality, Reading,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds<T> {
@@ -18,6 +21,113 @@ impl<T: Copy + Ord> Bounds<T> {
             reading.quality = Quality::Invalid;
         }
         reading
+    }
+}
+
+/// Ordering errors must be handled by the caller; they are not readings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateError {
+    ClockWentBackwards,
+    FutureCapture,
+    OldCapture,
+}
+
+/// Optional limit on the absolute change of a single speed source in km/h per
+/// second. All timestamps share a monotonic epoch, and each source needs its
+/// own instance. This is a configured plausibility policy, not sensor evidence.
+///
+/// Rejected changes become invalid readings with their original capture time;
+/// the caller must publish them to invalidate the prior source value. An
+/// accepted baseline is retained through invalid readings, and is updated only
+/// by a newer valid, in-limit capture. A long gap allows a larger change; this
+/// type does not establish freshness and must be combined with source expiry.
+/// A conflicting timestamp revokes that instant as a baseline; if no earlier
+/// baseline exists, the next valid capture establishes a new one.
+pub struct SpeedRateLimit {
+    max_change_per_second: u32,
+    baseline: Option<Timed<Reading<u16>>>,
+    prior_baseline: Option<Timed<Reading<u16>>>,
+    last_input: Option<Timed<Reading<u16>>>,
+    last_output: Option<Timed<Reading<u16>>>,
+    conflict: bool,
+    last_now_ms: Option<u64>,
+}
+impl SpeedRateLimit {
+    /// Zero permits only unchanged valid values after the first capture.
+    pub const fn new(max_change_per_second: u32) -> Self {
+        Self {
+            max_change_per_second,
+            baseline: None,
+            prior_baseline: None,
+            last_input: None,
+            last_output: None,
+            conflict: false,
+            last_now_ms: None,
+        }
+    }
+
+    /// Reset only when the application deliberately replaces this source or
+    /// establishes a coordinated new clock epoch. The first valid reading after
+    /// reset becomes a new baseline; no continuity across reset is proven.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.max_change_per_second);
+    }
+
+    /// Validate an acquisition time against `now_ms` and the previous inputs.
+    /// Repeating an identical capture reproduces the previous result. Different
+    /// values at the same instant invalidate that instant until a newer one.
+    /// A rejected old capture may be discarded. A clock failure requires the
+    /// caller to invalidate the source and coordinate clock recovery; a future
+    /// capture is not proof of a valid current reading. This is not a clock.
+    pub fn apply(
+        &mut self,
+        mut input: Timed<Reading<u16>>,
+        now_ms: u64,
+    ) -> Result<Timed<Reading<u16>>, RateError> {
+        if self.last_now_ms.is_some_and(|last| now_ms < last) {
+            return Err(RateError::ClockWentBackwards);
+        }
+        self.last_now_ms = Some(now_ms);
+        if input.captured_at_ms > now_ms {
+            return Err(RateError::FutureCapture);
+        }
+        if let Some(last) = self.last_input {
+            if input.captured_at_ms < last.captured_at_ms {
+                return Err(RateError::OldCapture);
+            }
+            if input.captured_at_ms == last.captured_at_ms {
+                if !self.conflict && input == last {
+                    return Ok(self.last_output.expect("input has output"));
+                }
+                self.conflict = true;
+                if self
+                    .baseline
+                    .is_some_and(|base| base.captured_at_ms == input.captured_at_ms)
+                {
+                    self.baseline = self.prior_baseline;
+                }
+                input.value.quality = Quality::Invalid;
+                return Ok(input);
+            }
+        }
+        self.conflict = false;
+        self.last_input = Some(input);
+        if input.value.quality == Quality::Valid {
+            if let Some(base) = self.baseline {
+                let elapsed = input.captured_at_ms - base.captured_at_ms;
+                let change = u64::from(input.value.value.abs_diff(base.value.value)) * 1_000;
+                let allowed = u64::from(self.max_change_per_second).saturating_mul(elapsed);
+                if change > allowed {
+                    input.value.quality = Quality::Invalid;
+                }
+            }
+            if input.value.quality == Quality::Valid {
+                self.prior_baseline = self.baseline;
+                self.baseline = Some(input);
+            }
+        }
+        self.last_output = Some(input);
+        Ok(input)
     }
 }
 
@@ -75,6 +185,82 @@ mod tests {
             }),
             ..Update::default()
         }
+    }
+
+    #[test]
+    fn speed_rate_limit_rejects_jumps_preserves_time_and_recovers() {
+        let reading = |value, time| Timed {
+            value: Reading::valid(value),
+            captured_at_ms: time,
+        };
+        let mut limit = SpeedRateLimit::new(10);
+        assert_eq!(limit.apply(reading(40, 0), 0), Ok(reading(40, 0)));
+        assert_eq!(limit.apply(reading(50, 1000), 1000), Ok(reading(50, 1000)));
+        let jump = reading(61, 2000);
+        let rejected = limit.apply(jump, 2000).unwrap();
+        assert_eq!(rejected.value.quality, Quality::Invalid);
+        assert_eq!(rejected.captured_at_ms, 2000);
+        assert_eq!(limit.apply(jump, 2000), Ok(rejected));
+        assert_eq!(limit.apply(reading(60, 2100), 2100), Ok(reading(60, 2100)));
+        assert_eq!(
+            limit.apply(reading(50, 2099), 2100),
+            Err(RateError::OldCapture)
+        );
+        assert_eq!(
+            limit.apply(reading(50, 3000), 2999),
+            Err(RateError::FutureCapture)
+        );
+        assert_eq!(
+            limit.apply(reading(50, 2900), 2899),
+            Err(RateError::ClockWentBackwards)
+        );
+        limit.reset();
+        assert_eq!(limit.apply(reading(99, 0), 0), Ok(reading(99, 0)));
+    }
+
+    #[test]
+    fn conflicting_capture_revokes_its_baseline_and_existing_quality_survives() {
+        let reading = |value, time| Timed {
+            value: Reading::valid(value),
+            captured_at_ms: time,
+        };
+        let mut limit = SpeedRateLimit::new(10);
+        limit.apply(reading(10, 0), 0).unwrap();
+        limit.apply(reading(20, 1000), 1000).unwrap();
+        assert_eq!(
+            limit.apply(reading(30, 1000), 1000).unwrap().value.quality,
+            Quality::Invalid
+        );
+        assert_eq!(
+            limit.apply(reading(20, 1000), 1000).unwrap().value.quality,
+            Quality::Invalid
+        );
+        // 35 is too far from the prior unambiguous baseline at time zero.
+        assert_eq!(
+            limit.apply(reading(35, 2000), 2000).unwrap().value.quality,
+            Quality::Invalid
+        );
+        let unavailable = Timed {
+            value: Reading::unavailable(500),
+            captured_at_ms: 3000,
+        };
+        assert_eq!(limit.apply(unavailable, 3000), Ok(unavailable));
+        assert_eq!(limit.apply(reading(40, 3001), 3001), Ok(reading(40, 3001)));
+        let mut overflow = SpeedRateLimit::new(u32::MAX);
+        overflow.apply(reading(0, 0), 0).unwrap();
+        assert_eq!(
+            overflow.apply(reading(u16::MAX, u64::MAX), u64::MAX),
+            Ok(reading(u16::MAX, u64::MAX))
+        );
+        let mut zero = SpeedRateLimit::new(0);
+        zero.apply(reading(42, 0), 0).unwrap();
+        assert_eq!(
+            zero.apply(reading(43, u64::MAX), u64::MAX)
+                .unwrap()
+                .value
+                .quality,
+            Quality::Invalid
+        );
     }
 
     #[test]
