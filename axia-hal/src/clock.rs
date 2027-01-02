@@ -1,9 +1,10 @@
-//! Extend a wrapping, increasing hardware counter into monotonic milliseconds.
+//! Extend a wrapping hardware counter into monotonic milliseconds.
 //!
 //! The platform must sample often enough to prove no more than `max_step`
 //! ticks elapsed between reads. A complete missed wrap can look like a small
 //! or zero delta and cannot be detected by this type. Counter frequency and
-//! uninterrupted operation must also be established by the platform.
+//! uninterrupted operation must also be established by the platform. The
+//! counter must wrap at exactly 2^bits, including when counting down.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockError {
@@ -11,6 +12,13 @@ pub enum ClockError {
     StepTooLarge,
     Overflow,
     Faulted,
+}
+
+/// Direction of the hardware counter within its full power-of-two period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CounterDirection {
+    Increasing,
+    Decreasing,
 }
 
 /// A platform cannot safely schedule the next sample with the requested interval.
@@ -29,15 +37,29 @@ pub struct CounterClock {
     mask: u32,
     frequency_hz: u32,
     max_step: u32,
+    direction: CounterDirection,
     previous: Option<u32>,
     millis: u64,
     remainder: u64,
     faulted: bool,
 }
 impl CounterClock {
-    /// `bits` is 2..=32. `max_step` must be positive and strictly less than
-    /// half a counter period; the first accepted read defines time zero.
+    /// Construct an increasing counter. `bits` is 2..=32. `max_step` must be
+    /// positive and strictly less than half a counter period; the first
+    /// accepted read defines time zero.
     pub fn new(bits: u8, frequency_hz: u32, max_step: u32) -> Option<Self> {
+        Self::with_direction(bits, frequency_hz, max_step, CounterDirection::Increasing)
+    }
+
+    /// Select increasing or decreasing counting. The down counter must wrap
+    /// from zero to 2^bits - 1; programmable shorter reloads need a different
+    /// adapter. All sampling and continuity obligations apply in both modes.
+    pub fn with_direction(
+        bits: u8,
+        frequency_hz: u32,
+        max_step: u32,
+        direction: CounterDirection,
+    ) -> Option<Self> {
         if !(2..=32).contains(&bits)
             || frequency_hz == 0
             || max_step == 0
@@ -49,6 +71,7 @@ impl CounterClock {
             mask: u32::MAX >> (32 - bits),
             frequency_hz,
             max_step,
+            direction,
             previous: None,
             millis: 0,
             remainder: 0,
@@ -108,7 +131,10 @@ impl CounterClock {
             self.previous = Some(raw);
             return Ok(0);
         };
-        let delta = raw.wrapping_sub(previous) & self.mask;
+        let delta = match self.direction {
+            CounterDirection::Increasing => raw.wrapping_sub(previous),
+            CounterDirection::Decreasing => previous.wrapping_sub(raw),
+        } & self.mask;
         if delta > self.max_step {
             self.faulted = true;
             return Err(ClockError::StepTooLarge);
@@ -141,6 +167,61 @@ mod tests {
         assert_eq!(clock.sample(2), Ok(2));
         assert_eq!(clock.sample(2), Ok(2));
         assert_eq!(clock.sample(5), Ok(3));
+    }
+
+    #[test]
+    fn decreasing_counter_wraps_and_keeps_fractional_time() {
+        let mut clock =
+            CounterClock::with_direction(8, 3000, 100, CounterDirection::Decreasing).unwrap();
+        assert_eq!(clock.sample(5), Ok(0));
+        assert_eq!(clock.sample(4), Ok(0));
+        assert_eq!(clock.sample(3), Ok(0));
+        assert_eq!(clock.sample(2), Ok(1));
+        assert_eq!(clock.sample(253), Ok(2));
+        assert_eq!(clock.sample(253), Ok(2));
+        assert_eq!(clock.sample(250), Ok(3));
+        assert_eq!(clock.next_sample_deadline_ms(10), Ok(13));
+        assert_eq!(clock.sample(251), Err(ClockError::StepTooLarge));
+        assert_eq!(clock.sample(249), Err(ClockError::Faulted));
+    }
+
+    #[test]
+    fn directions_match_exact_reference_over_wraps_and_all_widths() {
+        let mut rng = 0x1234_5678u32;
+        for bits in 2..=32 {
+            let mask = u32::MAX >> (32 - bits);
+            let max_step = (((1u64 << (bits - 1)) - 1).min(50_000_000)) as u32;
+            for frequency in [1, 3_000, u32::MAX] {
+                let mut up = CounterClock::with_direction(
+                    bits,
+                    frequency,
+                    max_step,
+                    CounterDirection::Increasing,
+                )
+                .unwrap();
+                let mut down = CounterClock::with_direction(
+                    bits,
+                    frequency,
+                    max_step,
+                    CounterDirection::Decreasing,
+                )
+                .unwrap();
+                let mut raw = mask;
+                assert_eq!(up.sample(raw), Ok(0));
+                assert_eq!(down.sample(mask ^ raw), Ok(0));
+                let mut ticks = 0u64;
+                for _ in 0..500 {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let delta = rng % (max_step + 1);
+                    ticks += u64::from(delta);
+                    raw = raw.wrapping_add(delta) & mask;
+                    let expected = ticks * 1000 / u64::from(frequency);
+                    assert_eq!(up.sample(raw), Ok(expected), "up {bits} bits");
+                    assert_eq!(down.sample(mask ^ raw), Ok(expected), "down {bits} bits");
+                }
+                assert_eq!(up.max_sample_interval_ms(), down.max_sample_interval_ms());
+            }
+        }
     }
 
     #[test]

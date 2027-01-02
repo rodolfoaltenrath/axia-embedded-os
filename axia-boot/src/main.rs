@@ -814,6 +814,7 @@ fn main() -> ! {
         }
         TEST_CLOCK_MODE.store(false, Ordering::Release);
         hprintln!("AXIA: periodic clock and kernel deadline wake OK");
+        decreasing_counter_smoke(&mut peripherals.SYST);
         let mut trip = axia_telemetry::trip::Trip::new(60_000);
         trip.observe(0, axia_telemetry::Reading::valid(60)).unwrap();
         trip.observe(60_000, axia_telemetry::Reading::valid(0))
@@ -849,6 +850,44 @@ fn wait_past(platform: &mut MemoryPlatform<'_>, instant_ms: u64) {
 
 /// Synthetic interrupt-driven NMEA input over the emulated MPS2 UART0.
 /// This is a QEMU test, not a target device implementation.
+// QEMU MPS2 only: exercise a full-period down counter, not the GPS timer.
+#[cfg(feature = "smoke")]
+fn decreasing_counter_smoke(syst: &mut cortex_m::peripheral::SYST) {
+    use axia_hal::clock::{CounterClock, CounterDirection};
+    use cortex_m::peripheral::syst::SystClkSource;
+    // Interrupts are disabled, and the previous test has stopped SysTick.
+    syst.set_clock_source(SystClkSource::Core);
+    syst.set_reload(0x00ff_ffff);
+    syst.clear_current();
+    syst.enable_counter();
+    let first = cortex_m::peripheral::SYST::get_current();
+    // The 1000 Hz conversion here makes one emulated tick equal one logical
+    // millisecond. It is not a measurement of QEMU's real SysTick frequency.
+    let mut clock =
+        CounterClock::with_direction(24, 1000, 0x007f_ffff, CounterDirection::Decreasing).unwrap();
+    assert_eq!(clock.sample(first), Ok(0));
+    let mut progressed = false;
+    for _ in 0..100_000 {
+        let current = cortex_m::peripheral::SYST::get_current();
+        let ticks = first.wrapping_sub(current) & 0x00ff_ffff;
+        if ticks != 0 {
+            assert!(ticks <= 0x007f_ffff);
+            assert_eq!(clock.sample(current), Ok(u64::from(ticks)));
+            progressed = true;
+            break;
+        }
+    }
+    syst.disable_counter();
+    assert!(progressed);
+    // Force a wrap independently of host timing.
+    let mut wrapped =
+        CounterClock::with_direction(8, 3_000, 100, CounterDirection::Decreasing).unwrap();
+    assert_eq!(wrapped.sample(2), Ok(0));
+    assert_eq!(wrapped.sample(253), Ok(1));
+    assert_eq!(wrapped.sample(250), Ok(2));
+    hprintln!("AXIA: decreasing counter and wrap OK");
+}
+
 // QEMU-only scenario: values and thresholds are synthetic, not GPS limits.
 #[cfg(feature = "smoke")]
 fn speed_rate_smoke(platform: &mut MemoryPlatform<'_>) {
