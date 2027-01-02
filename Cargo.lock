@@ -109,6 +109,7 @@ name = "axia-tools"
 version = "0.1.0"
 dependencies = [
  "axia-image-loader",
+ "libc",
  "serde_json",
 ]
 

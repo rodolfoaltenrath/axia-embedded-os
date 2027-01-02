@@ -65,6 +65,11 @@ cmp "$work/rust-probe-info.h" "$work/python-probe-info.h"
     # Exercise AXK2 through the same loader and framebuffer comparison, while
     # retaining AXKP for the existing CE probes and subsequent experiments.
     "$work/pack-kernel-probe" --aligned=16 "$work/kernel.elf" "$work/aligned.axk2"
+    cargo run --locked --manifest-path "$root/Cargo.toml" -p axia-tools --bin axia-package-inspect -- "$work/aligned.axk2" --base 0x1000
+    if cargo run --locked --manifest-path "$root/Cargo.toml" -p axia-tools --bin axia-package-inspect -- "$work/aligned.axk2" --base 0x1004 >/dev/null 2>&1; then
+        echo 'inspection accepted a misaligned AXK2 base' >&2
+        exit 1
+    fi
     cp target/wince-diagnostic/axia-kernel-probe.axkp legacy.axkp
     cp "$work/aligned.axk2" target/wince-diagnostic/axia-kernel-probe.axkp
     clang --target=armv7-none-eabi -DAXIA_ALIGNED_FORMAT=1 -c "$root/tools/wince-diagnostic/rust-kernel-qemu.S" -o probe.o

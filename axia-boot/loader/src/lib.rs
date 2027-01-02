@@ -11,6 +11,8 @@ const HEADER_SIZE: usize = 16;
 const ALIGNED_HEADER_SIZE: usize = 20;
 const MAX_IMAGE_SIZE: usize = 1024 * 1024;
 const MAX_RELOCATIONS: usize = 64;
+/// Largest structurally valid package, including the AXK2 header and relocations.
+pub const MAX_PACKED_SIZE: usize = ALIGNED_HEADER_SIZE + MAX_IMAGE_SIZE + MAX_RELOCATIONS * 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoadError {
@@ -62,6 +64,22 @@ impl<'a> Image<'a> {
     }
     pub fn relocation(&self, index: usize) -> Option<u32> {
         (index < self.count).then(|| word(self.packed, self.relocation_offset + index * 4))
+    }
+
+    /// Check a prospective virtual load base without copying or modifying data.
+    /// The returned entry and size do not establish capacity, ownership,
+    /// mapping, executable permissions, cache coherency or physical backing.
+    /// AXKP carries no alignment requirement beyond the loader's four bytes.
+    pub fn plan_at(&self, base: u32) -> Result<LoadedImage, LoadError> {
+        let alignment = self.required_alignment.unwrap_or(4);
+        if base & (alignment - 1) != 0 || base.checked_add((self.size - 1) as u32).is_none() {
+            return Err(LoadError::Address);
+        }
+        let entry = base.checked_add(self.entry).ok_or(LoadError::Address)?;
+        Ok(LoadedImage {
+            entry,
+            size: self.size,
+        })
     }
 }
 
@@ -149,13 +167,8 @@ pub fn inspect(packed: &[u8]) -> Result<Image<'_>, LoadError> {
 /// transfers control to the image.
 pub fn load(packed: &[u8], destination: &mut [u8], base: u32) -> Result<LoadedImage, LoadError> {
     let image = parse(packed, Some(destination.len()))?;
-    let size = image.size;
-    let entry = image.entry;
-    let alignment = image.required_alignment.unwrap_or(4);
-    if base & (alignment - 1) != 0 || base.checked_add((size - 1) as u32).is_none() {
-        return Err(LoadError::Address);
-    }
-    let entry_address = base.checked_add(entry).ok_or(LoadError::Address)?;
+    let loaded = image.plan_at(base)?;
+    let size = loaded.size;
     check_relocations(&image)?;
     destination[..size].copy_from_slice(image.bytes());
     for i in 0..image.count {
@@ -163,10 +176,7 @@ pub fn load(packed: &[u8], destination: &mut [u8], base: u32) -> Result<LoadedIm
         let value = base + word(image.bytes(), offset);
         destination[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
-    Ok(LoadedImage {
-        entry: entry_address,
-        size,
-    })
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -196,6 +206,28 @@ mod tests {
         let mut destination = vec![0xa5; size];
         assert_eq!(load(packed, &mut destination, base), Err(error));
         assert!(destination.iter().all(|byte| *byte == 0xa5));
+    }
+
+    #[test]
+    fn placement_plan_and_load_agree_without_touching_the_input() {
+        let legacy = fixture();
+        let mut aligned = legacy.clone();
+        aligned[..4].copy_from_slice(b"AXK2");
+        aligned.splice(16..16, 16u32.to_le_bytes());
+        for packed in [&legacy, &aligned] {
+            let before = packed.clone();
+            let image = inspect(packed).unwrap();
+            for base in [0, 4, 16, 0x1004, 0x1010, 0xffff_ffe0, 0xffff_fff0, u32::MAX] {
+                let mut destination = [0xa5; 32];
+                let planned = image.plan_at(base);
+                let loaded = load(packed, &mut destination, base);
+                assert_eq!(planned, loaded, "base {base:#x}");
+                if loaded.is_err() {
+                    assert_eq!(destination, [0xa5; 32]);
+                }
+            }
+            assert_eq!(*packed, before);
+        }
     }
 
     #[test]
