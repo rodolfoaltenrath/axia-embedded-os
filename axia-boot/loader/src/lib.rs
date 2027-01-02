@@ -119,9 +119,12 @@ pub fn inspect(packed: &[u8]) -> Result<Image<'_>, LoadError> {
 ///
 /// `base` is the 32-bit address where `destination` will be mapped at
 /// execution, not necessarily its address in the current address space.
-/// On error the destination remains unchanged. AXKP supplies no authentication
-/// or executable-segment metadata; only trusted, independently checked probe
-/// images should be used. Nothing here transfers control to the image.
+/// On error the destination remains unchanged. AXKP supplies no authentication,
+/// executable-segment metadata or section-alignment requirements. Four-byte
+/// base alignment does not prove that an arbitrary image's data is properly
+/// aligned. Only trusted, independently checked probe images should be used;
+/// the experimental packer rejects declared allocated-section alignment above
+/// four bytes. Nothing here transfers control to the image.
 pub fn load(packed: &[u8], destination: &mut [u8], base: u32) -> Result<LoadedImage, LoadError> {
     let image = parse(packed, Some(destination.len()))?;
     let size = image.size;

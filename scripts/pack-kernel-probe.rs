@@ -137,7 +137,36 @@ fn pack(data: &[u8]) -> Result<Vec<u8>, &'static str> {
         let addr = u32_at(data, p + 12)?;
         let offset = u32_at(data, p + 16)?;
         let size = u32_at(data, p + 20)?;
+        let alignment = u32_at(data, p + 32)?;
         let entsize = u32_at(data, p + 36)?;
+        if flags & 2 != 0 {
+            if flags & 0x400 != 0 {
+                return Err("thread-local storage not supported");
+            }
+            // AXKP only guarantees a four-byte-aligned load base. Stronger
+            // section alignment cannot safely be inferred from this format.
+            if alignment > 4
+                || (alignment > 1 && (!alignment.is_power_of_two() || addr % alignment != 0))
+            {
+                return Err("unsupported allocated section alignment");
+            }
+            // Nonempty allocated sections must be inside a suitable PT_LOAD.
+            // NOBITS takes no file bytes, while every other section must match
+            // the same file-to-virtual mapping used for the image copy.
+            if size != 0 {
+                let mapped = segments.iter().any(|s| {
+                    s.start <= addr
+                        && u64::from(addr) + u64::from(size) <= u64::from(s.end)
+                        && (flags & 1 == 0 || s.flags & 2 != 0)
+                        && (flags & 4 == 0 || s.flags & 1 != 0)
+                        && (kind != 8
+                            || u64::from(addr) >= u64::from(s.start) + u64::from(s.filesz))
+                });
+                if !mapped || (kind != 8 && !loaded_from(addr, offset, size)) {
+                    return Err("allocated section outside matching load segment");
+                }
+            }
+        }
         if kind == 6 {
             dynamic_sections.push((addr, offset, size, flags, entsize));
         }
@@ -346,6 +375,56 @@ mod tests {
         assert!(pack(&image).is_err());
     }
     #[test]
+    fn validates_alignment_and_backing_of_allocated_sections() {
+        // The AXKP loader guarantees only four-byte-aligned bases.
+        for alignment in [3, 8, 16, u32::MAX] {
+            let mut image = fixture();
+            put(&mut image, 392 + 32, alignment);
+            assert_eq!(pack(&image), Err("unsupported allocated section alignment"));
+        }
+        for alignment in [0, 1, 2, 4] {
+            let mut image = fixture();
+            put(&mut image, 392 + 32, alignment);
+            assert!(pack(&image).is_ok());
+        }
+        let mut image = fixture();
+        put(&mut image, 392 + 12, 209);
+        assert_eq!(pack(&image), Err("unsupported allocated section alignment"));
+        let mut image = fixture();
+        put(&mut image, 392 + 16, 212);
+        assert_eq!(
+            pack(&image),
+            Err("allocated section outside matching load segment")
+        );
+        let mut image = fixture();
+        put(&mut image, 52 + 24, 5); // Executable and readable, but not writable.
+        put(&mut image, 392 + 8, 3); // Section claims write access.
+        assert_eq!(
+            pack(&image),
+            Err("allocated section outside matching load segment")
+        );
+        let mut image = fixture();
+        put(&mut image, 392 + 8, 0x402);
+        assert_eq!(pack(&image), Err("thread-local storage not supported"));
+        let mut image = fixture();
+        image[48..50].copy_from_slice(&3u16.to_le_bytes());
+        // A valid NOBITS region must be backed by the zero-fill part of PT_LOAD.
+        put(&mut image, 68, 360);
+        words(&mut image, 472, &[0, 8, 3, 360, 360, 24, 0, 0, 4, 0]);
+        assert!(pack(&image).is_ok());
+        put(&mut image, 472 + 12, 356);
+        assert_eq!(
+            pack(&image),
+            Err("allocated section outside matching load segment")
+        );
+        put(&mut image, 472 + 12, 384);
+        assert_eq!(
+            pack(&image),
+            Err("allocated section outside matching load segment")
+        );
+    }
+
+    #[test]
     fn arbitrary_truncations_never_panic_or_produce_partial_images() {
         let image = fixture();
         for length in 0..472 {
@@ -408,6 +487,12 @@ mod tests {
         }
         let rel = rel.unwrap();
         let dynamic = dynamic.unwrap();
+        let mut excessive_alignment = image.clone();
+        put(&mut excessive_alignment, rel as usize + 32, 8);
+        assert_eq!(
+            pack(&excessive_alignment),
+            Err("unsupported allocated section alignment")
+        );
         let rel_addr = u32_at(&image, rel + 12).unwrap();
         let rel_offset = u32_at(&image, rel + 16).unwrap();
         let dyn_offset = u32_at(&image, dynamic + 16).unwrap();
