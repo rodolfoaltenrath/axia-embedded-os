@@ -824,6 +824,7 @@ fn main() -> ! {
             panic!("trip integration");
         }
         hprintln!("AXIA: trip integration OK");
+        speed_rate_smoke(&mut platform);
         let probe_address = exercise_stack_watermark();
         report_stack_usage(probe_address);
         hprintln!("AXIA: timer deadline OK; telemetry expired OK; idle OK");
@@ -848,6 +849,88 @@ fn wait_past(platform: &mut MemoryPlatform<'_>, instant_ms: u64) {
 
 /// Synthetic interrupt-driven NMEA input over the emulated MPS2 UART0.
 /// This is a QEMU test, not a target device implementation.
+// QEMU-only scenario: values and thresholds are synthetic, not GPS limits.
+#[cfg(feature = "smoke")]
+fn speed_rate_smoke(platform: &mut MemoryPlatform<'_>) {
+    use axia_telemetry::{
+        aggregate::{Timed, Update},
+        arbitrate::SourceState,
+        sources::{SourceTimeouts, Sources},
+        trip::Trip,
+        validation::SpeedRateLimit,
+        Quality, Reading,
+    };
+
+    let mut limit = SpeedRateLimit::new(10);
+    let mut sources = Sources::new(SourceTimeouts::uniform([5_000, 5_000]));
+    let mut trip = Trip::new(5_000);
+    let mut kernel = Kernel::new(Rect::new(0, 0, WIDTH as u32, HEIGHT as u32));
+    let scenarios = [
+        (100, 40, Reading::valid(45), Some(0), Reading::valid(40)),
+        (1_100, 90, Reading::valid(46), Some(1), Reading::valid(46)),
+        (2_100, 41, Reading::valid(47), Some(0), Reading::valid(41)),
+        (
+            3_000,
+            100,
+            Reading::unavailable(0),
+            None,
+            Reading::unavailable(0),
+        ),
+    ];
+    for (now, primary, backup, selected, expected) in scenarios {
+        let primary = limit
+            .apply(
+                Timed {
+                    value: Reading::valid(primary),
+                    captured_at_ms: now,
+                },
+                now,
+            )
+            .unwrap();
+        sources
+            .observe(
+                0,
+                Update {
+                    speed: Some(primary),
+                    ..Update::default()
+                },
+                Some(now),
+            )
+            .unwrap();
+        sources
+            .observe(
+                1,
+                Update {
+                    speed: Some(Timed {
+                        value: backup,
+                        captured_at_ms: now,
+                    }),
+                    ..Update::default()
+                },
+                Some(now),
+            )
+            .unwrap();
+        let snapshot = sources.evaluate(Some(now));
+        assert_eq!(snapshot.sources.speed, selected);
+        assert_eq!(snapshot.sample.data.speed, expected);
+        if now == 1_100 || now == 3_000 {
+            assert_eq!(
+                sources.source_states(0).unwrap().speed,
+                SourceState::NonValid(Quality::Invalid)
+            );
+        }
+        trip.observe_until(now, snapshot.sample.data.speed, snapshot.speed_deadline_ms)
+            .unwrap();
+        platform.now_ms = Some(now);
+        platform.sample = Some(snapshot.sample);
+        kernel.run_once(platform).unwrap();
+        assert_eq!(kernel.telemetry().speed, expected);
+    }
+    assert!(!trip.snapshot().complete);
+    assert_eq!(trip.metrics().distance_tenths.quality, Quality::Stale);
+    hprintln!("AXIA: speed rate validation and fallback OK");
+}
+
 #[cfg(feature = "nmea-serial-smoke")]
 fn nmea_serial_probe(platform: &mut MemoryPlatform<'_>) {
     use axia_telemetry::{
