@@ -9,7 +9,16 @@ else
     RUSTFLAGS='-C relocation-model=pic' cargo build --locked --release \
         --manifest-path tools/wince-diagnostic/rust-kernel-probe/Cargo.toml \
         --target armv7a-none-eabi
-    library=$root/tools/wince-diagnostic/rust-kernel-probe/target/armv7a-none-eabi/release/libaxia_wince_kernel_probe.a
+    if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+        if [[ $CARGO_TARGET_DIR = /* ]]; then
+            target_dir=$CARGO_TARGET_DIR
+        else
+            target_dir=$root/$CARGO_TARGET_DIR
+        fi
+    else
+        target_dir=$root/tools/wince-diagnostic/rust-kernel-probe/target
+    fi
+    library=$target_dir/armv7a-none-eabi/release/libaxia_wince_kernel_probe.a
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -53,6 +62,16 @@ cmp "$work/rust-probe-info.h" "$work/python-probe-info.h"
     }
     build_test
     run_test
+    # Exercise AXK2 through the same loader and framebuffer comparison, while
+    # retaining AXKP for the existing CE probes and subsequent experiments.
+    "$work/pack-kernel-probe" --aligned=16 "$work/kernel.elf" "$work/aligned.axk2"
+    cp target/wince-diagnostic/axia-kernel-probe.axkp legacy.axkp
+    cp "$work/aligned.axk2" target/wince-diagnostic/axia-kernel-probe.axkp
+    clang --target=armv7-none-eabi -DAXIA_ALIGNED_FORMAT=1 -c "$root/tools/wince-diagnostic/rust-kernel-qemu.S" -o probe.o
+    ld.lld -m armelf -T "$root/axia-boot/virt/virt.ld" -e _start probe.o trampoline.o "$library" -o test.elf
+    run_test
+    echo 'AXK2 aligned load and rejection of misaligned base passed on QEMU Cortex-A7'
+    cp legacy.axkp target/wince-diagnostic/axia-kernel-probe.axkp
     # Prove the comparison really rejects a one-byte difference.
     python3 -c 'from pathlib import Path; p = Path("target/wince-diagnostic/kernel-reference.rgb565"); b = bytearray(p.read_bytes()); b[0] ^= 1; p.write_bytes(b)'
     build_test

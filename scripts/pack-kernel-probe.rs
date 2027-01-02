@@ -1,4 +1,4 @@
-//! Package the experimental ARM ELF32 PIE as an AXKP image.
+//! Package an experimental ARM ELF32 PIE as an AXKP or AXK2 probe image.
 //! This is a probe format, not a general ELF loader or a device boot image.
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -30,6 +30,15 @@ struct Segment {
     flags: u32,
 }
 fn pack(data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    pack_with_alignment(data, None)
+}
+
+fn pack_with_alignment(data: &[u8], minimum: Option<u32>) -> Result<Vec<u8>, &'static str> {
+    let aligned = minimum.is_some();
+    let minimum = minimum.unwrap_or(4);
+    if !(4..=MAX_IMAGE as u32).contains(&minimum) || !minimum.is_power_of_two() {
+        return Err("invalid minimum base alignment");
+    }
     if bytes(data, 0, 7)? != b"\x7fELF\x01\x01\x01" || data.len() < 52 {
         return Err("expected ELF32 little endian");
     }
@@ -130,6 +139,7 @@ fn pack(data: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
     let mut dynamic_sections = Vec::new();
     let mut relocation_sections = Vec::new();
+    let mut required_alignment = minimum;
     for i in 0..shnum {
         let p = shoff + i * 40;
         let kind = u32_at(data, p + 4)?;
@@ -143,13 +153,15 @@ fn pack(data: &[u8]) -> Result<Vec<u8>, &'static str> {
             if flags & 0x400 != 0 {
                 return Err("thread-local storage not supported");
             }
-            // AXKP only guarantees a four-byte-aligned load base. Stronger
-            // section alignment cannot safely be inferred from this format.
-            if alignment > 4
+            // Legacy AXKP guarantees four-byte base alignment only. AXK2
+            // records the maximum declared allocated-section alignment.
+            if alignment > MAX_IMAGE as u32
+                || (!aligned && alignment > 4)
                 || (alignment > 1 && (!alignment.is_power_of_two() || addr % alignment != 0))
             {
                 return Err("unsupported allocated section alignment");
             }
+            required_alignment = required_alignment.max(alignment);
             // Nonempty allocated sections must be inside a suitable PT_LOAD.
             // NOBITS takes no file bytes, while every other section must match
             // the same file-to-virtual mapping used for the image copy.
@@ -252,10 +264,14 @@ fn pack(data: &[u8]) -> Result<Vec<u8>, &'static str> {
         }
         relocs.push(target);
     }
-    let mut output = Vec::with_capacity(16 + relocs.len() * 4 + image.len());
-    output.extend_from_slice(b"AXKP");
+    let header_size = if aligned { 20 } else { 16 };
+    let mut output = Vec::with_capacity(header_size + relocs.len() * 4 + image.len());
+    output.extend_from_slice(if aligned { b"AXK2" } else { b"AXKP" });
     for word in [image.len() as u32, entry, relocs.len() as u32] {
         output.extend_from_slice(&word.to_le_bytes());
+    }
+    if aligned {
+        output.extend_from_slice(&required_alignment.to_le_bytes());
     }
     for reloc in relocs {
         output.extend_from_slice(&reloc.to_le_bytes());
@@ -264,9 +280,18 @@ fn pack(data: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(output)
 }
 
-fn run(input: &Path, output: &Path) -> Result<usize, Box<dyn std::error::Error>> {
-    let packed =
-        pack(&fs::read(input)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+fn run(
+    input: &Path,
+    output: &Path,
+    alignment: Option<u32>,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let data = fs::read(input)?;
+    let packed = if alignment.is_some() {
+        pack_with_alignment(&data, alignment)
+    } else {
+        pack(&data)
+    }
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -276,10 +301,20 @@ fn run(input: &Path, output: &Path) -> Result<usize, Box<dyn std::error::Error>>
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 2 {
-        return Err("usage: pack-kernel-probe ELF OUTPUT".into());
-    }
-    let size = run(Path::new(&args[0]), Path::new(&args[1]))?;
+    let (alignment, paths) = match args.as_slice() {
+        [input, output] => (None, [input, output]),
+        [option, input, output] if option == "--aligned" => (Some(4), [input, output]),
+        [option, input, output]
+            if option
+                .to_str()
+                .is_some_and(|value| value.starts_with("--aligned=")) =>
+        {
+            let value = option.to_str().unwrap().strip_prefix("--aligned=").unwrap();
+            (Some(value.parse::<u32>()?), [input, output])
+        }
+        _ => return Err("usage: pack-kernel-probe [--aligned[=MINIMUM]] ELF OUTPUT".into()),
+    };
+    let size = run(Path::new(paths[0]), Path::new(paths[1]), alignment)?;
     println!("packed {size} bytes");
     Ok(())
 }
@@ -375,6 +410,31 @@ mod tests {
         assert!(pack(&image).is_err());
     }
     #[test]
+    fn aligned_format_records_strongest_declared_section_alignment() {
+        let image = fixture();
+        let legacy = pack(&image).unwrap();
+        let aligned = pack_with_alignment(&image, Some(4)).unwrap();
+        assert_eq!(&aligned[..4], b"AXK2");
+        assert_eq!(u32_at(&aligned, 16).unwrap(), 4);
+        assert_eq!(&aligned[20..], &legacy[16..]);
+        let stricter = pack_with_alignment(&image, Some(32)).unwrap();
+        assert_eq!(u32_at(&stricter, 16).unwrap(), 32);
+        for minimum in [0, 2, 3, 0x20_0000, u32::MAX] {
+            assert!(pack_with_alignment(&image, Some(minimum)).is_err());
+        }
+        let mut stronger = image.clone();
+        put(&mut stronger, 392 + 32, 16); // address 208 is 16-byte aligned.
+        assert!(pack(&stronger).is_err());
+        let aligned = pack_with_alignment(&stronger, Some(4)).unwrap();
+        assert_eq!(u32_at(&aligned, 16).unwrap(), 16);
+        for alignment in [3, 32, 0x20_0000, u32::MAX] {
+            let mut invalid = image.clone();
+            put(&mut invalid, 392 + 32, alignment);
+            assert!(pack_with_alignment(&invalid, Some(4)).is_err());
+        }
+    }
+
+    #[test]
     fn validates_alignment_and_backing_of_allocated_sections() {
         // The AXKP loader guarantees only four-byte-aligned bases.
         for alignment in [3, 8, 16, u32::MAX] {
@@ -452,11 +512,13 @@ mod tests {
         let output = directory.join("output.axkp");
         fs::write(&input, fixture()).unwrap();
         fs::write(&output, b"keep me").unwrap();
-        assert!(run(&input, &output).is_err());
+        assert!(run(&input, &output, None).is_err());
         assert_eq!(fs::read(&output).unwrap(), b"keep me");
         fs::remove_file(&output).unwrap();
+        assert!(run(&input, &output, Some(3)).is_err());
+        assert!(!output.exists());
         fs::write(&input, b"bad ELF").unwrap();
-        assert!(run(&input, &output).is_err());
+        assert!(run(&input, &output, None).is_err());
         assert!(!output.exists());
         fs::remove_dir_all(directory).unwrap();
     }

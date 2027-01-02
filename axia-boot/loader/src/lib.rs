@@ -1,4 +1,4 @@
-//! Loading for the experimental AXKP probe format, not a device bootloader.
+//! Loading for experimental AXKP and AXK2 probe formats, not a device bootloader.
 #![no_std]
 
 pub mod armv7;
@@ -8,6 +8,7 @@ pub mod handoff;
 extern crate std;
 
 const HEADER_SIZE: usize = 16;
+const ALIGNED_HEADER_SIZE: usize = 20;
 const MAX_IMAGE_SIZE: usize = 1024 * 1024;
 const MAX_RELOCATIONS: usize = 64;
 
@@ -33,11 +34,13 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
-/// Structurally validated AXKP metadata and image bytes, borrowed from input.
+/// Structurally validated probe metadata and image bytes, borrowed from input.
 /// This does not authenticate the image or establish that it is executable.
 pub struct Image<'a> {
     packed: &'a [u8],
     image_offset: usize,
+    relocation_offset: usize,
+    required_alignment: Option<u32>,
     size: usize,
     entry: u32,
     count: usize,
@@ -53,22 +56,37 @@ impl<'a> Image<'a> {
     pub fn relocation_count(&self) -> usize {
         self.count
     }
+    /// AXK2 records a minimum virtual base alignment; AXKP has no such metadata.
+    pub fn required_alignment(&self) -> Option<u32> {
+        self.required_alignment
+    }
     pub fn relocation(&self, index: usize) -> Option<u32> {
-        (index < self.count).then(|| word(self.packed, HEADER_SIZE + index * 4))
+        (index < self.count).then(|| word(self.packed, self.relocation_offset + index * 4))
     }
 }
 
 fn parse(packed: &[u8], destination_size: Option<usize>) -> Result<Image<'_>, LoadError> {
-    if packed.len() < HEADER_SIZE || &packed[..4] != b"AXKP" {
+    if packed.len() < HEADER_SIZE {
         return Err(LoadError::Header);
     }
+    let (relocation_offset, required_alignment) = match &packed[..4] {
+        b"AXKP" => (HEADER_SIZE, None),
+        b"AXK2" if packed.len() >= ALIGNED_HEADER_SIZE => {
+            let alignment = word(packed, 16);
+            if !(4..=MAX_IMAGE_SIZE as u32).contains(&alignment) || !alignment.is_power_of_two() {
+                return Err(LoadError::Header);
+            }
+            (ALIGNED_HEADER_SIZE, Some(alignment))
+        }
+        _ => return Err(LoadError::Header),
+    };
     let size = word(packed, 4) as usize;
     let entry = word(packed, 8);
     let count = word(packed, 12) as usize;
     if !(4..=MAX_IMAGE_SIZE).contains(&size) || count > MAX_RELOCATIONS {
         return Err(LoadError::Size);
     }
-    let image_offset = HEADER_SIZE + count * 4;
+    let image_offset = relocation_offset + count * 4;
     if packed.len() != image_offset + size || destination_size.is_some_and(|n| n < size) {
         return Err(LoadError::Size);
     }
@@ -84,6 +102,8 @@ fn parse(packed: &[u8], destination_size: Option<usize>) -> Result<Image<'_>, Lo
     Ok(Image {
         packed,
         image_offset,
+        relocation_offset,
+        required_alignment,
         size,
         entry,
         count,
@@ -92,7 +112,7 @@ fn parse(packed: &[u8], destination_size: Option<usize>) -> Result<Image<'_>, Lo
 
 fn check_relocations(image: &Image<'_>) -> Result<(), LoadError> {
     for i in 0..image.count {
-        let offset = word(image.packed, HEADER_SIZE + i * 4) as usize;
+        let offset = word(image.packed, image.relocation_offset + i * 4) as usize;
         if offset & 3 != 0
             || offset > image.size - 4
             || word(image.bytes(), offset) as usize >= image.size
@@ -100,7 +120,7 @@ fn check_relocations(image: &Image<'_>) -> Result<(), LoadError> {
             return Err(LoadError::Relocation);
         }
         for previous in 0..i {
-            if word(image.packed, HEADER_SIZE + previous * 4) as usize == offset {
+            if word(image.packed, image.relocation_offset + previous * 4) as usize == offset {
                 return Err(LoadError::Relocation);
             }
         }
@@ -124,19 +144,22 @@ pub fn inspect(packed: &[u8]) -> Result<Image<'_>, LoadError> {
 /// base alignment does not prove that an arbitrary image's data is properly
 /// aligned. Only trusted, independently checked probe images should be used;
 /// the experimental packer rejects declared allocated-section alignment above
-/// four bytes. Nothing here transfers control to the image.
+/// four bytes. AXK2 records a base alignment that this loader checks; the
+/// validity of that declaration still depends on the producer. Neither format
+/// transfers control to the image.
 pub fn load(packed: &[u8], destination: &mut [u8], base: u32) -> Result<LoadedImage, LoadError> {
     let image = parse(packed, Some(destination.len()))?;
     let size = image.size;
     let entry = image.entry;
-    if base & 3 != 0 || base.checked_add((size - 1) as u32).is_none() {
+    let alignment = image.required_alignment.unwrap_or(4);
+    if base & (alignment - 1) != 0 || base.checked_add((size - 1) as u32).is_none() {
         return Err(LoadError::Address);
     }
     let entry_address = base.checked_add(entry).ok_or(LoadError::Address)?;
     check_relocations(&image)?;
     destination[..size].copy_from_slice(image.bytes());
     for i in 0..image.count {
-        let offset = word(packed, HEADER_SIZE + i * 4) as usize;
+        let offset = word(packed, image.relocation_offset + i * 4) as usize;
         let value = base + word(image.bytes(), offset);
         destination[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -176,6 +199,48 @@ mod tests {
     }
 
     #[test]
+    fn aligned_format_enforces_base_before_writing_and_preserves_relocations() {
+        let mut packed = fixture();
+        packed[..4].copy_from_slice(b"AXK2");
+        packed.splice(16..16, 16u32.to_le_bytes());
+        let inspected = inspect(&packed).unwrap();
+        assert_eq!(inspected.required_alignment(), Some(16));
+        assert_eq!(inspected.relocation_count(), 2);
+        assert_eq!(inspected.relocation(0), Some(8));
+        assert_eq!(inspected.relocation(1), Some(16));
+        assert_eq!(inspect(&fixture()).unwrap().required_alignment(), None);
+        rejected_without_changes(&packed, 32, 0x1004, LoadError::Address);
+        for base in [0x1000, 0x8000_0000] {
+            let mut destination = [0xa5; 40];
+            let loaded = load(&packed, &mut destination, base).unwrap();
+            assert_eq!(
+                loaded,
+                LoadedImage {
+                    entry: base + 4,
+                    size: 32
+                }
+            );
+            assert_eq!(word(&destination, 8), base + 12);
+            assert_eq!(word(&destination, 16), base + 28);
+            assert_eq!(&destination[32..], &[0xa5; 8]);
+        }
+        let mut duplicate = packed.clone();
+        write_word(&mut duplicate, 24, 8);
+        rejected_without_changes(&duplicate, 32, 0x1000, LoadError::Relocation);
+        for alignment in [0, 1, 2, 3, 5, 0x20_0000, u32::MAX] {
+            let mut invalid = packed.clone();
+            write_word(&mut invalid, 16, alignment);
+            rejected_without_changes(&invalid, 32, 0x1000, LoadError::Header);
+            assert!(inspect(&invalid).is_err());
+        }
+        for length in 0..packed.len() {
+            let mut destination = [0xa5; 32];
+            assert!(load(&packed[..length], &mut destination, 0x1000).is_err());
+            assert_eq!(destination, [0xa5; 32]);
+        }
+    }
+
+    #[test]
     fn loads_at_distinct_bases_without_touching_tail() {
         for base in [0x1000, 0x8100_0000] {
             let mut destination = [0xa5; 40];
@@ -203,16 +268,21 @@ mod tests {
         assert_eq!(inspected.relocation(0), Some(8));
         assert_eq!(inspected.relocation(1), Some(16));
         assert_eq!(inspected.relocation(usize::MAX), None);
-        for offset in 0..valid.len() {
-            for byte in 0..=255u8 {
-                let mut modified = valid.clone();
-                modified[offset] = byte;
-                let inspected = inspect(&modified).map(|_| ());
-                let mut output = [0xa5; 32];
-                let loaded = load(&modified, &mut output, 0).map(|_| ());
-                assert_eq!(inspected, loaded, "offset {offset}, byte {byte}");
-                if loaded.is_err() {
-                    assert_eq!(output, [0xa5; 32]);
+        let mut aligned = valid.clone();
+        aligned[..4].copy_from_slice(b"AXK2");
+        aligned.splice(16..16, 16u32.to_le_bytes());
+        for fixture in [&valid, &aligned] {
+            for offset in 0..fixture.len() {
+                for byte in 0..=255u8 {
+                    let mut modified = fixture.clone();
+                    modified[offset] = byte;
+                    let inspected = inspect(&modified).map(|_| ());
+                    let mut output = [0xa5; 32];
+                    let loaded = load(&modified, &mut output, 0).map(|_| ());
+                    assert_eq!(inspected, loaded, "offset {offset}, byte {byte}");
+                    if loaded.is_err() {
+                        assert_eq!(output, [0xa5; 32]);
+                    }
                 }
             }
         }

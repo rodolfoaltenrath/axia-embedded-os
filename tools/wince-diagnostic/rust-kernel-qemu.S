@@ -5,6 +5,24 @@
 .global _start
 _start:
     ldr sp, =original_top
+#if AXIA_ALIGNED_FORMAT
+    /* AXK2 declares 16-byte alignment. Rejection must precede all writes. */
+    ldr r2, =image1
+    add r2, r2, #4
+    ldr r1, =0x5aa55aa5
+    str r1, [r2]
+    ldr r0, =packed
+    ldr r1, =packed_end - packed
+    ldr r3, =1048576 - 4
+    bl axia_qemu_load_image
+    cmp r0, #0
+    bne failed
+    ldr r2, =image1
+    ldr r2, [r2, #4]
+    ldr r1, =0x5aa55aa5
+    cmp r2, r1
+    bne failed
+#endif
     /* Corrupt the last relocation after a valid first one. The Rust loader
        must reject it before it writes anything to the destination. */
     ldr r4, =packed
@@ -18,7 +36,11 @@ _start:
     ldr r5, [r4, #12]
     cmp r5, #2
     blo failed
+#if AXIA_ALIGNED_FORMAT
+    add r6, r4, #20
+#else
     add r6, r4, #16
+#endif
     ldr r7, [r6]
     add r6, r6, r5, lsl #2
     str r7, [r6, #-4]
@@ -142,8 +164,10 @@ reference_end:
 .align 4
 entry1: .space 4
 entry2: .space 4
-bad_packed: .space 1048848
+bad_packed: .space 1048852 /* 1 MiB + AXK2 header + 64 relocations */
+.align 4
 image1: .space 1048576
+.align 4
 image2: .space 1048576
 guard1_before: .space 4
 pixels1: .space 261120

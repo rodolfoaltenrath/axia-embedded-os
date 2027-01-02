@@ -8,6 +8,11 @@ const MAX_PACKED: u64 = 1024 * 1024 + 16 + 64 * 4;
 
 fn header(data: &[u8]) -> Result<String, axia_image_loader::LoadError> {
     let image = axia_image_loader::inspect(data)?;
+    // Legacy CE probe loaders understand AXKP only; never generate a header
+    // that would imply that they can consume the extended format.
+    if image.required_alignment().is_some() {
+        return Err(axia_image_loader::LoadError::Header);
+    }
     let checksum = image.bytes().iter().fold(2166136261u32, |hash, byte| {
         (hash ^ u32::from(*byte)).wrapping_mul(16777619)
     });
@@ -85,6 +90,14 @@ mod tests {
         );
     }
     #[test]
+    fn refuses_aligned_format_for_legacy_ce_probes() {
+        let mut aligned = image();
+        aligned[..4].copy_from_slice(b"AXK2");
+        aligned.splice(16..16, 4u32.to_le_bytes());
+        assert!(axia_image_loader::inspect(&aligned).is_ok());
+        assert_eq!(header(&aligned), Err(axia_image_loader::LoadError::Header));
+    }
+    #[test]
     fn rejects_invalid_entry_relocations_and_truncation() {
         let valid = image();
         for length in 0..valid.len() {
@@ -115,6 +128,12 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"existing");
         std::fs::remove_file(&output).unwrap();
         std::fs::write(&input, b"bad input").unwrap();
+        assert!(run(&input, &output).is_err());
+        assert!(!output.exists());
+        let mut aligned = image();
+        aligned[..4].copy_from_slice(b"AXK2");
+        aligned.splice(16..16, 4u32.to_le_bytes());
+        std::fs::write(&input, aligned).unwrap();
         assert!(run(&input, &output).is_err());
         assert!(!output.exists());
         std::fs::remove_dir_all(dir).unwrap();
